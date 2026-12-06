@@ -7,6 +7,7 @@ pub mod credentials;
 pub mod db;
 pub mod logging;
 pub mod paths;
+pub mod potential;
 pub mod rate_limit;
 pub mod scoring;
 pub mod stats;

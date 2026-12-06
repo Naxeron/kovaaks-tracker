@@ -4,9 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::constants::ALL_COLUMNS;
 use crate::db::{ScenarioRecord, ScoreRecord};
+use crate::potential::{
+    FittedCurveSummary, PotentialBreakdown, PotentialModel, PotentialProfile,
+};
 use crate::scoring::{
-    NaturalSortKey, calculate_potential_score, calculate_rank_percentile, clean_aim_type,
-    competition_multiplier, format_with_commas, normalize_scenario_name,
+    NaturalSortKey, calculate_rank_percentile, competition_multiplier, format_with_commas,
+    normalize_scenario_name,
 };
 use crate::stats::LocalScenarioStats;
 
@@ -29,6 +32,7 @@ pub struct TableRow {
     pub has_friend: bool,
     pub rank_diff: Option<i64>,
     pub is_zombie: bool,
+    pub potential_breakdown: PotentialBreakdown,
     pub cells: [String; 17],
 }
 
@@ -42,6 +46,7 @@ pub struct GlobalStats {
     pub candidate_sum_entries: i64,
     pub candidate_sum_current_pts: i64,
     pub total_rows: usize,
+    pub fitted_curve: FittedCurveSummary,
 }
 
 #[derive(Debug, Clone)]
@@ -63,7 +68,7 @@ impl Default for NextRankBreakdown {
     }
 }
 
-/// Build display rows and global stats matching `kovaaks/app.py::_build_data_rows`.
+/// Build display rows and global stats using the default Potential v2 profile.
 pub fn build_table_rows(
     scenarios: &[ScenarioRecord],
     scores: &HashMap<String, ScoreRecord>,
@@ -73,38 +78,55 @@ pub fn build_table_rows(
     show_hidden: bool,
     global_points_sum: i64,
 ) -> (Vec<TableRow>, GlobalStats) {
+    let default_profile = PotentialProfile::default();
+    let empty_played = HashSet::new();
+    build_table_rows_with_profile(
+        scenarios,
+        scores,
+        local_stats,
+        zombies,
+        hidden,
+        show_hidden,
+        global_points_sum,
+        &default_profile,
+        &empty_played,
+    )
+}
+
+/// Build display rows and global stats using a live-editable `PotentialProfile` and
+/// `user_played_lids` guard set.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_rows_with_profile(
+    scenarios: &[ScenarioRecord],
+    scores: &HashMap<String, ScoreRecord>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    zombies: &HashSet<String>,
+    hidden: &HashSet<String>,
+    show_hidden: bool,
+    global_points_sum: i64,
+    profile: &PotentialProfile,
+    user_played_lids: &HashSet<String>,
+) -> (Vec<TableRow>, GlobalStats) {
     let mut stats = GlobalStats {
         points: global_points_sum,
         ..Default::default()
     };
 
-    // Pass 1: per-aim-category percentiles for leave-one-out Bayesian expected percentile.
-    let mut aim_type_pcts: HashMap<&'static str, Vec<f64>> = HashMap::new();
-    let mut current_pcts: HashMap<&str, f64> = HashMap::new();
+    // Pass 1: fit the self-calibrating Potential v2 model & compute global average percentile.
+    let model = PotentialModel::fit(scenarios, scores, profile.clone());
+    stats.fitted_curve = model.curve.clone();
+
     let mut total_pct = 0.0f64;
     let mut total_pct_count = 0usize;
-
     for sc in scenarios {
         if let Some(score) = scores.get(&sc.lid)
             && let Some(user) = &score.user
             && let Some(pct) = calculate_rank_percentile(user.rank, sc.entries)
         {
-            let aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
-            current_pcts.insert(sc.lid.as_str(), pct);
-            aim_type_pcts.entry(aim).or_default().push(pct);
             total_pct += pct;
             total_pct_count += 1;
         }
     }
-
-    let aim_type_sums: HashMap<&'static str, f64> = aim_type_pcts
-        .iter()
-        .map(|(&k, v)| (k, v.iter().sum()))
-        .collect();
-    let aim_type_avgs: HashMap<&'static str, f64> = aim_type_pcts
-        .iter()
-        .map(|(&k, v)| (k, v.iter().sum::<f64>() / v.len() as f64))
-        .collect();
     let global_avg_pct = if total_pct_count > 0 {
         total_pct / total_pct_count as f64
     } else {
@@ -135,35 +157,15 @@ pub fn build_table_rows(
 
         let comp_mult = competition_multiplier(sc.popularity_trend);
 
-        let cleaned_aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
-        let own_pct = current_pcts.get(sc.lid.as_str()).copied().unwrap_or(0.0);
-        let own_count = usize::from(current_pcts.contains_key(sc.lid.as_str()));
-        let peer_count = total_pct_count.saturating_sub(own_count);
-        let prior_pct = if peer_count > 0 {
-            (total_pct - own_pct) / peer_count as f64
-        } else {
-            50.0
-        };
-        let category_count = aim_type_pcts
-            .get(cleaned_aim)
-            .map(|v| v.len())
-            .unwrap_or(0)
-            .saturating_sub(own_count);
-        let category_sum = aim_type_sums.get(cleaned_aim).copied().unwrap_or(0.0) - own_pct;
-        let potential_pct = (category_sum + 5.0 * prior_pct) / (category_count as f64 + 5.0);
-
-        let potential_val = calculate_potential_score(
-            user.map(|u| u.rank),
-            sc.entries,
-            lstats.map(|s| s.as_potential_input()),
-            Some(potential_pct),
-        );
+        let breakdown = model.evaluate_scenario(sc, score_rec, lstats, user_played_lids);
+        let potential_val = breakdown.final_potential;
 
         // Global potential points & projected gains for "Scenarios to Next".
-        let expected_pct = aim_type_avgs
-            .get(cleaned_aim)
-            .copied()
-            .unwrap_or(global_avg_pct);
+        let expected_pct = if breakdown.expected_pct > 0.0 {
+            breakdown.expected_pct
+        } else {
+            global_avg_pct
+        };
         let expected_rank = ((sc.entries as f64 * (1.0 - expected_pct / 100.0)) as i64).max(1);
         if let Some(u) = user {
             stats.potential_points += (u.rank - 1).max(0);
@@ -176,11 +178,13 @@ pub fn build_table_rows(
             }
         } else if sc.entries > 0 {
             stats.potential_points += sc.entries - 1;
-            let gain = sc.entries - expected_rank;
-            if gain > 0 {
-                stats.projected_gain += gain;
-                stats.scenarios_expected_gains.push(gain);
-                stats.candidate_sum_entries += sc.entries;
+            if !breakdown.is_unsynced_played {
+                let gain = sc.entries - expected_rank;
+                if gain > 0 {
+                    stats.projected_gain += gain;
+                    stats.scenarios_expected_gains.push(gain);
+                    stats.candidate_sum_entries += sc.entries;
+                }
             }
         }
 
@@ -238,6 +242,7 @@ pub fn build_table_rows(
             has_friend: best_friend.is_some(),
             rank_diff,
             is_zombie,
+            potential_breakdown: breakdown,
             cells: [
                 sc.name.clone(),
                 sc.entries.to_string(),

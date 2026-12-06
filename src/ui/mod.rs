@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
@@ -18,17 +18,21 @@ use crate::credentials::CredentialStorage;
 use crate::db::{CacheDb, ScenarioRecord, ScoreRecord};
 use crate::logging::{clear_logs, get_logs_snapshot, log_revision};
 use crate::paths::{expand_user_path, resolve_data_dir};
+use crate::potential::{
+    POTENTIAL_PROFILE_FILENAME, PotentialProfile, load_potential_profile, save_potential_profile,
+};
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::LocalScenarioStats;
 use crate::table::{
-    FilterState, GlobalStats, NextRankBreakdown, TableRow, build_table_rows,
+    FilterState, GlobalStats, NextRankBreakdown, TableRow, build_table_rows_with_profile,
     compute_auto_hidden_columns, compute_filtered_point_totals, compute_next_rank_breakdown,
     filter_and_sort_indices,
 };
 use crate::worker::{
-    FetchMode, SharedAuth, UiNotifier, WorkerEvent, spawn_fetch_all, spawn_forget_credentials,
-    spawn_next_rank_lookup, spawn_reload_data, spawn_save_credentials_and_settings,
-    spawn_startup_load, spawn_stats_watcher, spawn_zombie_check,
+    FetchMode, SharedAuth, SharedPotentialSnapshot, UiNotifier, WorkerEvent, spawn_fetch_all,
+    spawn_forget_credentials, spawn_next_rank_lookup, spawn_profile_watcher, spawn_reload_data,
+    spawn_save_credentials_and_settings, spawn_startup_load, spawn_stats_watcher,
+    spawn_zombie_check,
 };
 
 #[derive(Default)]
@@ -62,6 +66,9 @@ pub struct KovaaksApp {
     db: CacheDb,
     config: AppConfig,
     config_path: PathBuf,
+    profile_path: PathBuf,
+    potential_profile: PotentialProfile,
+    potential_snapshot: SharedPotentialSnapshot,
     hidden_scenarios: HashSet<String>,
 
     // Auth & credentials state
@@ -79,6 +86,7 @@ pub struct KovaaksApp {
     scores: HashMap<String, ScoreRecord>,
     local_stats: HashMap<String, LocalScenarioStats>,
     zombies: HashSet<String>,
+    user_played_lids: HashSet<String>,
     global_points_sum: i64,
 
     all_rows: Vec<TableRow>,
@@ -119,6 +127,7 @@ pub struct KovaaksApp {
     progress_total: f32,
     progress_indeterminate: bool,
     log_open: bool,
+    inspector_open: bool,
     log_cached_rev: u64,
     log_cached_text: String,
 
@@ -142,6 +151,16 @@ impl KovaaksApp {
 
         let db = CacheDb::open_at(data_dir.join("cache.sqlite"))
             .expect("Could not initialize SQLite cache");
+        let profile_path = data_dir.join(POTENTIAL_PROFILE_FILENAME);
+        let potential_profile = match load_potential_profile(&profile_path) {
+            Ok(p) => p,
+            Err(err) => {
+                log::warn!("{err}; falling back to default Potential profile");
+                PotentialProfile::default()
+            }
+        };
+        let potential_snapshot: SharedPotentialSnapshot = Arc::new(RwLock::new(HashMap::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         let (tx, rx) = mpsc::channel();
         let ctx_clone = cc.egui_ctx.clone();
@@ -155,6 +174,13 @@ impl KovaaksApp {
             login_lock: Arc::new(Mutex::new(())),
         }));
 
+        spawn_profile_watcher(
+            profile_path.clone(),
+            potential_profile.clone(),
+            Arc::clone(&shutdown),
+            notifier.clone(),
+        );
+
         spawn_startup_load(
             db.clone(),
             config.clone(),
@@ -167,6 +193,9 @@ impl KovaaksApp {
             db,
             config,
             config_path,
+            profile_path,
+            potential_profile,
+            potential_snapshot,
             hidden_scenarios,
             password: String::new(),
             jwt_token: None,
@@ -180,6 +209,7 @@ impl KovaaksApp {
             scores: HashMap::new(),
             local_stats: HashMap::new(),
             zombies: HashSet::new(),
+            user_played_lids: HashSet::new(),
             global_points_sum: 0,
             all_rows: Vec::new(),
             global_stats: GlobalStats::default(),
@@ -197,7 +227,7 @@ impl KovaaksApp {
             next_rank_breakdown: NextRankBreakdown::default(),
             rx,
             notifier,
-            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown,
             fetch_cancel: Arc::new(AtomicBool::new(false)),
             watcher_stop: Arc::new(AtomicBool::new(false)),
             startup_done: false,
@@ -209,6 +239,7 @@ impl KovaaksApp {
             progress_total: 1.0,
             progress_indeterminate: true,
             log_open: false,
+            inspector_open: true,
             log_cached_rev: 0,
             log_cached_text: String::new(),
             login_modal: LoginModalState::default(),
@@ -254,13 +285,14 @@ impl KovaaksApp {
             self.db.clone(),
             stats_dir,
             Arc::clone(&self.shared_auth),
+            Arc::clone(&self.potential_snapshot),
             Arc::clone(&self.watcher_stop),
             self.notifier.clone(),
         );
     }
 
     fn rebuild_rows(&mut self) {
-        let (rows, stats) = build_table_rows(
+        let (rows, stats) = build_table_rows_with_profile(
             &self.scenarios,
             &self.scores,
             &self.local_stats,
@@ -268,7 +300,24 @@ impl KovaaksApp {
             &self.hidden_scenarios,
             self.filters.hidden,
             self.global_points_sum,
+            &self.potential_profile,
+            &self.user_played_lids,
         );
+        let snap: HashMap<String, (i64, f64)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.lid.clone(),
+                    (
+                        r.potential_breakdown.final_potential,
+                        r.potential_breakdown.expected_pct,
+                    ),
+                )
+            })
+            .collect();
+        if let Ok(mut guard) = self.potential_snapshot.write() {
+            *guard = snap;
+        }
         self.all_rows = rows;
         self.global_stats = stats;
         self.reapply_filter_and_sort();
@@ -569,6 +618,7 @@ impl KovaaksApp {
                     scores,
                     local_stats,
                     zombies,
+                    user_played_lids,
                     global_points,
                     next_rank,
                     password,
@@ -583,6 +633,7 @@ impl KovaaksApp {
                     self.scores = scores;
                     self.local_stats = local_stats;
                     self.zombies = zombies;
+                    self.user_played_lids = user_played_lids;
                     self.global_points_sum = global_points;
                     self.password = password;
                     self.cred_storage = cred_storage;
@@ -622,15 +673,22 @@ impl KovaaksApp {
                     scores,
                     local_stats,
                     zombies,
+                    user_played_lids,
                     global_points,
                 } => {
                     self.scenarios = scenarios;
                     self.scores = scores;
                     self.local_stats = local_stats;
                     self.zombies = zombies;
+                    self.user_played_lids = user_played_lids;
                     self.global_points_sum = global_points;
                     self.rebuild_rows();
                     self.trigger_next_rank_refresh();
+                }
+                WorkerEvent::PotentialProfileReloaded { profile, message } => {
+                    self.potential_profile = profile;
+                    self.status_text = message;
+                    self.rebuild_rows();
                 }
                 WorkerEvent::ScoresBatchUpdated {
                     updates,
@@ -1081,6 +1139,14 @@ impl KovaaksApp {
             } else if filter_changed {
                 self.reapply_filter_and_sort();
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::filter_chip(
+                    ui,
+                    "Inspector",
+                    &mut self.inspector_open,
+                    theme::AUTOPLAY_GREEN,
+                );
+            });
         });
     }
 
@@ -1307,7 +1373,7 @@ impl KovaaksApp {
                                     }
                                     if col_name == "Potential" {
                                         resp.clone().on_hover_text(
-                                            "Experimental priority for gaining global points: category-based rank opportunity, with small adjustments for observed progress. Includes unplayed scenarios. Higher is better; this is not a guaranteed gain or points per minute.",
+                                            "Calibrated global-point opportunity (pts per standard minute): combines your self-fitted population skill curve, sub-tags, friend anchors, tie walls, score leverage, and clean local run stats. Live-tweakable via data/potential_profile.json.",
                                         );
                                     } else if col_name == "Trend Mult" {
                                         resp.clone().on_hover_text(
@@ -1462,6 +1528,11 @@ impl KovaaksApp {
                                                     .truncate()
                                                     .sense(Sense::click()),
                                             );
+                                            if col_idx == 5 {
+                                                lbl.clone().on_hover_text(
+                                                    rec.potential_breakdown.short_summary(),
+                                                );
+                                            }
                                             if lbl.double_clicked() {
                                                 play_requested = Some(rec.scenario_name.clone());
                                             } else if lbl.clicked() {
@@ -2341,6 +2412,649 @@ impl KovaaksApp {
             );
         }
     }
+
+    fn render_potential_inspector(&mut self, ctx: &egui::Context) {
+        if !self.inspector_open {
+            return;
+        }
+
+        let mut play_requested: Option<String> = None;
+        let mut reset_profile = false;
+        let mut open_profile = false;
+        let mut close_panel = false;
+
+        let selected_row_idx = self.selected_scenario.as_deref().and_then(|sel| {
+            self.all_rows
+                .iter()
+                .position(|r| r.scenario_name == sel)
+        });
+
+        egui::SidePanel::right("potential_inspector_panel")
+            .resizable(true)
+            .default_width(295.0)
+            .min_width(250.0)
+            .max_width(420.0)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                left: 0,
+                right: 14,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::SURFACE_COLOR)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+
+                        // Header
+                        ui.horizontal(|ui| {
+                            ui.label(theme::bold_text(
+                                "Potential Inspector",
+                                14.0,
+                                theme::TEXT_PRIMARY,
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::modal_close_button(ui, true)
+                                    .on_hover_text("Hide Inspector")
+                                    .clicked()
+                                {
+                                    close_panel = true;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        // Reserve footer height so the profile status stays anchored cleanly at bottom.
+                        let footer_h = 98.0;
+                        let scroll_h = (ui.available_height() - footer_h).max(120.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("potential_inspector_scroll")
+                            .max_height(scroll_h)
+                            .min_scrolled_height(scroll_h)
+                            .show(ui, |ui| {
+                                let Some(row_idx) = selected_row_idx else {
+                                    ui.add_space(24.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Click any scenario row to inspect its Potential breakdown, friend anchors, tie walls, and local run trend.",
+                                        )
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(12.0),
+                                    );
+                                    return;
+                                };
+
+                                let row = &self.all_rows[row_idx];
+                                let bd = &row.potential_breakdown;
+                                let lstats = self.local_stats.get(&row.scenario_name);
+                                let best_friend_pct = self
+                                    .scores
+                                    .get(&row.lid)
+                                    .and_then(|sr| sr.friends.iter().min_by_key(|f| f.rank))
+                                    .and_then(|f| {
+                                        crate::scoring::calculate_rank_percentile(
+                                            f.rank,
+                                            row.entries,
+                                        )
+                                    });
+
+                                // Scenario header + Potential badge
+                                ui.label(theme::bold_text(
+                                    &row.scenario_name,
+                                    13.5,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.add_space(4.0);
+
+                                ui.horizontal(|ui| {
+                                    let pot_color = if bd.is_unsynced_played {
+                                        theme::ORANGE
+                                    } else if bd.final_potential > 0 {
+                                        theme::AUTOPLAY_GREEN
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    };
+                                    let pot_label = if bd.is_unsynced_played {
+                                        "Unsynced".to_string()
+                                    } else {
+                                        format!("Potential: {}", format_with_commas(bd.final_potential))
+                                    };
+                                    ui.label(theme::bold_text(pot_label, 13.0, pot_color));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if theme::icon_button(
+                                            ui,
+                                            theme::ButtonIcon::Play,
+                                            Some("Play"),
+                                            theme::ButtonStyle::solid(theme::PRIMARY_RED),
+                                        )
+                                        .clicked()
+                                        {
+                                            play_requested = Some(row.scenario_name.clone());
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(2.0);
+                                let status_line = if bd.is_unsynced_played {
+                                    format!(
+                                        "{} entries · Played (rank not synced yet)",
+                                        format_with_commas(row.entries)
+                                    )
+                                } else if let (Some(rank), Some(pct)) = (row.my_rank, bd.current_pct)
+                                {
+                                    format!(
+                                        "{} entries · Rank #{} ({:.2}%)",
+                                        format_with_commas(row.entries),
+                                        format_with_commas(rank),
+                                        pct
+                                    )
+                                } else {
+                                    format!(
+                                        "{} entries · Unplayed",
+                                        format_with_commas(row.entries)
+                                    )
+                                };
+                                ui.label(
+                                    RichText::new(status_line)
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(11.5),
+                                );
+
+                                if bd.is_unsynced_played {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "This scenario is in your played list, but its leaderboard rank has not synced yet. Click Refresh to fetch its rank and compute Potential.",
+                                        )
+                                        .color(theme::ORANGE)
+                                        .size(11.5),
+                                    );
+                                    return;
+                                }
+
+                                // 0% - 100% Percentile Gauge
+                                ui.add_space(8.0);
+                                paint_percentile_gauge(
+                                    ui,
+                                    bd.current_pct,
+                                    bd.expected_pct,
+                                    best_friend_pct,
+                                );
+
+                                ui.add_space(10.0);
+                                ui.label(theme::bold_text(
+                                    "EXPECTED PERCENTILE",
+                                    10.5,
+                                    theme::TEXT_SECONDARY,
+                                ));
+                                ui.add_space(3.0);
+
+                                egui::Grid::new("inspector_expected_grid")
+                                    .num_columns(2)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        inspector_kv(
+                                            ui,
+                                            "Pop Curve",
+                                            &format!("{:.1}%", bd.pop_curve_pct),
+                                            theme::TEXT_PRIMARY,
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Aim + Sub-Tags",
+                                            &format!("{:.1}%", bd.aim_subtag_pct),
+                                            theme::TEXT_PRIMARY,
+                                        );
+                                        if let Some(fpct) = bd.friend_anchor_pct {
+                                            inspector_kv(
+                                                ui,
+                                                "Friend Anchor",
+                                                &format!(
+                                                    "{:.1}% ({} fr)",
+                                                    fpct, bd.friend_anchor_count
+                                                ),
+                                                theme::YELLOW,
+                                            );
+                                        } else {
+                                            inspector_kv(
+                                                ui,
+                                                "Friend Anchor",
+                                                "—",
+                                                theme::TEXT_SECONDARY,
+                                            );
+                                        }
+                                        inspector_kv(
+                                            ui,
+                                            "Blended Target",
+                                            &format!(
+                                                "{:.1}% (#{})",
+                                                bd.expected_pct,
+                                                format_with_commas(bd.target_rank)
+                                            ),
+                                            theme::AUTOPLAY_GREEN,
+                                        );
+                                    });
+
+                                if !bd.matched_subtags.is_empty() {
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Tags: {}",
+                                            bd.matched_subtags.join(", ")
+                                        ))
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(11.0),
+                                    );
+                                }
+
+                                ui.add_space(10.0);
+                                ui.label(theme::bold_text(
+                                    "DRIVERS & MODIFIERS",
+                                    10.5,
+                                    theme::TEXT_SECONDARY,
+                                ));
+                                ui.add_space(3.0);
+
+                                egui::Grid::new("inspector_drivers_grid")
+                                    .num_columns(2)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        let base_lbl = if bd.used_stretch_floor {
+                                            "Stretch Floor"
+                                        } else if bd.is_unplayed {
+                                            "Unplayed Est"
+                                        } else {
+                                            "Target Gap"
+                                        };
+                                        inspector_kv(
+                                            ui,
+                                            base_lbl,
+                                            &format!("+{} pts", format_with_commas(bd.base_gain_pts)),
+                                            theme::TEXT_PRIMARY,
+                                        );
+                                        if bd.tie_wall_ranks >= 10 {
+                                            inspector_kv(
+                                                ui,
+                                                "Tie Wall",
+                                                &format!(
+                                                    "{} tied (+{})",
+                                                    format_with_commas(bd.tie_wall_ranks),
+                                                    format_with_commas(bd.tie_wall_bonus)
+                                                ),
+                                                theme::AUTOPLAY_GREEN,
+                                            );
+                                        }
+                                        if let Some(ppl) = bd.leverage_pts_per_1pct {
+                                            inspector_kv(
+                                                ui,
+                                                "Score Leverage",
+                                                &format!(
+                                                    "{}/+1% (x{:.2})",
+                                                    format_with_commas(ppl.round() as i64),
+                                                    bd.leverage_factor
+                                                ),
+                                                theme::YELLOW,
+                                            );
+                                        }
+                                        let dur_str = match bd.duration_secs {
+                                            Some(d) => format!("{d:.0}s (x{:.2}/m)", bd.duration_factor),
+                                            None => "Unknown (60s est)".to_string(),
+                                        };
+                                        inspector_kv(
+                                            ui,
+                                            "Duration",
+                                            &dur_str,
+                                            if bd.duration_secs.is_some() {
+                                                theme::TEXT_PRIMARY
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            },
+                                        );
+                                        if let Some(ratio) = bd.readiness_ratio {
+                                            let r_color = if bd.readiness_factor > 1.02 {
+                                                theme::AUTOPLAY_GREEN
+                                            } else if bd.readiness_factor < 0.98 {
+                                                theme::ORANGE
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            };
+                                            inspector_kv(
+                                                ui,
+                                                "PB Readiness",
+                                                &format!(
+                                                    "{:.1}% PB (x{:.2})",
+                                                    ratio * 100.0,
+                                                    bd.readiness_factor
+                                                ),
+                                                r_color,
+                                            );
+                                        }
+                                        let trend_str = if bd.clean_runs >= 5 {
+                                            format!("x{:.2} ({} clean)", bd.trend_factor, bd.clean_runs)
+                                        } else {
+                                            format!("Neutral ({}/5 runs)", bd.clean_runs)
+                                        };
+                                        inspector_kv(
+                                            ui,
+                                            "Clean Trend",
+                                            &trend_str,
+                                            if bd.trend_factor > 1.01 {
+                                                theme::AUTOPLAY_GREEN
+                                            } else if bd.trend_factor < 0.99 {
+                                                theme::ORANGE
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            },
+                                        );
+                                        inspector_kv(
+                                            ui,
+                                            "Plateau",
+                                            &format!(
+                                                "x{:.2} ({} since PB)",
+                                                bd.plateau_factor, bd.runs_since_pb
+                                            ),
+                                            if bd.plateau_factor < 0.995 {
+                                                theme::ORANGE
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            },
+                                        );
+                                    });
+
+                                // Local Runs Sparkline
+                                if let Some(ls) = lstats
+                                    && ls.clean_recent_scores.len() >= 2
+                                {
+                                    ui.add_space(10.0);
+                                    ui.label(theme::bold_text(
+                                        "RECENT CLEAN RUNS",
+                                        10.5,
+                                        theme::TEXT_SECONDARY,
+                                    ));
+                                    ui.add_space(3.0);
+                                    paint_runs_sparkline(
+                                        ui,
+                                        &ls.clean_recent_scores,
+                                        ls.best_score,
+                                    );
+                                    ui.add_space(2.0);
+                                    let mut caption = format!(
+                                        "{} clean runs",
+                                        ls.clean_recent_scores.len()
+                                    );
+                                    if let Some(best) = ls.best_score {
+                                        caption.push_str(&format!(" · PB {best:.1}"));
+                                    }
+                                    if let Some(med) = ls.recent_median_score {
+                                        caption.push_str(&format!(" · Med {med:.1}"));
+                                    }
+                                    if ls.aborted_count > 0 {
+                                        caption.push_str(&format!(
+                                            " · {} aborts filtered",
+                                            ls.aborted_count
+                                        ));
+                                    }
+                                    ui.label(
+                                        RichText::new(caption)
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(10.8),
+                                    );
+                                }
+                            });
+
+                        // Live Profile Footer
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(theme::bold_text(
+                            format!("LIVE PROFILE · {}", self.potential_profile.name),
+                            10.5,
+                            theme::TEXT_SECONDARY,
+                        ));
+                        let c = &self.global_stats.fitted_curve;
+                        if c.sample_count >= 2 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "1k: {:.1}% · 10k: {:.1}% · 100k: {:.1}%",
+                                    c.pct_at_1k, c.pct_at_10k, c.pct_at_100k
+                                ))
+                                .color(theme::TEXT_PRIMARY)
+                                .size(11.2),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} played · {} friend anchors (hot-reload ON)",
+                                    format_with_commas(c.sample_count as i64),
+                                    c.qualified_friends
+                                ))
+                                .color(theme::TEXT_SECONDARY)
+                                .size(10.8),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Hot-reload watching data/potential_profile.json")
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(10.8),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if theme::secondary_button(ui, "Open JSON", true)
+                                .on_hover_text("Edit data/potential_profile.json to live-tweak")
+                                .clicked()
+                            {
+                                open_profile = true;
+                            }
+                            if theme::secondary_button(ui, "Reset", true)
+                                .on_hover_text("Reset potential_profile.json to defaults")
+                                .clicked()
+                            {
+                                reset_profile = true;
+                            }
+                        });
+                    });
+            });
+
+        if close_panel {
+            self.inspector_open = false;
+        }
+        if let Some(name) = play_requested {
+            self.play_scenario(&name);
+        }
+        if open_profile {
+            if !self.profile_path.exists() {
+                let _ = save_potential_profile(&self.profile_path, &self.potential_profile);
+            }
+            if let Err(err) = open::that(&self.profile_path) {
+                log::warn!("Could not open potential_profile.json: {err}");
+                self.status_text = format!("Profile path: {}", self.profile_path.display());
+            }
+        }
+        if reset_profile {
+            let def = PotentialProfile::default();
+            if let Err(err) = save_potential_profile(&self.profile_path, &def) {
+                log::warn!("Could not reset potential_profile.json: {err}");
+            }
+            self.potential_profile = def;
+            self.status_text = "Reset potential_profile.json to defaults".to_string();
+            self.rebuild_rows();
+        }
+    }
+}
+
+fn inspector_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32) {
+    ui.label(RichText::new(label).color(theme::TEXT_SECONDARY).size(11.5));
+    ui.label(theme::bold_text(value, 11.5, val_color));
+    ui.end_row();
+}
+
+fn paint_percentile_gauge(
+    ui: &mut egui::Ui,
+    current_pct: Option<f64>,
+    expected_pct: f64,
+    friend_pct: Option<f64>,
+) {
+    let w = ui.available_width().max(120.0);
+    let bar_h = 12.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, bar_h + 6.0), Sense::hover());
+    let bar_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left(), rect.top() + 3.0),
+        Vec2::new(rect.width(), bar_h),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(bar_rect, CornerRadius::same(4), theme::INPUT_BG);
+    painter.rect_stroke(
+        bar_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, theme::BORDER_COLOR),
+        egui::StrokeKind::Inside,
+    );
+
+    let x_for = |pct: f64| -> f32 {
+        bar_rect.left() + bar_rect.width() * (pct.clamp(0.0, 100.0) as f32 / 100.0)
+    };
+
+    let target_x = x_for(expected_pct);
+    if let Some(cur) = current_pct {
+        let cur_x = x_for(cur);
+        // Current fill
+        if cur_x > bar_rect.left() + 1.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(bar_rect.min, egui::pos2(cur_x, bar_rect.bottom())),
+                CornerRadius::same(3),
+                egui::Color32::from_rgba_unmultiplied(242, 66, 93, 140),
+            );
+        }
+        // Upside gap highlight (current -> target)
+        if target_x > cur_x + 1.0 {
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(cur_x, bar_rect.top() + 1.0),
+                    egui::pos2(target_x, bar_rect.bottom() - 1.0),
+                ),
+                CornerRadius::ZERO,
+                egui::Color32::from_rgba_unmultiplied(46, 204, 113, 110),
+            );
+        }
+    } else if target_x > bar_rect.left() + 1.0 {
+        painter.rect_filled(
+            egui::Rect::from_min_max(bar_rect.min, egui::pos2(target_x, bar_rect.bottom())),
+            CornerRadius::same(3),
+            egui::Color32::from_rgba_unmultiplied(46, 204, 113, 110),
+        );
+    }
+
+    // Target vertical marker
+    painter.line_segment(
+        [
+            egui::pos2(target_x, bar_rect.top() - 2.0),
+            egui::pos2(target_x, bar_rect.bottom() + 2.0),
+        ],
+        Stroke::new(2.0_f32, theme::AUTOPLAY_GREEN),
+    );
+
+    // Top friend tick
+    if let Some(fp) = friend_pct {
+        let fx = x_for(fp);
+        painter.circle_filled(egui::pos2(fx, bar_rect.center().y), 3.0, theme::YELLOW);
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if let Some(cur) = current_pct {
+            ui.label(
+                RichText::new(format!("You {cur:.1}%"))
+                    .color(theme::PRIMARY_RED)
+                    .size(10.8),
+            );
+        }
+        ui.label(
+            RichText::new(format!("Target {expected_pct:.1}%"))
+                .color(theme::AUTOPLAY_GREEN)
+                .size(10.8),
+        );
+        if let Some(fp) = friend_pct {
+            ui.label(
+                RichText::new(format!("Top Fr {fp:.1}%"))
+                    .color(theme::YELLOW)
+                    .size(10.8),
+            );
+        }
+    });
+}
+
+fn paint_runs_sparkline(ui: &mut egui::Ui, scores: &[f64], best_score: Option<f64>) {
+    let w = ui.available_width().max(120.0);
+    let h = 58.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), theme::INPUT_BG);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, theme::BORDER_COLOR),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut min_v = scores.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut max_v = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if let Some(best) = best_score
+        && best.is_finite()
+    {
+        min_v = min_v.min(best);
+        max_v = max_v.max(best);
+    }
+    let span = (max_v - min_v).max(1e-6);
+    let pad_x = 8.0;
+    let pad_y = 7.0;
+    let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
+    let inner_h = (rect.height() - pad_y * 2.0).max(1.0);
+
+    let y_for = |val: f64| -> f32 {
+        let frac = ((val - min_v) / span).clamp(0.0, 1.0) as f32;
+        rect.bottom() - pad_y - frac * inner_h
+    };
+
+    // PB horizontal reference line
+    if let Some(best) = best_score
+        && best.is_finite()
+    {
+        let pb_y = y_for(best);
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 4.0, pb_y),
+                egui::pos2(rect.right() - 4.0, pb_y),
+            ],
+            Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(251, 191, 36, 120)),
+        );
+    }
+
+    let n = scores.len();
+    let pts: Vec<egui::Pos2> = scores
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| {
+            let x = rect.left() + pad_x + inner_w * (i as f32 / (n - 1).max(1) as f32);
+            egui::pos2(x, y_for(val))
+        })
+        .collect();
+
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            Stroke::new(1.8_f32, theme::PRIMARY_RED),
+        ));
+    }
+    for pt in pts {
+        painter.circle_filled(pt, 2.4, theme::TEXT_PRIMARY);
+    }
 }
 
 impl eframe::App for KovaaksApp {
@@ -2373,11 +3087,14 @@ impl eframe::App for KovaaksApp {
                 self.render_status_and_logs(ui);
             });
 
+        // Optional right-hand Potential Inspector panel
+        self.render_potential_inspector(ctx);
+
         // Main surface card containing search/stats, filter bar, and virtualized table
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
                 left: 14,
-                right: 14,
+                right: if self.inspector_open { 8 } else { 14 },
                 top: 0,
                 bottom: 0,
             }))

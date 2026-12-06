@@ -23,15 +23,21 @@ use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
 use crate::credentials::{CredentialStorage, CredentialStore, NativeCredentialStore};
 use crate::db::{
-    CacheDb, CachedNextRank, ScenarioRecord, ScoreCheck, ScoreCheckBatchItem, ScoreRecord,
+    CacheDb, CachedNextRank, ScenarioRecord, ScoreCheck, ScoreCheckBatchItem, ScoreEventContext,
+    ScoreRecord,
 };
 use crate::logging::{log_memory, release_unused_memory};
 use crate::paths::expand_user_path;
+use crate::potential::{PotentialProfile, load_potential_profile};
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{
     LocalScenarioStats, list_stats_files, parse_local_stats_incremental, parse_stats_filename,
     read_score_from_csv,
 };
+
+/// Shared O(1) snapshot of `(potential_before, expected_pct_before)` per `lid` for passive
+/// ground-truth logging when local runs trigger score updates.
+pub type SharedPotentialSnapshot = Arc<RwLock<HashMap<String, (i64, f64)>>>;
 
 #[derive(Debug)]
 pub enum WorkerEvent {
@@ -40,6 +46,7 @@ pub enum WorkerEvent {
         scores: HashMap<String, ScoreRecord>,
         local_stats: HashMap<String, LocalScenarioStats>,
         zombies: HashSet<String>,
+        user_played_lids: HashSet<String>,
         global_points: i64,
         next_rank: Option<CachedNextRank>,
         password: String,
@@ -54,7 +61,12 @@ pub enum WorkerEvent {
         scores: HashMap<String, ScoreRecord>,
         local_stats: HashMap<String, LocalScenarioStats>,
         zombies: HashSet<String>,
+        user_played_lids: HashSet<String>,
         global_points: i64,
+    },
+    PotentialProfileReloaded {
+        profile: PotentialProfile,
+        message: String,
     },
     ScoresBatchUpdated {
         updates: Vec<(String, Option<ScoreRecord>)>,
@@ -132,20 +144,31 @@ impl UiNotifier {
     }
 }
 
-/// Shared helper to load local stats incrementally and persist any newly parsed CSV files.
+/// Shared helper to load local stats incrementally and persist any newly parsed CSV files & runs.
 pub fn refresh_local_stats_in_db(
     db: &CacheDb,
     stats_dir: &Path,
 ) -> HashMap<String, LocalScenarioStats> {
     let (mut records, mut known_files) = db.load_local_stats_cache().unwrap_or_default();
     let update = parse_local_stats_incremental(stats_dir, &mut records, &mut known_files, None);
-    if (!update.updated_records.is_empty() || !update.newly_parsed_files.is_empty())
-        && let Err(err) =
-            db.save_local_stats_delta(&update.updated_records, &update.newly_parsed_files)
+    if (!update.updated_records.is_empty()
+        || !update.newly_parsed_files.is_empty()
+        || !update.new_run_rows.is_empty())
+        && let Err(err) = db.save_local_stats_delta_with_runs(
+            &update.updated_records,
+            &update.newly_parsed_files,
+            &update.new_run_rows,
+        )
     {
         log::warn!("Could not persist local stats delta: {err}");
     }
     update.stats
+}
+
+fn load_user_played_lid_set(db: &CacheDb) -> HashSet<String> {
+    db.load_user_played_lids()
+        .map(|(_, map)| map.into_keys().collect())
+        .unwrap_or_default()
 }
 
 /// Load SQLite cache, refresh local stats, and unlock OS credentials off the GUI thread.
@@ -169,6 +192,7 @@ pub fn spawn_startup_load(
                 .load_filtered_scenarios_and_scores(config.min_entries)
                 .unwrap_or_default();
             let zombies = db.load_zombies().unwrap_or_default();
+            let user_played_lids = load_user_played_lid_set(&db);
             let global_points = db.compute_global_points().unwrap_or(0);
             let next_rank = db.load_next_rank().ok().flatten();
 
@@ -229,6 +253,7 @@ pub fn spawn_startup_load(
                 scores,
                 local_stats,
                 zombies,
+                user_played_lids,
                 global_points,
                 next_rank,
                 password,
@@ -252,14 +277,118 @@ pub fn spawn_reload_data(db: CacheDb, min_entries: u32, stats_dir: PathBuf, noti
                 .load_filtered_scenarios_and_scores(min_entries)
                 .unwrap_or_default();
             let zombies = db.load_zombies().unwrap_or_default();
+            let user_played_lids = load_user_played_lid_set(&db);
             let global_points = db.compute_global_points().unwrap_or(0);
             notifier.send(WorkerEvent::DataReloaded {
                 scenarios,
                 scores,
                 local_stats,
                 zombies,
+                user_played_lids,
                 global_points,
             });
+        })
+        .ok();
+}
+
+/// Watch `data/potential_profile.json` and emit `PotentialProfileReloaded` on live edits.
+pub fn spawn_profile_watcher(
+    profile_path: PathBuf,
+    initial: PotentialProfile,
+    stop: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    std::thread::Builder::new()
+        .name("kovaaks-profile-watcher".to_string())
+        .spawn(move || {
+            let mut last_profile = initial;
+            let target_name = profile_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+
+            let try_reload = |last: &mut PotentialProfile| {
+                // Brief debounce so atomic renames / two-step editor saves finish flushing.
+                std::thread::sleep(Duration::from_millis(80));
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match load_potential_profile(&profile_path) {
+                    Ok(loaded) => {
+                        if loaded != *last {
+                            let msg = format!(
+                                "Reloaded potential_profile.json ({})",
+                                loaded.name
+                            );
+                            log::info!("{msg}");
+                            *last = loaded.clone();
+                            notifier.send(WorkerEvent::PotentialProfileReloaded {
+                                profile: loaded,
+                                message: msg,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("{err}");
+                        notifier.status(
+                            "potential_profile.json parse error - keeping previous profile",
+                        );
+                    }
+                }
+            };
+
+            if let Some(parent) = profile_path.parent()
+                && parent.exists()
+            {
+                let (ev_tx, ev_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
+                if let Ok(mut watcher) = RecommendedWatcher::new(
+                    move |res| {
+                        let _ = ev_tx.send(res);
+                    },
+                    notify::Config::default(),
+                ) && watcher.watch(parent, RecursiveMode::NonRecursive).is_ok()
+                {
+                    log::info!(
+                        "Profile watcher: watching '{}'",
+                        profile_path.display()
+                    );
+                    while !stop.load(Ordering::Relaxed) {
+                        match ev_rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(Ok(event)) => {
+                                let matches = event.paths.iter().any(|p| {
+                                    p.file_name().is_some_and(|n| n == target_name)
+                                });
+                                if matches {
+                                    // Drain burst events before reloading once.
+                                    while ev_rx.try_recv().is_ok() {}
+                                    try_reload(&mut last_profile);
+                                }
+                            }
+                            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // Fallback: 500ms mtime polling loop.
+            let mut last_mtime = std::fs::metadata(&profile_path)
+                .and_then(|m| m.modified())
+                .ok();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mtime = std::fs::metadata(&profile_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                if mtime != last_mtime {
+                    last_mtime = mtime;
+                    try_reload(&mut last_profile);
+                }
+            }
         })
         .ok();
 }
@@ -718,12 +847,14 @@ pub fn spawn_fetch_all(
                     .load_filtered_scenarios_and_scores(config.min_entries)
                     .unwrap_or_default();
                 let zombies = db.load_zombies().unwrap_or_default();
+                let user_played_lids = load_user_played_lid_set(&db);
                 let global_points = db.compute_global_points().unwrap_or(0);
                 notifier.send(WorkerEvent::DataReloaded {
                     scenarios,
                     scores,
                     local_stats,
                     zombies,
+                    user_played_lids,
                     global_points,
                 });
             };
@@ -1613,6 +1744,7 @@ pub fn spawn_stats_watcher(
     db: CacheDb,
     stats_dir: PathBuf,
     auth: Arc<Mutex<SharedAuth>>,
+    potential_snapshot: SharedPotentialSnapshot,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
@@ -1635,6 +1767,7 @@ pub fn spawn_stats_watcher(
                     stats_dir.clone(),
                     initial_new,
                     Arc::clone(&auth),
+                    Arc::clone(&potential_snapshot),
                     Arc::clone(&stop),
                     notifier.clone(),
                 );
@@ -1675,6 +1808,7 @@ pub fn spawn_stats_watcher(
                                         stats_dir.clone(),
                                         newly_seen,
                                         Arc::clone(&auth),
+                                        Arc::clone(&potential_snapshot),
                                         Arc::clone(&stop),
                                         notifier.clone(),
                                     );
@@ -1714,6 +1848,7 @@ pub fn spawn_stats_watcher(
                                 stats_dir.clone(),
                                 new_files,
                                 Arc::clone(&auth),
+                                Arc::clone(&potential_snapshot),
                                 Arc::clone(&stop),
                                 notifier.clone(),
                             );
@@ -1730,6 +1865,7 @@ fn spawn_handle_new_stats_files(
     stats_dir: PathBuf,
     new_files: Vec<String>,
     auth: Arc<Mutex<SharedAuth>>,
+    potential_snapshot: SharedPotentialSnapshot,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
@@ -1752,7 +1888,8 @@ fn spawn_handle_new_stats_files(
                 });
             }
 
-            // 2. Parse scores from new CSVs with short retries for in-progress writes.
+            // 2. Parse scores from new CSVs with short retries for in-progress writes
+            //    and snapshot pre-play Potential for ground-truth `score_events` logging.
             let mut lids_to_update: HashMap<String, (String, i64, f64)> = HashMap::new();
             for fname in &new_files {
                 let Some((sname, _, _)) = parse_stats_filename(fname) else {
@@ -1777,6 +1914,17 @@ fn spawn_handle_new_stats_files(
                     .or_insert((sname, entries, expected));
             }
 
+            // Capture pre-update Potential & expected percentile snapshot before pushing DataReloaded.
+            let pre_play_map: HashMap<String, (i64, f64)> = potential_snapshot
+                .read()
+                .map(|snap| {
+                    lids_to_update
+                        .keys()
+                        .filter_map(|lid| snap.get(lid).copied().map(|v| (lid.clone(), v)))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             // Refresh local stats in SQLite & push immediate table update.
             let min_entries = auth
                 .lock()
@@ -1787,12 +1935,14 @@ fn spawn_handle_new_stats_files(
                 .load_filtered_scenarios_and_scores(min_entries)
                 .unwrap_or_default();
             let zombies = db.load_zombies().unwrap_or_default();
+            let user_played_lids = load_user_played_lid_set(&db);
             let global_points = db.compute_global_points().unwrap_or(0);
             notifier.send(WorkerEvent::DataReloaded {
                 scenarios,
                 scores,
                 local_stats,
                 zombies,
+                user_played_lids,
                 global_points,
             });
 
@@ -1830,6 +1980,10 @@ fn spawn_handle_new_stats_files(
                 }
             };
 
+            let burst_since = (Local::now().naive_local() - chrono::Duration::minutes(30))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+
             let mut updated = false;
             for (lid, (sname, entries, expected_score)) in lids_to_update {
                 let max_attempts = 5;
@@ -1865,14 +2019,32 @@ fn spawn_handle_new_stats_files(
                                 }
                             }
                             if target_met || attempt == max_attempts - 1 {
+                                let (burst_runs, burst_dur) = db
+                                    .summarize_recent_burst(&sname, &burst_since)
+                                    .unwrap_or((1, None));
+                                let pre = pre_play_map.get(&lid).copied();
+                                let mut ctx_map = HashMap::with_capacity(1);
+                                ctx_map.insert(
+                                    lid.clone(),
+                                    ScoreEventContext {
+                                        potential_before: pre.map(|(p, _)| p),
+                                        expected_pct_before: pre.map(|(_, e)| e),
+                                        recent_runs_count: burst_runs.max(1),
+                                        recent_duration_secs: burst_dur,
+                                    },
+                                );
                                 if db
-                                    .upsert_scores_and_checks_batch(&[(
-                                        lid.clone(),
-                                        entries,
-                                        user,
-                                        friends,
-                                        now_unix_secs_i64(),
-                                    )])
+                                    .upsert_scores_and_checks_batch_logged(
+                                        &[(
+                                            lid.clone(),
+                                            entries,
+                                            user,
+                                            friends,
+                                            now_unix_secs_i64(),
+                                        )],
+                                        "local_run",
+                                        Some(&ctx_map),
+                                    )
                                     .is_ok()
                                 {
                                     updated = true;
@@ -1918,12 +2090,14 @@ fn spawn_handle_new_stats_files(
                     .load_filtered_scenarios_and_scores(min_entries)
                     .unwrap_or_default();
                 let zombies = db.load_zombies().unwrap_or_default();
+                let user_played_lids = load_user_played_lid_set(&db);
                 let global_points = db.compute_global_points().unwrap_or(0);
                 notifier.send(WorkerEvent::DataReloaded {
                     scenarios,
                     scores,
                     local_stats,
                     zombies,
+                    user_played_lids,
                     global_points,
                 });
             }

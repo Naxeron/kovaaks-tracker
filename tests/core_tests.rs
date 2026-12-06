@@ -21,10 +21,15 @@ use kovaaks_tracker::api::{
 use kovaaks_tracker::config::{AppConfig, load_config, save_config};
 use kovaaks_tracker::constants::LAUNCH_MARKER;
 use kovaaks_tracker::db::{
-    CacheDb, CachedNextRank, FriendScore, ScenarioRecord, ScoreCheck, ScoreRecord, UserScore,
+    CacheDb, CachedNextRank, FriendScore, ScenarioRecord, ScoreCheck, ScoreEventContext,
+    ScoreRecord, UserScore,
 };
 use kovaaks_tracker::logging::trim_log_file;
 use kovaaks_tracker::paths::{existing_data_path, migrate_legacy_file};
+use kovaaks_tracker::potential::{
+    PotentialModel, PotentialProfile, extract_subtags, load_potential_profile,
+    save_potential_profile,
+};
 use kovaaks_tracker::rate_limit::{RequestPacer, parse_rate_limit_reset, parse_retry_after};
 use kovaaks_tracker::scoring::{
     NaturalSortKey, PotentialStatsInput, calculate_global_points, calculate_potential_score,
@@ -33,15 +38,17 @@ use kovaaks_tracker::scoring::{
     parse_popularity_metrics,
 };
 use kovaaks_tracker::stats::{
-    LocalScenarioStats, parse_local_stats_incremental, parse_stats_filename, run_order,
+    LocalScenarioStats, parse_local_stats_incremental, parse_stats_filename,
+    read_run_metrics_from_csv, run_order,
 };
 use kovaaks_tracker::table::{
-    FilterState, build_table_rows, compute_auto_hidden_columns, compute_filtered_point_totals,
-    compute_next_rank_breakdown, filter_and_sort_indices,
+    FilterState, build_table_rows, build_table_rows_with_profile, compute_auto_hidden_columns,
+    compute_filtered_point_totals, compute_next_rank_breakdown, filter_and_sort_indices,
 };
 use kovaaks_tracker::worker::{
-    EMPTY_UNCHANGED_TTL_SECS, FetchMode, PLAYED_UNCHANGED_TTL_SECS, fetch_tier_label,
-    filter_startup_pending_stats_files, plan_score_fetch_queue, scores_equivalent,
+    EMPTY_UNCHANGED_TTL_SECS, FetchMode, PLAYED_UNCHANGED_TTL_SECS, UiNotifier, WorkerEvent,
+    fetch_tier_label, filter_startup_pending_stats_files, plan_score_fetch_queue,
+    scores_equivalent, spawn_profile_watcher,
 };
 
 // ---------------------------------------------------------------------------
@@ -671,7 +678,7 @@ fn test_egui_default_fonts_contain_all_ui_symbols() {
     let ctx = egui::Context::default();
     // Run one headless frame to initialize default fonts.
     let _ = ctx.run(egui::RawInput::default(), |_ctx| {});
-    let symbols = ['▶', '▼', '▲', '■', '✓', '—', '…'];
+    let symbols = ['▶', '▼', '▲', '■', '✓', '—', '…', '·', '×'];
     ctx.fonts(|fonts| {
         let font_id = egui::FontId::proportional(13.0);
         for ch in symbols {
@@ -1100,6 +1107,10 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
             pb_observations: 1,
             recent_sample_count: 1,
             runs_today: 1,
+            median_duration_secs: Some(60.0),
+            recent_median_score: Some(50.0),
+            clean_recent_scores: vec![50.0],
+            aborted_count: 0,
         },
     );
 
@@ -1186,4 +1197,533 @@ fn test_pacer_priority_and_rate_limit_reset_parsing() {
         Some(30.0)
     );
     assert_eq!(parse_rate_limit_reset(Some("8.5"), None), Some(8.5));
+}
+
+// ---------------------------------------------------------------------------
+// Potential v2, hot-reload profile, full CSV metrics, abort filtering & telemetry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_guard() {
+    assert!(extract_subtags("StaticSwitchingVox", Some("Target Switching")).contains(&"ts_switch"));
+    assert!(extract_subtags("1w6ts reload v2", Some("Clicking")).contains(&"static_1w"));
+    assert!(extract_subtags("Jumbo Tile Frenzy", None).contains(&"tile_frenzy"));
+
+    // Build a realistic 16-scenario catalog with a clear population slope (70% @ 1k -> 98% @ 100k)
+    // and a correlated friend sharing 12+ scenarios.
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    let pop_samples: &[(i64, i64, i64)] = &[
+        // (entries, user_rank, friend_rank)
+        (1_000, 300, 320),
+        (1_200, 340, 360),
+        (1_500, 400, 430),
+        (2_000, 420, 460),
+        (3_000, 540, 600),
+        (5_000, 600, 650),
+        (8_000, 800, 900),
+        (10_000, 800, 900),
+        (20_000, 1_100, 1_300),
+        (40_000, 1_200, 1_500),
+        (60_000, 1_500, 1_800),
+        (100_000, 1_600, 2_000),
+    ];
+    for (idx, &(entries, ur, fr)) in pop_samples.iter().enumerate() {
+        let lid = format!("base_{idx}");
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("Base Tracking {idx}"),
+            entries,
+            aim_type: Some("Tracking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+        });
+        scores.insert(
+            lid,
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: ur,
+                    score: "500".to_string(),
+                    date: "2026-10-01".to_string(),
+                }),
+                friends: vec![FriendScore {
+                    friend: "AnchorFriend".to_string(),
+                    rank: fr,
+                    score: "490".to_string(),
+                    date: "2026-10-01".to_string(),
+                }],
+            },
+        );
+    }
+
+    // Target 1: Underperformed 100k scenario (89% vs ~98% expected)
+    scenarios.push(ScenarioRecord {
+        lid: "big_under".to_string(),
+        name: "beanTS".to_string(),
+        entries: 100_000,
+        aim_type: Some("Target Switching".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    });
+    scores.insert(
+        "big_under".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 11_000, // 89%
+                score: "130".to_string(),
+                date: "2026-10-01".to_string(),
+            }),
+            friends: vec![FriendScore {
+                friend: "AnchorFriend".to_string(),
+                rank: 2_200, // 97.8%
+                score: "145".to_string(),
+                date: "2026-10-01".to_string(),
+            }],
+        },
+    );
+
+    // Target 2: Exact-score tie wall (friend tied at score 5000, 400 ranks ahead)
+    scenarios.push(ScenarioRecord {
+        lid: "tie_wall".to_string(),
+        name: "Tie Wall Map".to_string(),
+        entries: 50_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    });
+    scores.insert(
+        "tie_wall".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 900, // already 98.2% (above baseline)
+                score: "5000".to_string(),
+                date: "2026-10-01".to_string(),
+            }),
+            friends: vec![FriendScore {
+                friend: "TieFriend".to_string(),
+                rank: 500, // 400 tied ranks ahead!
+                score: "5000".to_string(),
+                date: "2026-10-01".to_string(),
+            }],
+        },
+    );
+
+    // Target 3: High local score leverage (+0.5% score -> +1,500 ranks)
+    scenarios.push(ScenarioRecord {
+        lid: "high_lev".to_string(),
+        name: "Leverage Map".to_string(),
+        entries: 50_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    });
+    scores.insert(
+        "high_lev".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 4_000,
+                score: "1000".to_string(),
+                date: "2026-10-01".to_string(),
+            }),
+            friends: vec![FriendScore {
+                friend: "CloseFriend".to_string(),
+                rank: 2_500,
+                score: "1005".to_string(), // +0.5% score -> 3,000 pts/+1%
+                date: "2026-10-01".to_string(),
+            }],
+        },
+    );
+
+    // Target 4: Unsynced played scenario (present in user_played_lids, missing user_rank)
+    scenarios.push(ScenarioRecord {
+        lid: "unsynced".to_string(),
+        name: "Unsynced Map".to_string(),
+        entries: 10_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    });
+
+    let profile = PotentialProfile::default();
+    let model = PotentialModel::fit(&scenarios, &scores, profile.clone());
+    assert!(model.curve.slope > 0.8, "should fit positive logit-population slope");
+    assert!(model.curve.pct_at_100k > model.curve.pct_at_1k + 15.0);
+    assert_eq!(model.curve.qualified_friends, 1);
+
+    let played_lids = HashSet::from(["unsynced".to_string()]);
+
+    // 1. Underperformed 100k scenario gets high expected_pct & huge potential (not buried at stretch floor).
+    let bd_big = model.evaluate_scenario(
+        &scenarios[12],
+        scores.get("big_under"),
+        None,
+        &played_lids,
+    );
+    assert!(bd_big.expected_pct > 95.0, "expected >95%, got {}", bd_big.expected_pct);
+    assert!(bd_big.final_potential > 6_000, "got {}", bd_big.final_potential);
+    assert_eq!(bd_big.friend_anchor_count, 1);
+
+    // 2. Tie wall detects 400 tied ranks and boosts above pure 10% stretch floor (~90).
+    let bd_tie = model.evaluate_scenario(
+        &scenarios[13],
+        scores.get("tie_wall"),
+        None,
+        &played_lids,
+    );
+    assert_eq!(bd_tie.tie_wall_ranks, 400);
+    assert!(bd_tie.tie_wall_bonus > 100);
+    assert!(bd_tie.final_potential >= 240);
+
+    // 3. Score leverage detects ~3,000 pts/+1% and applies >1.0 multiplier.
+    let bd_lev = model.evaluate_scenario(
+        &scenarios[14],
+        scores.get("high_lev"),
+        None,
+        &played_lids,
+    );
+    let ppl = bd_lev.leverage_pts_per_1pct.unwrap();
+    assert!((ppl - 3_000.0).abs() < 1.0);
+    assert!(bd_lev.leverage_factor > 1.05);
+
+    // 4. Unsynced played scenario is guarded to 0 potential when guard_unsynced_played=true.
+    let bd_unsynced = model.evaluate_scenario(&scenarios[15], None, None, &played_lids);
+    assert!(bd_unsynced.is_unsynced_played);
+    assert_eq!(bd_unsynced.final_potential, 0);
+
+    // 5. Duration normalization scales 30s scenarios ~2x relative to 60s baseline.
+    let now_dt = NaiveDateTime::parse_from_str("2026-10-01T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let short_ls = LocalScenarioStats {
+        count: 6,
+        last_played: now_dt,
+        trend: 1.0,
+        runs_since_recent_pb: 0,
+        best_score: Some(130.0),
+        runs_since_pb: 0,
+        pb_observations: 6,
+        recent_sample_count: 6,
+        runs_today: 1,
+        median_duration_secs: Some(30.0),
+        recent_median_score: Some(128.0), // 98.5% readiness boost
+        clean_recent_scores: vec![125.0, 127.0, 128.0, 128.0, 129.0, 130.0],
+        aborted_count: 0,
+    };
+    let bd_short = model.evaluate_scenario(
+        &scenarios[12],
+        scores.get("big_under"),
+        Some(&short_ls),
+        &played_lids,
+    );
+    assert!((bd_short.duration_factor - 2.0).abs() < 1e-6);
+    assert!(bd_short.readiness_factor > 1.05);
+    assert!(bd_short.final_potential > bd_big.final_potential);
+
+    // Verify build_table_rows_with_profile populates fitted_curve & row breakdowns cleanly.
+    let (rows, stats) = build_table_rows_with_profile(
+        &scenarios,
+        &scores,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        500_000,
+        &profile,
+        &played_lids,
+    );
+    assert_eq!(rows.len(), scenarios.len());
+    assert!(stats.fitted_curve.sample_count >= 12);
+    let unsynced_row = rows.iter().find(|r| r.lid == "unsynced").unwrap();
+    assert!(unsynced_row.potential_breakdown.is_unsynced_played);
+    assert_eq!(unsynced_row.cells[5], "0");
+}
+
+#[test]
+fn test_potential_profile_atomic_persistence_and_sanitization() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("potential_profile.json");
+
+    // Missing file auto-creates default JSON.
+    let def = load_potential_profile(&path).unwrap();
+    assert_eq!(def, PotentialProfile::default());
+    assert!(path.exists());
+
+    // Custom values round-trip cleanly and sanitize out-of-range fields.
+    let custom = PotentialProfile {
+        name: "My Custom Climb".to_string(),
+        friend_anchor_weight: 1.5,
+        tie_wall_weight: 99.0, // clamped to 2.0
+        plateau_start_runs: 0, // clamped to 1
+        duration_normalize: false,
+        ..Default::default()
+    };
+    save_potential_profile(&path, &custom).unwrap();
+    let loaded = load_potential_profile(&path).unwrap();
+    assert_eq!(loaded.name, "My Custom Climb");
+    assert!((loaded.friend_anchor_weight - 1.5).abs() < 1e-9);
+    assert!((loaded.tie_wall_weight - 2.0).abs() < 1e-9);
+    assert_eq!(loaded.plateau_start_runs, 1);
+    assert!(!loaded.duration_normalize);
+
+    // Invalid JSON returns Err so live watcher preserves previous valid profile.
+    fs::write(&path, "{ invalid json").unwrap();
+    assert!(load_potential_profile(&path).is_err());
+}
+
+#[test]
+fn test_csv_full_metrics_abort_filtering_run_history_and_schema_migration() {
+    let dir = TempDir::new().unwrap();
+    let stats_dir = dir.path().join("stats");
+    fs::create_dir_all(&stats_dir).unwrap();
+
+    let clean1 = "beanTS - Challenge - 2026.10.01-12.00.00 Stats.csv";
+    let abort_early = "beanTS - Challenge - 2026.10.01-12.01.10 Stats.csv";
+    let abort_rapid = "beanTS - Challenge - 2026.10.01-12.01.20 Stats.csv";
+    let clean2 = "beanTS - Challenge - 2026.10.01-12.03.00 Stats.csv";
+
+    fs::write(
+        stats_dir.join(clean1),
+        "Weapon,Shots,Hits,Damage Done,Damage Possible,Efficiency,Cheated,OverShots\n\
+         SemiAuto,100,80,8000.0,10000.0,0.80,0,0\n\n\
+         Kills:,40\nFight Time:,60.0\nTime Remaining:,0.0\nPause Count:,0\nPause Duration:,0.0\nScore:,120.0\n",
+    )
+    .unwrap();
+    // Instant restart at 2.2s with 57.8s remaining.
+    fs::write(
+        stats_dir.join(abort_early),
+        "Kills:,1\nFight Time:,2.2\nTime Remaining:,57.8\nScore:,12.0\n",
+    )
+    .unwrap();
+    // Rapid low-score restart 10s later without Time Remaining.
+    fs::write(
+        stats_dir.join(abort_rapid),
+        "Kills:,2\nFight Time:,8.0\nTime Remaining:,52.0\nScore:,18.0\n",
+    )
+    .unwrap();
+    // Second clean completed run improving PB.
+    fs::write(
+        stats_dir.join(clean2),
+        "Weapon,Shots,Hits,Damage Done,Damage Possible,Efficiency,Cheated,OverShots\n\
+         SemiAuto,100,88,8800.0,10000.0,0.88,0,0\n\n\
+         Kills:,44\nFight Time:,60.0\nTime Remaining:,0.0\nPause Count:,1\nPause Duration:,2.5\nScore:,132.0\n",
+    )
+    .unwrap();
+
+    let parsed = read_run_metrics_from_csv(&stats_dir.join(clean2)).unwrap();
+    assert!((parsed.score - 132.0).abs() < 1e-9);
+    assert_eq!(parsed.duration_secs, Some(60.0));
+    assert_eq!(parsed.kills, Some(44));
+    assert_eq!(parsed.shots, Some(100));
+    assert_eq!(parsed.hits, Some(88));
+    assert!((parsed.accuracy.unwrap() - 0.88).abs() < 1e-6);
+    assert_eq!(parsed.pause_count, Some(1));
+
+    let mut cached = HashMap::new();
+    let mut known = HashSet::new();
+    let now = NaiveDateTime::parse_from_str("2026-10-01T12:15:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let upd = parse_local_stats_incremental(&stats_dir, &mut cached, &mut known, Some(now));
+
+    let st = &upd.stats["beanTS"];
+    assert_eq!(st.count, 2, "aborted restarts must not inflate clean run count");
+    assert_eq!(st.aborted_count, 2);
+    assert_eq!(st.best_score, Some(132.0));
+    assert_eq!(st.median_duration_secs, Some(60.0));
+    assert_eq!(st.clean_recent_scores, vec![120.0, 132.0]);
+    assert_eq!(st.recent_median_score, Some(126.0));
+    assert_eq!(upd.new_run_rows.len(), 4);
+    assert_eq!(
+        upd.new_run_rows.iter().filter(|r| r.is_aborted).count(),
+        2
+    );
+
+    // Persist into SQLite & verify run_history + summarize_recent_burst.
+    let db_path = dir.path().join("cache.sqlite");
+    let db = CacheDb::open_at(&db_path).unwrap();
+    db.save_local_stats_delta_with_runs(
+        &upd.updated_records,
+        &upd.newly_parsed_files,
+        &upd.new_run_rows,
+    )
+    .unwrap();
+
+    let hist = db.load_run_history_for_scenario("beanTS", 10).unwrap();
+    assert_eq!(hist.len(), 4);
+    let (burst_runs, burst_dur) = db
+        .summarize_recent_burst("beanTS", "2026-10-01T11:50:00")
+        .unwrap();
+    assert_eq!(burst_runs, 2);
+    assert_eq!(burst_dur, Some(120.0));
+
+    // Reload local stats cache from SQLite to confirm new columns round-trip cleanly.
+    let (reloaded_records, _) = db.load_local_stats_cache().unwrap();
+    assert_eq!(reloaded_records["beanTS"].aborted_count, 2);
+    assert_eq!(reloaded_records["beanTS"].recent_durations, vec![60.0, 60.0]);
+
+    // Verify idempotent migration from a legacy v3 `local_stats` schema lacking new columns.
+    let legacy_path = dir.path().join("legacy.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&legacy_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE local_stats (
+                scenario_name TEXT PRIMARY KEY,
+                count INTEGER NOT NULL,
+                last_played TEXT NOT NULL,
+                recent_scores_json TEXT NOT NULL,
+                trend REAL NOT NULL,
+                runs_since_recent_pb INTEGER NOT NULL,
+                best_score REAL,
+                best_score_file TEXT,
+                runs_since_pb INTEGER NOT NULL,
+                pb_observations INTEGER NOT NULL,
+                recent_sample_count INTEGER NOT NULL
+            );",
+        )
+        .unwrap();
+    }
+    let migrated_db = CacheDb::open_at(&legacy_path).unwrap();
+    let (recs, _) = migrated_db.load_local_stats_cache().unwrap();
+    assert!(recs.is_empty());
+}
+
+#[test]
+fn test_score_events_logging_for_local_runs_and_refresh_deltas() {
+    let dir = TempDir::new().unwrap();
+    let db = CacheDb::open_at(dir.path().join("cache.sqlite")).unwrap();
+    db.replace_scenarios(&[
+        ("10".to_string(), "beanTS".to_string(), 100_000, Some("Target Switching".to_string())),
+        ("20".to_string(), "New Map".to_string(), 5_000, Some("Clicking".to_string())),
+    ])
+    .unwrap();
+    db.reset_score_checks_if_account_changed("Alice").unwrap();
+
+    // 1. Initial refresh backfill of an existing score must NOT spam score_events.
+    db.upsert_scores_and_checks_batch(&[(
+        "10".to_string(),
+        100_000,
+        Some(UserScore {
+            rank: 10_000,
+            score: "130".to_string(),
+            date: "2026-10-01".to_string(),
+        }),
+        vec![],
+        1_700_000_000,
+    )])
+    .unwrap();
+    assert!(db.load_recent_score_events(10).unwrap().is_empty());
+
+    // Mark "20" as previously checked empty (unplayed).
+    db.upsert_scores_and_checks_batch(&[("20".to_string(), 5_000, None, vec![], 1_700_000_010)])
+        .unwrap();
+    assert!(db.load_recent_score_events(10).unwrap().is_empty());
+
+    // 2. Local run improves rank 10,000 -> 6,500 while entries grew 100,000 -> 100,200.
+    let mut ctx = HashMap::new();
+    ctx.insert(
+        "10".to_string(),
+        ScoreEventContext {
+            potential_before: Some(8_100),
+            expected_pct_before: Some(98.0),
+            recent_runs_count: 2,
+            recent_duration_secs: Some(120.0),
+        },
+    );
+    db.upsert_scores_and_checks_batch_logged(
+        &[(
+            "10".to_string(),
+            100_200,
+            Some(UserScore {
+                rank: 6_500,
+                score: "142".to_string(),
+                date: "2026-10-02".to_string(),
+            }),
+            vec![],
+            1_700_000_500,
+        )],
+        "local_run",
+        Some(&ctx),
+    )
+    .unwrap();
+
+    // 3. Previously empty-checked scenario gets its first score on a refresh.
+    db.upsert_scores_and_checks_batch(&[(
+        "20".to_string(),
+        5_000,
+        Some(UserScore {
+            rank: 500,
+            score: "95".to_string(),
+            date: "2026-10-02".to_string(),
+        }),
+        vec![],
+        1_700_000_600,
+    )])
+    .unwrap();
+
+    let events = db.load_recent_score_events(10).unwrap();
+    assert_eq!(events.len(), 2);
+
+    // Newest first: first score on "New Map"
+    assert_eq!(events[0].lid, "20");
+    assert_eq!(events[0].trigger, "refresh");
+    assert_eq!(events[0].rank_before, None);
+    assert_eq!(events[0].rank_after, 500);
+    assert_eq!(events[0].climb_points_delta, 4_500);
+
+    // Second newest: local_run on "beanTS" separates climb (+3,500) from net (+3,700 incl. 200 entry drift)
+    assert_eq!(events[1].lid, "10");
+    assert_eq!(events[1].trigger, "local_run");
+    assert_eq!(events[1].rank_before, Some(10_000));
+    assert_eq!(events[1].rank_after, 6_500);
+    assert_eq!(events[1].climb_points_delta, 3_500);
+    assert_eq!(events[1].net_points_delta, 3_700);
+    assert_eq!(events[1].potential_before, Some(8_100));
+    assert_eq!(events[1].expected_pct_before, Some(98.0));
+    assert_eq!(events[1].recent_runs_count, 2);
+    assert_eq!(events[1].recent_duration_secs, Some(120.0));
+
+    // Switching accounts clears score_events too.
+    assert!(db.reset_score_checks_if_account_changed("Bob").unwrap());
+    assert!(db.load_recent_score_events(10).unwrap().is_empty());
+}
+
+#[test]
+fn test_profile_watcher_live_reloads_on_edit() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let profile_path = dir.path().join("potential_profile.json");
+    let initial = load_potential_profile(&profile_path).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let notifier = UiNotifier::new(tx, Arc::new(|| {}));
+    spawn_profile_watcher(
+        profile_path.clone(),
+        initial.clone(),
+        Arc::clone(&stop),
+        notifier,
+    );
+
+    // Give watcher a moment to arm, then save a modified profile atomically.
+    std::thread::sleep(Duration::from_millis(120));
+    let updated = PotentialProfile {
+        name: "Live Tweaked".to_string(),
+        friend_anchor_weight: 1.4,
+        ..initial
+    };
+    save_potential_profile(&profile_path, &updated).unwrap();
+
+    let mut received = None;
+    for _ in 0..20 {
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(WorkerEvent::PotentialProfileReloaded { profile, .. }) => {
+                received = Some(profile);
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let reloaded = received.expect("expected PotentialProfileReloaded event after editing JSON");
+    assert_eq!(reloaded.name, "Live Tweaked");
+    assert!((reloaded.friend_anchor_weight - 1.4).abs() < 1e-9);
 }

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::constants::{LOCAL_STATS_CACHE_VERSION, MAX_HISTORY_POINTS};
 use crate::scoring::{TimelineMetricsPlan, parse_iso_dt};
-use crate::stats::LocalStatRecord;
+use crate::stats::{LocalStatRecord, RunHistoryRow};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UserScore {
@@ -56,6 +56,36 @@ pub struct ScoreCheck {
 
 /// `(lid, entries_at_check, user, friends, checked_at_unix)`
 pub type ScoreCheckBatchItem = (String, i64, Option<UserScore>, Vec<FriendScore>, i64);
+
+/// Optional pre-play snapshot attached when logging `score_events` (e.g. from local CSV auto-sync).
+#[derive(Debug, Clone, Default)]
+pub struct ScoreEventContext {
+    pub potential_before: Option<i64>,
+    pub expected_pct_before: Option<f64>,
+    pub recent_runs_count: u32,
+    pub recent_duration_secs: Option<f64>,
+}
+
+/// Logged before/after rank & score transition for ground-truth Potential calibration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScoreEventRecord {
+    pub recorded_at: i64,
+    pub lid: String,
+    pub scenario_name: String,
+    pub trigger: String,
+    pub entries_before: Option<i64>,
+    pub entries_after: i64,
+    pub rank_before: Option<i64>,
+    pub rank_after: i64,
+    pub score_before: Option<String>,
+    pub score_after: String,
+    pub climb_points_delta: i64,
+    pub net_points_delta: i64,
+    pub potential_before: Option<i64>,
+    pub expected_pct_before: Option<f64>,
+    pub recent_runs_count: u32,
+    pub recent_duration_secs: Option<f64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedNextRank {
@@ -154,12 +184,60 @@ impl CacheDb {
                 best_score_file TEXT,
                 runs_since_pb INTEGER NOT NULL,
                 pb_observations INTEGER NOT NULL,
-                recent_sample_count INTEGER NOT NULL
+                recent_sample_count INTEGER NOT NULL,
+                recent_durations_json TEXT NOT NULL DEFAULT '[]',
+                recent_median_score REAL,
+                aborted_count INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS known_stat_files (
                 filename TEXT PRIMARY KEY
             );
+
+            CREATE TABLE IF NOT EXISTS run_history (
+                filename TEXT PRIMARY KEY,
+                scenario_name TEXT NOT NULL,
+                played_at TEXT NOT NULL,
+                score REAL NOT NULL,
+                duration_secs REAL,
+                time_remaining_secs REAL,
+                kills INTEGER,
+                shots INTEGER,
+                hits INTEGER,
+                accuracy REAL,
+                pause_count INTEGER,
+                pause_duration_secs REAL,
+                is_pb INTEGER NOT NULL DEFAULT 0,
+                is_aborted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_run_history_scenario_time
+                ON run_history(scenario_name, played_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_run_history_played_at
+                ON run_history(played_at DESC);
+
+            CREATE TABLE IF NOT EXISTS score_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_at INTEGER NOT NULL,
+                lid TEXT NOT NULL,
+                scenario_name TEXT NOT NULL,
+                trigger TEXT NOT NULL,
+                entries_before INTEGER,
+                entries_after INTEGER NOT NULL,
+                rank_before INTEGER,
+                rank_after INTEGER NOT NULL,
+                score_before TEXT,
+                score_after TEXT NOT NULL,
+                climb_points_delta INTEGER NOT NULL,
+                net_points_delta INTEGER NOT NULL,
+                potential_before INTEGER,
+                expected_pct_before REAL,
+                recent_runs_count INTEGER NOT NULL DEFAULT 0,
+                recent_duration_secs REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_score_events_time
+                ON score_events(recorded_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_score_events_lid
+                ON score_events(lid, recorded_at DESC);
 
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -167,6 +245,37 @@ impl CacheDb {
             );
             "#,
         )?;
+        Self::ensure_local_stats_columns(&conn)?;
+        Ok(())
+    }
+
+    fn ensure_local_stats_columns(conn: &Connection) -> rusqlite::Result<()> {
+        let mut existing = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(local_stats)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for r in rows {
+                existing.insert(r?);
+            }
+        }
+        if !existing.contains("recent_durations_json") {
+            conn.execute(
+                "ALTER TABLE local_stats ADD COLUMN recent_durations_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+        if !existing.contains("recent_median_score") {
+            conn.execute(
+                "ALTER TABLE local_stats ADD COLUMN recent_median_score REAL",
+                [],
+            )?;
+        }
+        if !existing.contains("aborted_count") {
+            conn.execute(
+                "ALTER TABLE local_stats ADD COLUMN aborted_count INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -378,6 +487,7 @@ impl CacheDb {
         if switched {
             tx.execute("DELETE FROM scores", [])?;
             tx.execute("DELETE FROM score_checks", [])?;
+            tx.execute("DELETE FROM score_events", [])?;
             tx.execute("DELETE FROM user_played_lids", [])?;
             tx.execute("DELETE FROM meta WHERE key = 'user_played_total'", [])?;
         }
@@ -477,11 +587,38 @@ impl CacheDb {
         conn: &mut Connection,
         batch: &[ScoreCheckBatchItem],
     ) -> rusqlite::Result<()> {
+        Self::upsert_scores_and_checks_on_conn_logged(conn, batch, "refresh", None)
+    }
+
+    /// Upsert scores, record check timestamps/entries, and passively append any meaningful
+    /// before/after rank or score delta into `score_events` for ground-truth Potential calibration.
+    pub fn upsert_scores_and_checks_on_conn_logged(
+        conn: &mut Connection,
+        batch: &[ScoreCheckBatchItem],
+        trigger: &str,
+        contexts: Option<&HashMap<String, ScoreEventContext>>,
+    ) -> rusqlite::Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
+        let is_local_run = trigger == "local_run";
         let tx = conn.transaction()?;
         {
+            let mut select_prev = tx.prepare(
+                "SELECT sc.user_rank, sc.user_score, chk.checked_entries, chk.has_scores, s.name
+                 FROM scenarios s
+                 LEFT JOIN scores sc ON sc.lid = s.lid
+                 LEFT JOIN score_checks chk ON chk.lid = s.lid
+                 WHERE s.lid = ?1",
+            )?;
+            let mut insert_event = tx.prepare(
+                "INSERT INTO score_events(
+                    recorded_at, lid, scenario_name, trigger,
+                    entries_before, entries_after, rank_before, rank_after,
+                    score_before, score_after, climb_points_delta, net_points_delta,
+                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
             let mut upsert = tx.prepare(
                 "INSERT INTO scores(lid, user_rank, user_score, user_date, friends_json)
                  VALUES (?1, ?2, ?3, ?4, ?5)
@@ -501,6 +638,81 @@ impl CacheDb {
                     has_scores = excluded.has_scores",
             )?;
             for (lid, entries, user, friends, checked_at) in batch {
+                if let Some(u) = user.as_ref()
+                    && *entries >= 1
+                    && u.rank >= 1
+                    && u.rank <= *entries
+                {
+                    struct PrevScoreRow {
+                        rank: Option<i64>,
+                        score: Option<String>,
+                        checked_entries: Option<i64>,
+                        has_scores: Option<i64>,
+                        name: String,
+                    }
+                    let prev: Option<PrevScoreRow> = select_prev
+                        .query_row([lid], |r| {
+                            Ok(PrevScoreRow {
+                                rank: r.get(0)?,
+                                score: r.get(1)?,
+                                checked_entries: r.get(2)?,
+                                has_scores: r.get(3)?,
+                                name: r.get(4)?,
+                            })
+                        })
+                        .optional()?;
+                    let (old_rank, old_score, old_entries, old_has_scores, scenario_name) =
+                        match prev {
+                            Some(p) => (
+                                p.rank,
+                                p.score,
+                                p.checked_entries,
+                                p.has_scores.map(|v| v != 0),
+                                p.name,
+                            ),
+                            None => (None, None, None, None, String::new()),
+                        };
+                    let rank_or_score_changed = old_rank.is_some()
+                        && (old_rank != Some(u.rank)
+                            || old_score
+                                .as_deref()
+                                .is_none_or(|os| !scores_str_equivalent(os, &u.score)));
+                    let newly_played_after_empty =
+                        old_rank.is_none() && old_has_scores == Some(false);
+
+                    if is_local_run || rank_or_score_changed || newly_played_after_empty {
+                        let climb_points_delta = match old_rank {
+                            Some(prev_r) => prev_r - u.rank,
+                            None => (*entries - u.rank).max(0),
+                        };
+                        let new_pts = (*entries - u.rank).max(0);
+                        let old_pts = match old_rank {
+                            Some(prev_r) => (old_entries.unwrap_or(*entries) - prev_r).max(0),
+                            None => 0,
+                        };
+                        let net_points_delta = new_pts - old_pts;
+                        let ctx = contexts.and_then(|m| m.get(lid));
+                        insert_event.execute(params![
+                            checked_at,
+                            lid,
+                            scenario_name,
+                            trigger,
+                            old_entries,
+                            entries,
+                            old_rank,
+                            u.rank,
+                            old_score,
+                            u.score,
+                            climb_points_delta,
+                            net_points_delta,
+                            ctx.and_then(|c| c.potential_before),
+                            ctx.and_then(|c| c.expected_pct_before),
+                            ctx.map(|c| c.recent_runs_count as i64).unwrap_or(0),
+                            ctx.and_then(|c| c.recent_duration_secs),
+                        ])?;
+                    }
+                }
+
                 let has_scores = user.is_some() || !friends.is_empty();
                 if !has_scores {
                     delete.execute([lid])?;
@@ -540,6 +752,109 @@ impl CacheDb {
         }
         let mut conn = self.connect()?;
         Self::upsert_scores_and_checks_on_conn(&mut conn, batch)
+    }
+
+    /// Upsert scores, checks, and logged `score_events` with explicit trigger and optional pre-play context.
+    pub fn upsert_scores_and_checks_batch_logged(
+        &self,
+        batch: &[ScoreCheckBatchItem],
+        trigger: &str,
+        contexts: Option<&HashMap<String, ScoreEventContext>>,
+    ) -> rusqlite::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        Self::upsert_scores_and_checks_on_conn_logged(&mut conn, batch, trigger, contexts)
+    }
+
+    /// Load the most recent `score_events` rows (newest first).
+    pub fn load_recent_score_events(&self, limit: usize) -> rusqlite::Result<Vec<ScoreEventRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT recorded_at, lid, scenario_name, trigger,
+                    entries_before, entries_after, rank_before, rank_after,
+                    score_before, score_after, climb_points_delta, net_points_delta,
+                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs
+             FROM score_events
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(ScoreEventRecord {
+                recorded_at: r.get(0)?,
+                lid: r.get(1)?,
+                scenario_name: r.get(2)?,
+                trigger: r.get(3)?,
+                entries_before: r.get(4)?,
+                entries_after: r.get(5)?,
+                rank_before: r.get(6)?,
+                rank_after: r.get(7)?,
+                score_before: r.get(8)?,
+                score_after: r.get(9)?,
+                climb_points_delta: r.get(10)?,
+                net_points_delta: r.get(11)?,
+                potential_before: r.get(12)?,
+                expected_pct_before: r.get(13)?,
+                recent_runs_count: r.get::<_, i64>(14)?.max(0) as u32,
+                recent_duration_secs: r.get(15)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Load recent `run_history` rows for a scenario (newest first).
+    pub fn load_run_history_for_scenario(
+        &self,
+        scenario_name: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<RunHistoryRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT filename, scenario_name, played_at, score,
+                    duration_secs, time_remaining_secs, kills, shots, hits, accuracy,
+                    pause_count, pause_duration_secs, is_pb, is_aborted
+             FROM run_history
+             WHERE scenario_name = ?1
+             ORDER BY played_at DESC, filename DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![scenario_name, limit as i64], |r| {
+            Ok(RunHistoryRow {
+                filename: r.get(0)?,
+                scenario_name: r.get(1)?,
+                played_at: r.get(2)?,
+                score: r.get(3)?,
+                duration_secs: r.get(4)?,
+                time_remaining_secs: r.get(5)?,
+                kills: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                shots: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
+                hits: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+                accuracy: r.get(9)?,
+                pause_count: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
+                pause_duration_secs: r.get(11)?,
+                is_pb: r.get::<_, i64>(12)? != 0,
+                is_aborted: r.get::<_, i64>(13)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Sum clean run count & duration for a scenario since `since_iso` (`%Y-%m-%dT%H:%M:%S`).
+    pub fn summarize_recent_burst(
+        &self,
+        scenario_name: &str,
+        since_iso: &str,
+    ) -> rusqlite::Result<(u32, Option<f64>)> {
+        let conn = self.connect()?;
+        let (cnt, dur_sum): (i64, Option<f64>) = conn.query_row(
+            "SELECT COUNT(*), SUM(duration_secs)
+             FROM run_history
+             WHERE scenario_name = ?1 AND played_at >= ?2 AND is_aborted = 0",
+            params![scenario_name, since_iso],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((cnt.max(0) as u32, dur_sum.filter(|&d| d > 0.0)))
     }
 
     /// Upsert a batch of score updates (omitting empty entries to keep DB lean).
@@ -637,13 +952,17 @@ impl CacheDb {
             let mut stmt = conn.prepare(
                 "SELECT scenario_name, count, last_played, recent_scores_json, trend,
                         runs_since_recent_pb, best_score, best_score_file,
-                        runs_since_pb, pb_observations, recent_sample_count
+                        runs_since_pb, pb_observations, recent_sample_count,
+                        recent_durations_json, recent_median_score, aborted_count
                  FROM local_stats",
             )?;
             let rows = stmt.query_map([], |r| {
                 let recent_json: String = r.get(3)?;
                 let recent_scores: Vec<(String, f64)> =
                     serde_json::from_str(&recent_json).unwrap_or_default();
+                let durations_json: String = r.get(11)?;
+                let recent_durations: Vec<f64> =
+                    serde_json::from_str(&durations_json).unwrap_or_default();
                 Ok(LocalStatRecord {
                     scenario_name: r.get(0)?,
                     count: r.get::<_, i64>(1)?.max(0) as u32,
@@ -656,6 +975,9 @@ impl CacheDb {
                     runs_since_pb: r.get::<_, i64>(8)?.max(0) as u32,
                     pb_observations: r.get::<_, i64>(9)?.max(0) as u32,
                     recent_sample_count: r.get::<_, i64>(10)?.max(0) as u32,
+                    recent_durations,
+                    recent_median_score: r.get(12)?,
+                    aborted_count: r.get::<_, i64>(13)?.max(0) as u32,
                 })
             })?;
             for r in rows {
@@ -681,6 +1003,7 @@ impl CacheDb {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM local_stats", [])?;
         tx.execute("DELETE FROM known_stat_files", [])?;
+        tx.execute("DELETE FROM run_history", [])?;
         tx.execute(
             "INSERT INTO meta(key, value) VALUES ('local_stats_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -695,7 +1018,16 @@ impl CacheDb {
         records: &[LocalStatRecord],
         new_files: &[String],
     ) -> rusqlite::Result<()> {
-        if records.is_empty() && new_files.is_empty() {
+        self.save_local_stats_delta_with_runs(records, new_files, &[])
+    }
+
+    pub fn save_local_stats_delta_with_runs(
+        &self,
+        records: &[LocalStatRecord],
+        new_files: &[String],
+        new_runs: &[RunHistoryRow],
+    ) -> rusqlite::Result<()> {
+        if records.is_empty() && new_files.is_empty() && new_runs.is_empty() {
             return Ok(());
         }
         let mut conn = self.connect()?;
@@ -705,8 +1037,9 @@ impl CacheDb {
                 "INSERT INTO local_stats(
                     scenario_name, count, last_played, recent_scores_json, trend,
                     runs_since_recent_pb, best_score, best_score_file,
-                    runs_since_pb, pb_observations, recent_sample_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    runs_since_pb, pb_observations, recent_sample_count,
+                    recent_durations_json, recent_median_score, aborted_count
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(scenario_name) DO UPDATE SET
                     count = excluded.count,
                     last_played = excluded.last_played,
@@ -717,11 +1050,16 @@ impl CacheDb {
                     best_score_file = excluded.best_score_file,
                     runs_since_pb = excluded.runs_since_pb,
                     pb_observations = excluded.pb_observations,
-                    recent_sample_count = excluded.recent_sample_count",
+                    recent_sample_count = excluded.recent_sample_count,
+                    recent_durations_json = excluded.recent_durations_json,
+                    recent_median_score = excluded.recent_median_score,
+                    aborted_count = excluded.aborted_count",
             )?;
             for rec in records {
                 let recent_json =
                     serde_json::to_string(&rec.recent_scores).unwrap_or_else(|_| "[]".to_string());
+                let durations_json = serde_json::to_string(&rec.recent_durations)
+                    .unwrap_or_else(|_| "[]".to_string());
                 stmt.execute(params![
                     rec.scenario_name,
                     rec.count as i64,
@@ -734,6 +1072,9 @@ impl CacheDb {
                     rec.runs_since_pb as i64,
                     rec.pb_observations as i64,
                     rec.recent_sample_count as i64,
+                    durations_json,
+                    rec.recent_median_score,
+                    rec.aborted_count as i64,
                 ])?;
             }
         }
@@ -742,6 +1083,33 @@ impl CacheDb {
                 tx.prepare("INSERT OR IGNORE INTO known_stat_files(filename) VALUES (?1)")?;
             for fname in new_files {
                 stmt.execute([fname])?;
+            }
+        }
+        if !new_runs.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO run_history(
+                    filename, scenario_name, played_at, score,
+                    duration_secs, time_remaining_secs, kills, shots, hits, accuracy,
+                    pause_count, pause_duration_secs, is_pb, is_aborted
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            )?;
+            for run in new_runs {
+                stmt.execute(params![
+                    run.filename,
+                    run.scenario_name,
+                    run.played_at,
+                    run.score,
+                    run.duration_secs,
+                    run.time_remaining_secs,
+                    run.kills.map(i64::from),
+                    run.shots.map(i64::from),
+                    run.hits.map(i64::from),
+                    run.accuracy,
+                    run.pause_count.map(i64::from),
+                    run.pause_duration_secs,
+                    i64::from(run.is_pb),
+                    i64::from(run.is_aborted),
+                ])?;
             }
         }
         tx.execute(
@@ -1102,4 +1470,26 @@ fn prune_pairs_in_place(pairs: &mut Vec<(String, u32)>, cutoff: NaiveDateTime, l
         idx += 1;
         ok
     });
+}
+
+fn scores_str_equivalent(a: &str, b: &str) -> bool {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == bt {
+        return true;
+    }
+    let clean = |s: &str| {
+        s.replace(',', "")
+            .trim()
+            .trim_end_matches('%')
+            .parse::<f64>()
+            .ok()
+    };
+    if let (Some(fa), Some(fb)) = (clean(at), clean(bt))
+        && fa.is_finite()
+        && fb.is_finite()
+    {
+        return (fa - fb).abs() <= 1e-6;
+    }
+    false
 }
