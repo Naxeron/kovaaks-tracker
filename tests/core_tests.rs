@@ -15,25 +15,33 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use kovaaks_tracker::api::{
-    ApiError, is_scenario_downloaded, parse_leaderboard_entries, stream_history_reader_to_db,
-    stream_scenarios_reader_to_db,
+    ApiError, is_scenario_downloaded, parse_friends_response_bytes, parse_leaderboard_entries,
+    stream_history_reader_to_db, stream_scenarios_reader_to_db,
 };
 use kovaaks_tracker::config::{AppConfig, load_config, save_config};
 use kovaaks_tracker::constants::LAUNCH_MARKER;
-use kovaaks_tracker::db::{CacheDb, CachedNextRank, FriendScore, ScenarioRecord, ScoreRecord, UserScore};
+use kovaaks_tracker::db::{
+    CacheDb, CachedNextRank, FriendScore, ScenarioRecord, ScoreCheck, ScoreRecord, UserScore,
+};
 use kovaaks_tracker::logging::trim_log_file;
 use kovaaks_tracker::paths::{existing_data_path, migrate_legacy_file};
-use kovaaks_tracker::rate_limit::{RequestPacer, parse_retry_after};
+use kovaaks_tracker::rate_limit::{RequestPacer, parse_rate_limit_reset, parse_retry_after};
 use kovaaks_tracker::scoring::{
     NaturalSortKey, PotentialStatsInput, calculate_global_points, calculate_potential_score,
     calculate_rank_percentile, clean_aim_type, competition_multiplier, estimate_fetch_count,
     estimate_matching_count, format_with_commas, normalize_scenario_name, parse_iso_dt,
     parse_popularity_metrics,
 };
-use kovaaks_tracker::stats::{parse_local_stats_incremental, parse_stats_filename, run_order};
+use kovaaks_tracker::stats::{
+    LocalScenarioStats, parse_local_stats_incremental, parse_stats_filename, run_order,
+};
 use kovaaks_tracker::table::{
     FilterState, build_table_rows, compute_auto_hidden_columns, compute_filtered_point_totals,
     compute_next_rank_breakdown, filter_and_sort_indices,
+};
+use kovaaks_tracker::worker::{
+    EMPTY_UNCHANGED_TTL_SECS, FetchMode, PLAYED_UNCHANGED_TTL_SECS, fetch_tier_label,
+    filter_startup_pending_stats_files, plan_score_fetch_queue, scores_equivalent,
 };
 
 // ---------------------------------------------------------------------------
@@ -821,4 +829,361 @@ fn bench_51k_scenarios_streaming_sqlite_and_table_memory() {
     println!(
         "BENCH 51,144 scenarios / 15,172 table rows: stream_gz_to_sqlite={stream_ms}ms, sqlite_query={query_ms}ms, build+sort_15k={build_sort_ms}ms | RSS={rss_mib:.1} MiB peak={peak_mib:.1} MiB"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fast typed friends parser, incremental score checks, fetch planner & pacer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_parse_friends_response_bytes_matches_v2_value_parser() {
+    let payload = json!({
+        "page": 0,
+        "max": 50,
+        "total": 3,
+        "data": [
+            {
+                "webappUsername": "Naxeron",
+                "steamAccountName": "#SlutWatch",
+                "rank": 42,
+                "score": 150.5,
+                "attributes": {
+                    "epoch": 1760000000000i64,
+                    "avgFps": 900.1,
+                    "modelOverrides": {"cuboid": {"skin": "None"}}
+                }
+            },
+            {
+                "webappUsername": null,
+                "steamAccountName": "SteamOnlyFriend",
+                "rank": 10,
+                "score": 200.0,
+                "attributes": {"epoch": 1760000000000i64}
+            },
+            {
+                "webappUsername": "",
+                "steamAccountName": "NoAttrsFriend",
+                "rank": "77",
+                "score": "842.5",
+                "attributes": null
+            }
+        ]
+    });
+    let raw_bytes = serde_json::to_vec(&payload).unwrap();
+    let expected = parse_leaderboard_entries(payload["data"].as_array().unwrap(), "naxeron");
+    let fast = parse_friends_response_bytes(&raw_bytes, "naxeron").unwrap();
+    assert_eq!(fast, expected);
+
+    // Null or missing `data` must yield empty scores without parse errors.
+    assert_eq!(
+        parse_friends_response_bytes(br#"{"data":null}"#, "naxeron").unwrap(),
+        (None, vec![])
+    );
+    assert_eq!(
+        parse_friends_response_bytes(br#"{}"#, "naxeron").unwrap(),
+        (None, vec![])
+    );
+}
+
+#[test]
+fn test_score_checks_user_played_and_account_switch_reset() {
+    let dir = TempDir::new().unwrap();
+    let db = CacheDb::open_at(dir.path().join("cache.sqlite")).unwrap();
+    db.replace_scenarios(&[
+        ("10".to_string(), "Scenario A".to_string(), 1000, None),
+        ("20".to_string(), "Scenario B".to_string(), 500, None),
+    ])
+    .unwrap();
+
+    // First account setup records username without wiping pre-existing cache.
+    assert!(!db.reset_score_checks_if_account_changed("Alice").unwrap());
+    assert!(!db.reset_score_checks_if_account_changed("alice").unwrap());
+
+    let mut conn = db.connect().unwrap();
+    CacheDb::upsert_scores_and_checks_on_conn(
+        &mut conn,
+        &[
+            (
+                "10".to_string(),
+                1000,
+                Some(UserScore {
+                    rank: 100,
+                    score: "250".to_string(),
+                    date: "2026-10-01".to_string(),
+                }),
+                vec![],
+                1_700_000_000,
+            ),
+            ("20".to_string(), 500, None, vec![], 1_700_000_005),
+        ],
+    )
+    .unwrap();
+    assert_eq!(CacheDb::compute_global_points_on_conn(&conn).unwrap(), 900);
+    drop(conn);
+
+    // Played scenario is in `scores` AND `score_checks`; empty scenario is deleted from `scores`
+    // yet remembered in `score_checks`!
+    let (_, scores) = db.load_filtered_scenarios_and_scores(0).unwrap();
+    assert!(scores.contains_key("10"));
+    assert!(!scores.contains_key("20"));
+
+    let checks = db.load_score_checks().unwrap();
+    assert_eq!(
+        checks.get("10"),
+        Some(&ScoreCheck {
+            checked_at: 1_700_000_000,
+            checked_entries: 1000,
+            has_scores: true,
+        })
+    );
+    assert_eq!(
+        checks.get("20"),
+        Some(&ScoreCheck {
+            checked_at: 1_700_000_005,
+            checked_entries: 500,
+            has_scores: false,
+        })
+    );
+
+    db.replace_user_played_lids(
+        Some(2),
+        &[
+            ("10".to_string(), "250".to_string()),
+            ("99".to_string(), "12.5".to_string()),
+        ],
+    )
+    .unwrap();
+    let (tot, played) = db.load_user_played_lids().unwrap();
+    assert_eq!(tot, Some(2));
+    assert_eq!(played.get("99").map(String::as_str), Some("12.5"));
+
+    // Switching to another account clears scores, score_checks, and user_played_lids.
+    assert!(db.reset_score_checks_if_account_changed("Bob").unwrap());
+    assert!(db.load_score_checks().unwrap().is_empty());
+    let (tot2, played2) = db.load_user_played_lids().unwrap();
+    assert_eq!(tot2, None);
+    assert!(played2.is_empty());
+    assert_eq!(db.compute_global_points().unwrap(), 0);
+}
+
+#[test]
+fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
+    use chrono::Local;
+
+    assert!(scores_equivalent("100", "100.0"));
+    assert!(scores_equivalent("1,234.5", "1234.50"));
+    assert!(!scores_equivalent("100", "101"));
+    assert!(!fetch_tier_label(0).is_empty());
+    assert!(!fetch_tier_label(5).is_empty());
+
+    let now_local = Local::now().naive_local();
+    let now_unix = Local::now().timestamp();
+
+    let make_sc = |lid: &str, name: &str, entries: i64| ScenarioRecord {
+        lid: lid.to_string(),
+        name: name.to_string(),
+        entries,
+        aim_type: None,
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    };
+
+    let scenarios = vec![
+        make_sc("local_new", "Local New", 200),
+        make_sc("disc_missing", "Disc Missing", 400),
+        make_sc("disc_pb", "Disc PB", 300),
+        make_sc("played_grew", "Played Grew", 1015),
+        make_sc("played_fresh", "Played Fresh", 1000),
+        make_sc("played_stale", "Played Stale", 900),
+        make_sc("empty_grew", "Empty Grew", 505),
+        make_sc("never_checked", "Never Checked", 800),
+        make_sc("empty_fresh", "Empty Fresh", 300),
+        make_sc("empty_expired", "Empty Expired", 250),
+    ];
+
+    let mut cached_scores = HashMap::new();
+    for (lid, score) in [
+        ("disc_pb", "140"),
+        ("played_grew", "120"),
+        ("played_fresh", "100"),
+        ("played_stale", "200"),
+    ] {
+        cached_scores.insert(
+            lid.to_string(),
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: 50,
+                    score: score.to_string(),
+                    date: "2026-10-01".to_string(),
+                }),
+                friends: vec![],
+            },
+        );
+    }
+
+    let mut score_checks = HashMap::new();
+    score_checks.insert(
+        "local_new".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - 120,
+            checked_entries: 200,
+            has_scores: false,
+        },
+    );
+    score_checks.insert(
+        "disc_pb".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - 60,
+            checked_entries: 300,
+            has_scores: true,
+        },
+    );
+    score_checks.insert(
+        "played_grew".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - 300,
+            checked_entries: 1000, // Grew 1000 -> 1015!
+            has_scores: true,
+        },
+    );
+    score_checks.insert(
+        "played_fresh".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - 3600, // 1h ago, entries unchanged -> skip (<24h)
+            checked_entries: 1000,
+            has_scores: true,
+        },
+    );
+    score_checks.insert(
+        "played_stale".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - (PLAYED_UNCHANGED_TTL_SECS + 600), // >24h -> Tier 4
+            checked_entries: 900,
+            has_scores: true,
+        },
+    );
+    score_checks.insert(
+        "empty_grew".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - 60,
+            checked_entries: 500, // Grew 500 -> 505!
+            has_scores: false,
+        },
+    );
+    score_checks.insert(
+        "empty_fresh".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - 3600,
+            checked_entries: 300, // Unchanged (<48h) -> skip
+            has_scores: false,
+        },
+    );
+    score_checks.insert(
+        "empty_expired".to_string(),
+        ScoreCheck {
+            checked_at: now_unix - (EMPTY_UNCHANGED_TTL_SECS + 600), // >48h -> Tier 5
+            checked_entries: 250,
+            has_scores: false,
+        },
+    );
+
+    let mut local_stats = HashMap::new();
+    local_stats.insert(
+        "Local New".to_string(),
+        LocalScenarioStats {
+            count: 1,
+            last_played: now_local, // Newer than checked_at (now_unix - 120)
+            trend: 1.0,
+            runs_since_recent_pb: 0,
+            best_score: Some(50.0),
+            runs_since_pb: 0,
+            pb_observations: 1,
+            recent_sample_count: 1,
+            runs_today: 1,
+        },
+    );
+
+    let mut discovered = HashMap::new();
+    discovered.insert("disc_missing".to_string(), "88.5".to_string());
+    discovered.insert("disc_pb".to_string(), "155.0".to_string()); // PB improved over 140
+    discovered.insert("played_fresh".to_string(), "100.0".to_string()); // Equivalent to "100"
+
+    // 1. Startup & ManualRefresh both skip unchanged `played_fresh` (<24h) and `empty_fresh` (<48h).
+    for mode in [FetchMode::Startup, FetchMode::AutoRefresh, FetchMode::ManualRefresh] {
+        let (q, cached) = plan_score_fetch_queue(
+            &scenarios,
+            &cached_scores,
+            &score_checks,
+            &local_stats,
+            &discovered,
+            mode,
+            now_unix,
+        );
+        assert_eq!(cached, 2, "unexpected cached count for {mode:?}");
+        let lids: Vec<&str> = q.iter().map(|t| t.lid.as_str()).collect();
+        assert_eq!(
+            lids,
+            vec![
+                "disc_missing",  // Tier 0 (entries 400)
+                "disc_pb",       // Tier 0 (entries 300)
+                "local_new",     // Tier 0 (entries 200)
+                "played_grew",   // Tier 1 (entries grew on played)
+                "empty_grew",    // Tier 2 (entries grew on empty)
+                "never_checked", // Tier 3 (unchecked)
+                "played_stale",  // Tier 4 (>24h unchanged played)
+                "empty_expired", // Tier 5 (>48h unchanged empty)
+            ]
+        );
+        assert!(q.windows(2).all(|w| w[0].tier <= w[1].tier));
+    }
+
+    // 2. ForceFull skips nothing (0 cached), fetching all 10 scenarios in priority order.
+    let (full_q, full_cached) = plan_score_fetch_queue(
+        &scenarios,
+        &cached_scores,
+        &score_checks,
+        &local_stats,
+        &discovered,
+        FetchMode::ForceFull,
+        now_unix,
+    );
+    assert_eq!(full_cached, 0);
+    assert_eq!(full_q.len(), scenarios.len());
+    assert!(full_q.iter().any(|t| t.lid == "played_fresh" && t.tier == 4));
+    assert!(full_q.iter().any(|t| t.lid == "empty_fresh" && t.tier == 5));
+}
+
+#[test]
+fn test_filter_startup_pending_stats_files_skips_old_scoreless_csvs() {
+    use std::time::{Duration, SystemTime};
+
+    let dir = TempDir::new().unwrap();
+    let valid = "Valid - Challenge - 2026.10.01-12.00.00 Stats.csv";
+    let empty = "Aborted - Challenge - 2026.10.01-12.05.00 Stats.csv";
+    fs::write(dir.path().join(valid), "Score:,99.5\n").unwrap();
+    fs::write(dir.path().join(empty), "Kills:,0\n").unwrap();
+
+    let candidates = vec![valid.to_string(), empty.to_string()];
+
+    // Right after write: both are kept (the scoreless one could still be mid-write).
+    let now_recent = SystemTime::now();
+    let kept_recent = filter_startup_pending_stats_files(dir.path(), &candidates, now_recent);
+    assert_eq!(kept_recent.len(), 2);
+
+    // 2 minutes later: permanently scoreless old file is skipped, valid score file is still kept.
+    let now_later = SystemTime::now() + Duration::from_secs(120);
+    let kept_later = filter_startup_pending_stats_files(dir.path(), &candidates, now_later);
+    assert_eq!(kept_later, vec![valid.to_string()]);
+}
+
+#[test]
+fn test_pacer_priority_and_rate_limit_reset_parsing() {
+    let pacer = RequestPacer::with_bounds(0.125, 0.25, 10.0, 4.0);
+    assert!(pacer.wait_with_priority(Some(&|| false), true));
+    assert!(!pacer.wait_with_priority(Some(&|| true), true));
+    assert_eq!(
+        parse_rate_limit_reset(Some("1700000030"), Some(1_700_000_000.0)),
+        Some(30.0)
+    );
+    assert_eq!(parse_rate_limit_reset(Some("8.5"), None), Some(8.5));
 }

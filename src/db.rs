@@ -47,6 +47,16 @@ pub struct ScoreRecord {
     pub friends: Vec<FriendScore>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreCheck {
+    pub checked_at: i64,
+    pub checked_entries: i64,
+    pub has_scores: bool,
+}
+
+/// `(lid, entries_at_check, user, friends, checked_at_unix)`
+pub type ScoreCheckBatchItem = (String, i64, Option<UserScore>, Vec<FriendScore>, i64);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedNextRank {
     pub username: String,
@@ -104,6 +114,18 @@ impl CacheDb {
                 user_score TEXT,
                 user_date TEXT,
                 friends_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS score_checks (
+                lid TEXT PRIMARY KEY,
+                checked_at INTEGER NOT NULL,
+                checked_entries INTEGER NOT NULL,
+                has_scores INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_played_lids (
+                lid TEXT PRIMARY KEY,
+                last_score TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS history_timelines (
@@ -175,6 +197,10 @@ impl CacheDb {
     /// Official global points across ALL cached played scenarios (including hidden & low-entry).
     pub fn compute_global_points(&self) -> rusqlite::Result<i64> {
         let conn = self.connect()?;
+        Self::compute_global_points_on_conn(&conn)
+    }
+
+    pub fn compute_global_points_on_conn(conn: &Connection) -> rusqlite::Result<i64> {
         let sum: i64 = conn.query_row(
             "SELECT COALESCE(SUM(s.entries - sc.user_rank), 0)
              FROM scenarios s
@@ -314,6 +340,206 @@ impl CacheDb {
             r.get(0)
         })
         .optional()
+    }
+
+    /// Find `(lid, entries)` by exact scenario name.
+    pub fn find_lid_and_entries_by_name(
+        &self,
+        name: &str,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT lid, entries FROM scenarios WHERE name = ?1 LIMIT 1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    }
+
+    /// Ensure cached score-check timestamps belong to `username`; clear them on account switch.
+    pub fn reset_score_checks_if_account_changed(&self, username: &str) -> rusqlite::Result<bool> {
+        let norm = username.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.connect()?;
+        let prev: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'score_checks_username'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if prev.as_deref() == Some(norm.as_str()) {
+            return Ok(false);
+        }
+        let tx = conn.transaction()?;
+        let switched = prev.is_some();
+        if switched {
+            tx.execute("DELETE FROM scores", [])?;
+            tx.execute("DELETE FROM score_checks", [])?;
+            tx.execute("DELETE FROM user_played_lids", [])?;
+            tx.execute("DELETE FROM meta WHERE key = 'user_played_total'", [])?;
+        }
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES ('score_checks_username', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&norm],
+        )?;
+        tx.commit()?;
+        Ok(switched)
+    }
+
+    /// Load per-scenario check metadata (`lid -> ScoreCheck`).
+    pub fn load_score_checks(&self) -> rusqlite::Result<HashMap<String, ScoreCheck>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT lid, checked_at, checked_entries, has_scores FROM score_checks",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                ScoreCheck {
+                    checked_at: r.get(1)?,
+                    checked_entries: r.get(2)?,
+                    has_scores: r.get::<_, i64>(3)? != 0,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (lid, check) = r?;
+            out.insert(lid, check);
+        }
+        Ok(out)
+    }
+
+    /// Clear all `score_checks` rows (e.g. when forcing a clean resweep).
+    pub fn clear_score_checks(&self) -> rusqlite::Result<()> {
+        let conn = self.connect()?;
+        conn.execute("DELETE FROM score_checks", [])?;
+        Ok(())
+    }
+
+    /// Load cached `/user/scenario/total-play` discovery results (`(total, lid -> last_score)`).
+    pub fn load_user_played_lids(&self) -> rusqlite::Result<(Option<usize>, HashMap<String, String>)> {
+        let conn = self.connect()?;
+        let total: Option<usize> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'user_played_total'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<usize>().ok());
+        let mut stmt = conn.prepare("SELECT lid, last_score FROM user_played_lids")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (lid, score) = r?;
+            out.insert(lid, score);
+        }
+        Ok((total, out))
+    }
+
+    /// Atomically replace cached `/user/scenario/total-play` discovery results.
+    pub fn replace_user_played_lids(
+        &self,
+        total: Option<usize>,
+        items: &[(String, String)],
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM user_played_lids", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO user_played_lids(lid, last_score) VALUES (?1, ?2)",
+            )?;
+            for (lid, score) in items {
+                stmt.execute(params![lid, score])?;
+            }
+        }
+        if let Some(t) = total {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES ('user_played_total', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [t.to_string()],
+            )?;
+        } else {
+            tx.execute("DELETE FROM meta WHERE key = 'user_played_total'", [])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert scores AND record check timestamps/entries in one transaction on an existing connection.
+    pub fn upsert_scores_and_checks_on_conn(
+        conn: &mut Connection,
+        batch: &[ScoreCheckBatchItem],
+    ) -> rusqlite::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut upsert = tx.prepare(
+                "INSERT INTO scores(lid, user_rank, user_score, user_date, friends_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(lid) DO UPDATE SET
+                    user_rank = excluded.user_rank,
+                    user_score = excluded.user_score,
+                    user_date = excluded.user_date,
+                    friends_json = excluded.friends_json",
+            )?;
+            let mut delete = tx.prepare("DELETE FROM scores WHERE lid = ?1")?;
+            let mut check_upsert = tx.prepare(
+                "INSERT INTO score_checks(lid, checked_at, checked_entries, has_scores)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(lid) DO UPDATE SET
+                    checked_at = excluded.checked_at,
+                    checked_entries = excluded.checked_entries,
+                    has_scores = excluded.has_scores",
+            )?;
+            for (lid, entries, user, friends, checked_at) in batch {
+                let has_scores = user.is_some() || !friends.is_empty();
+                if !has_scores {
+                    delete.execute([lid])?;
+                } else {
+                    let friends_json = if friends.is_empty() {
+                        None
+                    } else {
+                        serde_json::to_string(friends).ok()
+                    };
+                    upsert.execute(params![
+                        lid,
+                        user.as_ref().map(|u| u.rank),
+                        user.as_ref().map(|u| u.score.as_str()),
+                        user.as_ref().map(|u| u.date.as_str()),
+                        friends_json,
+                    ])?;
+                }
+                check_upsert.execute(params![
+                    lid,
+                    checked_at,
+                    entries,
+                    i64::from(has_scores),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Upsert scores AND record check timestamps/entries in a single SQLite transaction.
+    pub fn upsert_scores_and_checks_batch(
+        &self,
+        batch: &[ScoreCheckBatchItem],
+    ) -> rusqlite::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.connect()?;
+        Self::upsert_scores_and_checks_on_conn(&mut conn, batch)
     }
 
     /// Upsert a batch of score updates (omitting empty entries to keep DB lean).
@@ -692,62 +918,71 @@ impl CacheDb {
         }
 
         let tx = conn.transaction()?;
+        let mut any_changed = false;
 
-        for (lid, entries_i64) in scenarios {
-            let entries = (*entries_i64).clamp(0, u32::MAX as i64) as u32;
-            let existing: Option<(i64, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT tid, counts_u32 FROM history_series WHERE lid = ?1",
-                    [lid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-
-            let mut pairs: Vec<(String, u32)> = Vec::new();
-            if let Some((old_tid, ref old_blob)) = existing
-                && let Some(old_ts) = timelines.get(&old_tid)
-            {
-                let old_counts = unpack_u32_counts(old_blob);
-                for (ts, cnt) in old_ts.iter().zip(old_counts) {
-                    pairs.push((ts.clone(), cnt));
-                }
-            }
-
-            prune_pairs_in_place(&mut pairs, cutoff, MAX_HISTORY_POINTS);
-
-            let mut updated_within_hour = false;
-            if let Some((latest_idx, _)) = pairs.iter().enumerate().max_by(|a, b| a.1.0.cmp(&b.1.0))
-                && let Some(latest_dt) = parse_iso_dt(&pairs[latest_idx].0)
-                && (now - latest_dt).num_seconds() < 3600
-            {
-                if pairs[latest_idx].1 == entries {
-                    continue;
-                }
-                pairs[latest_idx].1 = entries;
-                updated_within_hour = true;
-            }
-
-            if !updated_within_hour {
-                pairs.push((now_str.clone(), entries));
-                prune_pairs_in_place(&mut pairs, cutoff, MAX_HISTORY_POINTS);
-            }
-
-            let ts_vec: Vec<String> = pairs.iter().map(|(t, _)| t.clone()).collect();
-            let blob = pack_u32_counts(pairs.iter().map(|(_, c)| *c));
-            let tid = get_or_create_tid(&tx, &mut timelines, &mut timeline_to_tid, ts_vec)?;
-            tx.execute(
+        {
+            let mut lookup_stmt =
+                tx.prepare("SELECT tid, counts_u32 FROM history_series WHERE lid = ?1")?;
+            let mut upsert_stmt = tx.prepare(
                 "INSERT OR REPLACE INTO history_series(lid, tid, counts_u32) VALUES (?1, ?2, ?3)",
-                params![lid, tid, blob],
             )?;
+
+            for (lid, entries_i64) in scenarios {
+                let entries = (*entries_i64).clamp(0, u32::MAX as i64) as u32;
+                let existing: Option<(i64, Vec<u8>)> = lookup_stmt
+                    .query_row([lid], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+
+                let mut pairs: Vec<(String, u32)> = Vec::new();
+                if let Some((old_tid, ref old_blob)) = existing
+                    && let Some(old_ts) = timelines.get(&old_tid)
+                {
+                    let old_counts = unpack_u32_counts(old_blob);
+                    for (ts, cnt) in old_ts.iter().zip(old_counts) {
+                        pairs.push((ts.clone(), cnt));
+                    }
+                }
+
+                let before_len = pairs.len();
+                prune_pairs_in_place(&mut pairs, cutoff, MAX_HISTORY_POINTS);
+                let pruned = pairs.len() != before_len;
+
+                let mut updated_within_hour = false;
+                if let Some((latest_idx, _)) =
+                    pairs.iter().enumerate().max_by(|a, b| a.1.0.cmp(&b.1.0))
+                    && let Some(latest_dt) = parse_iso_dt(&pairs[latest_idx].0)
+                    && (now - latest_dt).num_seconds() < 3600
+                {
+                    if pairs[latest_idx].1 == entries && !pruned {
+                        continue;
+                    }
+                    pairs[latest_idx].1 = entries;
+                    updated_within_hour = true;
+                }
+
+                if !updated_within_hour {
+                    pairs.push((now_str.clone(), entries));
+                    prune_pairs_in_place(&mut pairs, cutoff, MAX_HISTORY_POINTS);
+                }
+
+                any_changed = true;
+                let ts_vec: Vec<String> = pairs.iter().map(|(t, _)| t.clone()).collect();
+                let blob = pack_u32_counts(pairs.iter().map(|(_, c)| *c));
+                let tid = get_or_create_tid(&tx, &mut timelines, &mut timeline_to_tid, ts_vec)?;
+                upsert_stmt.execute(params![lid, tid, blob])?;
+            }
         }
 
-        tx.execute(
-            "DELETE FROM history_timelines WHERE tid NOT IN (SELECT DISTINCT tid FROM history_series)",
-            [],
-        )?;
-        tx.commit()?;
-
-        self.recompute_popularity_metrics()?;
+        if any_changed {
+            tx.execute(
+                "DELETE FROM history_timelines WHERE tid NOT IN (SELECT DISTINCT tid FROM history_series)",
+                [],
+            )?;
+            tx.commit()?;
+            self.recompute_popularity_metrics()?;
+        } else {
+            tx.commit()?;
+        }
         Ok(())
     }
 

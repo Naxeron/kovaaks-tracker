@@ -26,7 +26,7 @@ use crate::table::{
     filter_and_sort_indices,
 };
 use crate::worker::{
-    SharedAuth, UiNotifier, WorkerEvent, spawn_fetch_all, spawn_forget_credentials,
+    FetchMode, SharedAuth, UiNotifier, WorkerEvent, spawn_fetch_all, spawn_forget_credentials,
     spawn_next_rank_lookup, spawn_reload_data, spawn_save_credentials_and_settings,
     spawn_startup_load, spawn_stats_watcher, spawn_zombie_check,
 };
@@ -152,6 +152,7 @@ impl KovaaksApp {
             password: String::new(),
             jwt_token: None,
             min_entries: config.min_entries,
+            login_lock: Arc::new(Mutex::new(())),
         }));
 
         spawn_startup_load(
@@ -219,10 +220,20 @@ impl KovaaksApp {
 
     fn sync_shared_auth(&self) {
         if let Ok(mut guard) = self.shared_auth.lock() {
+            let account_changed = guard.username.trim() != self.config.username.trim();
             guard.username = self.config.username.clone();
             guard.password = self.password.clone();
-            guard.jwt_token = self.jwt_token.clone();
             guard.min_entries = self.config.min_entries;
+            if account_changed || self.password.is_empty() || self.jwt_token.is_some() {
+                guard.jwt_token = self.jwt_token.clone();
+            }
+        }
+    }
+
+    fn clear_jwt_token(&mut self) {
+        self.jwt_token = None;
+        if let Ok(mut guard) = self.shared_auth.lock() {
+            guard.jwt_token = None;
         }
     }
 
@@ -304,23 +315,29 @@ impl KovaaksApp {
         );
     }
 
-    fn start_fetch(&mut self, silent: bool) {
+    fn start_fetch(&mut self, mode: FetchMode) {
         if self.fetch_in_progress || self.shutdown.load(Ordering::Relaxed) {
             return;
         }
+        let silent = mode == FetchMode::AutoRefresh;
         self.initial_fetch_triggered = true;
         self.fetch_in_progress = true;
         self.last_auto_refresh = Instant::now();
         self.fetch_cancel = Arc::new(AtomicBool::new(false));
+        self.sync_shared_auth();
         if !silent {
-            self.status_text = "Fetching stats from KovaaKs...".to_string();
+            self.status_text = if mode == FetchMode::ForceFull {
+                "Starting full score refresh from KovaaKs...".to_string()
+            } else {
+                "Fetching stats from KovaaKs...".to_string()
+            };
             self.progress_indeterminate = true;
         }
         spawn_fetch_all(
             self.db.clone(),
             self.config.clone(),
-            self.config.username.trim().to_string(),
-            self.password.clone(),
+            Arc::clone(&self.shared_auth),
+            mode,
             Arc::clone(&self.fetch_cancel),
             self.notifier.clone(),
         );
@@ -591,13 +608,13 @@ impl KovaaksApp {
                     // Match startup behavior: auto-fetch on launch if signed in, or prompt login.
                     if !self.initial_fetch_triggered && !self.config.username.trim().is_empty() {
                         if !self.password.is_empty() {
-                            self.start_fetch(false);
+                            self.start_fetch(FetchMode::Startup);
                         } else {
                             self.open_login_modal();
                         }
                     } else if !self.initial_fetch_triggered && self.scenarios.is_empty() {
                         // Fresh cache without credentials yet: fetch public scenario catalog automatically.
-                        self.start_fetch(false);
+                        self.start_fetch(FetchMode::Startup);
                     }
                 }
                 WorkerEvent::DataReloaded {
@@ -614,6 +631,23 @@ impl KovaaksApp {
                     self.global_points_sum = global_points;
                     self.rebuild_rows();
                     self.trigger_next_rank_refresh();
+                }
+                WorkerEvent::ScoresBatchUpdated {
+                    updates,
+                    global_points,
+                } => {
+                    for (lid, rec) in updates {
+                        match rec {
+                            Some(r) => {
+                                self.scores.insert(lid, r);
+                            }
+                            None => {
+                                self.scores.remove(&lid);
+                            }
+                        }
+                    }
+                    self.global_points_sum = global_points;
+                    self.rebuild_rows();
                 }
                 WorkerEvent::CredentialsActionResult {
                     ok,
@@ -651,7 +685,7 @@ impl KovaaksApp {
                             self.settings_modal.message = message;
                         }
                         if start_fetch_after {
-                            self.start_fetch(false);
+                            self.start_fetch(FetchMode::ManualRefresh);
                         } else if reload_data {
                             let stats_dir = expand_user_path(&self.config.effective_stats_dir());
                             spawn_reload_data(
@@ -689,7 +723,7 @@ impl KovaaksApp {
                     self.progress_indeterminate = false;
                     self.status_text = status_msg;
                     if session_expired {
-                        self.jwt_token = None;
+                        self.clear_jwt_token();
                     } else if jwt_token.is_some() {
                         self.jwt_token = jwt_token;
                     }
@@ -740,7 +774,7 @@ impl KovaaksApp {
         {
             let interval = Duration::from_secs(u64::from(self.config.refresh_interval.max(1)) * 3600);
             if self.last_auto_refresh.elapsed() >= interval {
-                self.start_fetch(true);
+                self.start_fetch(FetchMode::AutoRefresh);
             }
         }
 
@@ -790,19 +824,44 @@ impl KovaaksApp {
                     {
                         self.request_cancel_fetch();
                     }
-                } else if theme::icon_button(
-                    ui,
-                    theme::ButtonIcon::Refresh,
-                    Some("Refresh"),
-                    theme::ButtonStyle::solid(theme::PRIMARY_RED),
-                )
-                .clicked()
-                {
-                    if self.config.username.trim().is_empty() || self.password.is_empty() {
-                        self.open_login_modal();
-                    } else {
-                        self.start_fetch(false);
+                } else {
+                    let refresh_resp = theme::icon_button(
+                        ui,
+                        theme::ButtonIcon::Refresh,
+                        Some("Refresh"),
+                        theme::ButtonStyle::solid(theme::PRIMARY_RED),
+                    )
+                    .on_hover_text(
+                        "Refresh scores (Shift+click or right-click for full uncached sweep)",
+                    );
+                    if refresh_resp.clicked() {
+                        let force_full = ui.input(|i| i.modifiers.shift);
+                        if self.config.username.trim().is_empty() || self.password.is_empty() {
+                            self.open_login_modal();
+                        } else if force_full {
+                            self.start_fetch(FetchMode::ForceFull);
+                        } else {
+                            self.start_fetch(FetchMode::ManualRefresh);
+                        }
                     }
+                    refresh_resp.context_menu(|ui| {
+                        if ui.button("Refresh (smart cache)").clicked() {
+                            ui.close_menu();
+                            if self.config.username.trim().is_empty() || self.password.is_empty() {
+                                self.open_login_modal();
+                            } else {
+                                self.start_fetch(FetchMode::ManualRefresh);
+                            }
+                        }
+                        if ui.button("Force Full Refresh (all scenarios)").clicked() {
+                            ui.close_menu();
+                            if self.config.username.trim().is_empty() || self.password.is_empty() {
+                                self.open_login_modal();
+                            } else {
+                                self.start_fetch(FetchMode::ForceFull);
+                            }
+                        }
+                    });
                 }
 
                 let autoplay_fill = if self.autoplay_active {
@@ -2194,7 +2253,7 @@ impl KovaaksApp {
             self.settings_modal.busy = true;
             self.settings_modal.message = "Removing password...".to_string();
             self.credential_generation += 1;
-            self.jwt_token = None;
+            self.clear_jwt_token();
             self.password.clear();
             self.legacy_migration_pending = false;
             self.sync_shared_auth();
@@ -2264,7 +2323,7 @@ impl KovaaksApp {
 
             if changed_account || !password.is_empty() {
                 self.credential_generation += 1;
-                self.jwt_token = None;
+                self.clear_jwt_token();
             }
             self.sync_shared_auth();
 

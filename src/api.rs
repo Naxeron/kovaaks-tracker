@@ -22,7 +22,7 @@ use crate::constants::{
     API_FETCH_WORKERS, GITHUB_DATA_BASE, MAX_HISTORY_POINTS,
 };
 use crate::db::{CacheDb, FriendScore, UserScore, pack_u32_counts, unpack_u32_counts};
-use crate::rate_limit::{RequestPacer, parse_retry_after};
+use crate::rate_limit::{RequestPacer, parse_rate_limit_reset, parse_retry_after};
 use crate::scoring::{
     estimate_fetch_count, estimate_matching_count, normalize_scenario_name, parse_iso_dt,
 };
@@ -30,9 +30,19 @@ use crate::scoring::{
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 static KOVAAKS_PACER: OnceLock<RequestPacer> = OnceLock::new();
+static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 pub fn shared_pacer() -> &'static RequestPacer {
     KOVAAKS_PACER.get_or_init(RequestPacer::default)
+}
+
+/// Process-wide HTTP/2-capable client that keeps TLS sessions and keep-alive pools warm.
+pub fn shared_http_client() -> Result<&'static Client, ApiError> {
+    if let Some(c) = SHARED_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = build_http_client()?;
+    Ok(SHARED_HTTP_CLIENT.get_or_init(|| client))
 }
 
 #[derive(Debug)]
@@ -66,7 +76,10 @@ impl From<rusqlite::Error> for ApiError {
 
 pub fn build_http_client() -> Result<Client, ApiError> {
     Client::builder()
-        .pool_max_idle_per_host(API_FETCH_WORKERS)
+        .pool_max_idle_per_host(API_FETCH_WORKERS.max(8))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .http2_adaptive_window(true)
         .timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()
@@ -101,6 +114,32 @@ fn is_kovaaks_host(url: &str) -> bool {
         .is_some_and(|h| h == "kovaaks.com" || h == "www.kovaaks.com")
 }
 
+fn extract_rate_limit_delay(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    let retry_after = headers
+        .get("Retry-After")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_retry_after(Some(s), None));
+    let reset = headers
+        .get("X-RateLimit-Reset")
+        .or_else(|| headers.get("RateLimit-Reset"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_rate_limit_reset(Some(s), None));
+    match (retry_after, reset) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn extract_rate_limit_remaining(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get("X-RateLimit-Remaining")
+        .or_else(|| headers.get("RateLimit-Remaining"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 /// Perform an HTTP GET or POST with shared 429 cooldowns, 5xx/network backoff, and cancellation.
 #[allow(clippy::too_many_arguments)]
 pub fn api_request_with_retry(
@@ -113,6 +152,32 @@ pub fn api_request_with_retry(
     max_retries: usize,
     cancel: &AtomicBool,
 ) -> Result<Response, ApiError> {
+    api_request_with_retry_priority(
+        client,
+        method,
+        url,
+        query,
+        headers,
+        timeout,
+        max_retries,
+        cancel,
+        false,
+    )
+}
+
+/// Perform an HTTP GET or POST with optional priority admission ahead of bulk background workers.
+#[allow(clippy::too_many_arguments)]
+pub fn api_request_with_retry_priority(
+    client: &Client,
+    method: reqwest::Method,
+    url: &str,
+    query: &[(&str, String)],
+    headers: &[(&str, String)],
+    timeout: Duration,
+    max_retries: usize,
+    cancel: &AtomicBool,
+    high_priority: bool,
+) -> Result<Response, ApiError> {
     let pacer = is_kovaaks_host(url).then(shared_pacer);
     let cancel_fn = || is_cancelled(cancel);
 
@@ -121,7 +186,7 @@ pub fn api_request_with_retry(
             return Err(ApiError::Cancelled);
         }
         if let Some(p) = pacer
-            && !p.wait(Some(&cancel_fn))
+            && !p.wait_with_priority(Some(&cancel_fn), high_priority)
         {
             return Err(ApiError::Cancelled);
         }
@@ -158,14 +223,11 @@ pub fn api_request_with_retry(
 
         let status = resp.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
-            let hint = resp
-                .headers()
-                .get("Retry-After")
-                .and_then(|v| v.to_str().ok());
+            let hint_secs = extract_rate_limit_delay(resp.headers());
             let wait = if let Some(p) = pacer {
-                p.record_rate_limit(hint)
+                p.record_rate_limit_hint(hint_secs)
             } else {
-                parse_retry_after(hint, None)
+                hint_secs
                     .unwrap_or(0.0)
                     .max((1u64 << (attempt + 1)).min(60) as f64)
             };
@@ -203,6 +265,10 @@ pub fn api_request_with_retry(
         if status == StatusCode::NOT_MODIFIED || status.is_success() {
             if let Some(p) = pacer {
                 p.record_success();
+                if let Some(rem) = extract_rate_limit_remaining(resp.headers()) {
+                    let reset = extract_rate_limit_delay(resp.headers());
+                    p.record_quota_hint(Some(rem), reset);
+                }
             }
             if attempt > 0 {
                 log::info!("Recovered {} {url} after {attempt} retries", method.as_str());
@@ -240,7 +306,7 @@ pub fn kovaaks_login(
     let mut headers = kovaaks_base_headers();
     headers.push(("Authorization", format!("Basic {creds}")));
 
-    let resp = api_request_with_retry(
+    let resp = api_request_with_retry_priority(
         client,
         reqwest::Method::POST,
         url,
@@ -249,6 +315,7 @@ pub fn kovaaks_login(
         Duration::from_secs(15),
         3,
         cancel,
+        true,
     )?;
     let data: Value = resp
         .json()
@@ -304,6 +371,332 @@ pub fn kovaaks_get_friends_scores(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default())
+}
+
+#[derive(serde::Deserialize)]
+struct RawFriendsResponse {
+    #[serde(default)]
+    data: Option<Vec<RawLeaderboardEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawLeaderboardEntry {
+    #[serde(rename = "webappUsername", default)]
+    webapp_username: Option<String>,
+    #[serde(rename = "steamAccountName", default)]
+    steam_account_name: Option<String>,
+    #[serde(default)]
+    rank: Option<Value>,
+    #[serde(default)]
+    score: Option<Value>,
+    #[serde(default)]
+    attributes: Option<RawEntryAttributes>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawEntryAttributes {
+    #[serde(default)]
+    epoch: Option<Value>,
+}
+
+/// Fast typed parser for `/leaderboard/scores/friends` JSON matching `parse_leaderboard_entries`
+/// without allocating a full `serde_json::Value` tree for unused attribute fields.
+pub fn parse_friends_response_bytes(
+    bytes: &[u8],
+    username: &str,
+) -> Result<(Option<UserScore>, Vec<FriendScore>), ApiError> {
+    let parsed: RawFriendsResponse = serde_json::from_slice(bytes)
+        .map_err(|e| ApiError::Parse(format!("Invalid friends JSON: {e}")))?;
+    let entries = parsed.data.unwrap_or_default();
+    let user_lower = username.to_lowercase();
+    let mut user_entry = None;
+    let mut friend_entries = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let name = entry
+            .webapp_username
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(entry.steam_account_name.as_deref())
+            .unwrap_or("");
+
+        let epoch_ms = entry
+            .attributes
+            .as_ref()
+            .and_then(|a| a.epoch.as_ref())
+            .and_then(|v| json_value_to_i64(Some(v)));
+        let score_date = epoch_ms
+            .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+
+        let rank = json_value_to_i64(entry.rank.as_ref()).unwrap_or(0);
+        let score = json_value_to_display_string(entry.score.as_ref());
+
+        if name.to_lowercase() == user_lower {
+            user_entry = Some(UserScore {
+                rank,
+                score,
+                date: score_date,
+            });
+        } else {
+            friend_entries.push(FriendScore {
+                friend: name.to_string(),
+                rank,
+                score,
+                date: score_date,
+            });
+        }
+    }
+
+    Ok((user_entry, friend_entries))
+}
+
+/// Fetch and directly parse friends leaderboard entries with optional high priority.
+#[allow(clippy::too_many_arguments)]
+pub fn kovaaks_get_friends_scores_parsed(
+    client: &Client,
+    token: &str,
+    username: &str,
+    leaderboard_id: &str,
+    timeout: Duration,
+    max_retries: usize,
+    cancel: &AtomicBool,
+    high_priority: bool,
+) -> Result<(Option<UserScore>, Vec<FriendScore>), ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/friends";
+    let mut headers = kovaaks_base_headers();
+    headers.push(("Authorization", format!("Bearer {token}")));
+    let query = [
+        ("leaderboardId", leaderboard_id.to_string()),
+        ("page", "0".to_string()),
+        ("max", "50".to_string()),
+    ];
+
+    let resp = api_request_with_retry_priority(
+        client,
+        reqwest::Method::GET,
+        url,
+        &query,
+        &headers,
+        timeout,
+        max_retries,
+        cancel,
+        high_priority,
+    )?;
+    let bytes = resp
+        .bytes()
+        .map_err(|e| ApiError::Transport(format!("Failed reading friends response: {e}")))?;
+    parse_friends_response_bytes(&bytes, username)
+}
+
+#[derive(serde::Deserialize)]
+struct RawTotalPlayPage {
+    #[serde(default)]
+    total: Option<Value>,
+    #[serde(default)]
+    data: Option<Vec<RawTotalPlayItem>>,
+}
+
+/// Discovered `(total_played_count, Vec<(leaderboard_id, display_score)>)` from `/user/scenario/total-play`.
+pub type UserPlayedDiscovery = (usize, Vec<(String, String)>);
+
+#[derive(serde::Deserialize)]
+struct RawTotalPlayItem {
+    #[serde(rename = "leaderboardId", default)]
+    leaderboard_id: Option<Value>,
+    #[serde(default)]
+    score: Option<Value>,
+}
+
+/// Query `/user/scenario/total-play` (`page=0&max=1`) for the total number of scenarios `username`
+/// has played. Used purely as a lightweight change/discovery probe (ranks from this endpoint are
+/// known to drift slightly from live leaderboards and are never stored).
+pub fn kovaaks_get_user_played_total(
+    client: &Client,
+    username: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<usize>, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/user/scenario/total-play";
+    let query = [
+        ("username", username.to_string()),
+        ("page", "0".to_string()),
+        ("max", "1".to_string()),
+        ("sort_param[]", "count".to_string()),
+    ];
+    let resp = match api_request_with_retry(
+        client,
+        reqwest::Method::GET,
+        url,
+        &query,
+        &kovaaks_base_headers(),
+        Duration::from_secs(15),
+        1,
+        cancel,
+    ) {
+        Ok(r) => r,
+        Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+        Err(err) => {
+            log::debug!("Could not check total-play count for '{username}': {err}");
+            return Ok(None);
+        }
+    };
+    let bytes = match resp.bytes() {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let parsed: RawTotalPlayPage = match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    Ok(json_value_to_i64(parsed.total.as_ref()).and_then(|v| usize::try_from(v).ok()))
+}
+
+/// Paginate `/user/scenario/total-play` (`max=100`) across `API_FETCH_WORKERS` threads to discover
+/// every `(leaderboardId, score)` the user has played.
+///
+/// NOTE: Only `leaderboardId` and `score` are extracted for queue prioritization and change
+/// detection. Authoritative ranks, scores, dates, and friend scores are always fetched via
+/// `/leaderboard/scores/friends`.
+pub fn kovaaks_discover_user_played<F>(
+    client: &Client,
+    username: &str,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<Option<UserPlayedDiscovery>, ApiError>
+where
+    F: FnMut(usize, usize) + Send,
+{
+    let url = "https://kovaaks.com/webapp-backend/user/scenario/total-play";
+    let base_headers = kovaaks_base_headers();
+    let fetch_page = |page: usize| -> Result<Option<UserPlayedDiscovery>, ApiError> {
+        let query = [
+            ("username", username.to_string()),
+            ("page", page.to_string()),
+            ("max", "100".to_string()),
+            ("sort_param[]", "count".to_string()),
+        ];
+        let resp = match api_request_with_retry(
+            client,
+            reqwest::Method::GET,
+            url,
+            &query,
+            &base_headers,
+            Duration::from_secs(15),
+            2,
+            cancel,
+        ) {
+            Ok(r) => r,
+            Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+            Err(err) => {
+                log::debug!("total-play page {page} failed for '{username}': {err}");
+                return Ok(None);
+            }
+        };
+        let bytes = match resp.bytes() {
+            Ok(b) => b,
+            Err(_) => return Ok(None),
+        };
+        let parsed: RawTotalPlayPage = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(_) => return Ok(None),
+        };
+        let rows = parsed.data.unwrap_or_default();
+        let total = json_value_to_i64(parsed.total.as_ref())
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(rows.len());
+        let mut items = Vec::with_capacity(rows.len());
+        for it in rows {
+            let lid = json_value_to_display_string(it.leaderboard_id.as_ref());
+            if !lid.is_empty() {
+                let score = json_value_to_display_string(it.score.as_ref());
+                items.push((lid, score));
+            }
+        }
+        Ok(Some((total, items)))
+    };
+
+    let Some((total, first_items)) = fetch_page(0)? else {
+        return Ok(None);
+    };
+    let total_pages = total.div_ceil(100);
+    on_progress(1.min(total_pages), total_pages);
+
+    let mut combined: HashMap<String, String> = HashMap::with_capacity(total.min(20_000));
+    for (lid, score) in first_items {
+        combined.entry(lid).or_insert(score);
+    }
+
+    if total_pages <= 1 {
+        let out: Vec<(String, String)> = combined.into_iter().collect();
+        return Ok(Some((total, out)));
+    }
+
+    let next_page = AtomicUsize::new(1);
+    let pages_done = AtomicUsize::new(1);
+    let cancelled_hit = AtomicBool::new(false);
+    let failed_page = AtomicBool::new(false);
+    let collected: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let progress_cb = Mutex::new(&mut on_progress);
+
+    std::thread::scope(|s| {
+        for _ in 0..API_FETCH_WORKERS {
+            s.spawn(|| loop {
+                if is_cancelled(cancel) || cancelled_hit.load(Ordering::Relaxed) {
+                    break;
+                }
+                let page = next_page.fetch_add(1, Ordering::Relaxed);
+                if page >= total_pages {
+                    break;
+                }
+                match fetch_page(page) {
+                    Ok(Some((_, items))) => {
+                        if !items.is_empty()
+                            && let Ok(mut guard) = collected.lock()
+                        {
+                            guard.extend(items);
+                        }
+                        let done = pages_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if (done.is_multiple_of(5) || done == total_pages)
+                            && let Ok(mut cb) = progress_cb.lock()
+                        {
+                            cb(done, total_pages);
+                        }
+                    }
+                    Ok(None) => {
+                        failed_page.store(true, Ordering::Relaxed);
+                    }
+                    Err(ApiError::Cancelled) => {
+                        cancelled_hit.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    Err(_) => {
+                        failed_page.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+
+    if is_cancelled(cancel) || cancelled_hit.load(Ordering::Relaxed) {
+        return Err(ApiError::Cancelled);
+    }
+
+    for (lid, score) in collected.into_inner().unwrap_or_default() {
+        combined.entry(lid).or_insert(score);
+    }
+
+    // If any page failed, still return discovered lids for prioritization, but don't mark
+    // the full count complete by signaling None only if we got nothing at all.
+    if failed_page.load(Ordering::Relaxed) && combined.is_empty() {
+        return Ok(None);
+    }
+    let effective_total = if failed_page.load(Ordering::Relaxed) {
+        0 // Forces re-check on next run rather than caching a partial discovery.
+    } else {
+        total
+    };
+    Ok(Some((effective_total, combined.into_iter().collect())))
 }
 
 fn json_value_to_display_string(val: Option<&Value>) -> String {

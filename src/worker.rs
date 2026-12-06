@@ -1,25 +1,30 @@
 //! Background workers: startup loading, full dataset/score fetch, CSV file watcher,
 //! local score auto-sync, next-rank lookup, and zombie verification.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chrono::{Local, TimeZone};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::api::{
-    ApiError, DatasetDownload, build_http_client, download_and_merge_history_to_db,
-    download_scenarios_to_db, fetch_all_scenarios_fallback, get_next_leaderboard_position_points,
-    is_cancelled, is_scenario_downloaded, is_scenario_zombie, kovaaks_get_friends_scores,
-    kovaaks_login, parse_leaderboard_entries,
+    ApiError, DatasetDownload, download_and_merge_history_to_db, download_scenarios_to_db,
+    fetch_all_scenarios_fallback, get_next_leaderboard_position_points, is_cancelled,
+    is_scenario_downloaded, is_scenario_zombie, kovaaks_discover_user_played,
+    kovaaks_get_friends_scores_parsed, kovaaks_get_user_played_total, kovaaks_login,
+    shared_http_client, shared_pacer,
 };
 use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
 use crate::credentials::{CredentialStorage, CredentialStore, NativeCredentialStore};
-use crate::db::{CacheDb, CachedNextRank, FriendScore, ScenarioRecord, ScoreRecord, UserScore};
+use crate::db::{
+    CacheDb, CachedNextRank, ScenarioRecord, ScoreCheck, ScoreCheckBatchItem, ScoreRecord,
+};
 use crate::logging::{log_memory, release_unused_memory};
 use crate::paths::expand_user_path;
 use crate::scoring::{format_with_commas, normalize_scenario_name};
@@ -49,6 +54,10 @@ pub enum WorkerEvent {
         scores: HashMap<String, ScoreRecord>,
         local_stats: HashMap<String, LocalScenarioStats>,
         zombies: HashSet<String>,
+        global_points: i64,
+    },
+    ScoresBatchUpdated {
+        updates: Vec<(String, Option<ScoreRecord>)>,
         global_points: i64,
     },
     CredentialsActionResult {
@@ -423,14 +432,274 @@ pub fn spawn_forget_credentials(
         .ok();
 }
 
-/// Full background refresh worker: GitHub scenarios + history (or API fallback), login,
-/// and 4-worker friends score fetching with batched SQLite commits.
+/// Controls how aggressively cached score-check timestamps can skip unchanged scenarios.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchMode {
+    /// Automatic fetch on app launch: skips unchanged played (<24h) and unchanged empty (<48h)
+    /// scenarios while still immediately fetching local runs, PBs, and scenarios with new entries.
+    Startup,
+    /// Periodic background auto-refresh: honors `auto_refresh_github_only` and same TTLs as Startup.
+    AutoRefresh,
+    /// Explicit Refresh click: always refreshes local runs, PBs, active scenarios with entry
+    /// growth, and unchecked scenarios; skips unchanged played (<24h) and unchanged empty (<48h).
+    ManualRefresh,
+    /// Explicit Force Full Refresh: ignores all score-check caches and sweeps every scenario.
+    ForceFull,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchTarget {
+    pub lid: String,
+    pub entries: i64,
+    pub tier: u8,
+}
+
+/// Played/friend scenarios whose `entries` count, local CSVs, and `total-play` score did not
+/// change are re-swept every 24h (or immediately whenever `entries` grows or Force Full Refresh).
+pub const PLAYED_UNCHANGED_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// Empty scenarios whose unique-player `entries` count did not increase since the last check
+/// cannot gain a first-time score from any existing friend; re-sweep them every 48h to catch
+/// newly added friends or rare 1-for-1 ban/join swaps.
+pub const EMPTY_UNCHANGED_TTL_SECS: i64 = 48 * 60 * 60;
+
+/// Human-readable status label for a priority tier in `plan_score_fetch_queue`.
+pub fn fetch_tier_label(tier: u8) -> &'static str {
+    match tier {
+        0 => "Fetching played/updated",
+        1 => "Refreshing active played",
+        2 => "Checking active scenarios",
+        3 => "Sweeping unchecked",
+        4 => "Refreshing stale played",
+        _ => "Sweeping stale unplayed",
+    }
+}
+
+fn now_unix_secs_i64() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn local_dt_to_unix(dt: chrono::NaiveDateTime) -> Option<i64> {
+    Local
+        .from_local_datetime(&dt)
+        .earliest()
+        .map(|ldt| ldt.timestamp())
+}
+
+fn parse_comparable_score(s: &str) -> Option<f64> {
+    let clean = s.trim().replace(',', "");
+    let clean = clean.trim_end_matches('%');
+    clean.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Compare two display score strings tolerating formatting differences like `"100"` vs `"100.0"`.
+pub fn scores_equivalent(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta == tb {
+        return true;
+    }
+    match (parse_comparable_score(ta), parse_comparable_score(tb)) {
+        (Some(fa), Some(fb)) => (fa - fb).abs() <= 1e-4,
+        _ => false,
+    }
+}
+
+/// Build a prioritized, resumable score-fetch queue without sacrificing `/leaderboard/scores/friends`
+/// accuracy. Returns `(targets_in_priority_order, cached_skipped_count)`.
+pub fn plan_score_fetch_queue(
+    scenarios: &[ScenarioRecord],
+    cached_scores: &HashMap<String, ScoreRecord>,
+    score_checks: &HashMap<String, ScoreCheck>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    discovered_played: &HashMap<String, String>,
+    mode: FetchMode,
+    now_unix: i64,
+) -> (Vec<FetchTarget>, usize) {
+    let mut queued: Vec<(u8, i64, Reverse<i64>, String, i64)> = Vec::new();
+    let mut cached_skipped = 0usize;
+
+    for sc in scenarios {
+        let cached_score = cached_scores.get(&sc.lid);
+        let check = score_checks.get(&sc.lid);
+        let local = local_stats.get(&sc.name);
+        let discovered_score = discovered_played.get(&sc.lid);
+
+        let has_cached_scores =
+            cached_score.is_some_and(|s| s.user.is_some() || !s.friends.is_empty());
+        let has_any_scores = has_cached_scores || check.is_some_and(|c| c.has_scores);
+
+        let local_newer = local.is_some_and(|l| {
+            l.count > 0
+                && match check {
+                    None => true,
+                    Some(c) => local_dt_to_unix(l.last_played).is_some_and(|ts| ts > c.checked_at),
+                }
+        });
+
+        let discovered_urgent = match discovered_score {
+            Some(disc) => match cached_score.and_then(|s| s.user.as_ref()) {
+                None => true,
+                Some(u) => !scores_equivalent(&u.score, disc),
+            },
+            None => false,
+        };
+
+        let entries_grew = check.is_some_and(|c| sc.entries > c.checked_entries);
+        let age_secs = check.map(|c| now_unix.saturating_sub(c.checked_at));
+
+        // Tier 0: Urgent — locally played since last check or total-play discovered a missing/changed PB.
+        if local_newer || discovered_urgent {
+            queued.push((0, 0, Reverse(sc.entries), sc.lid.clone(), sc.entries));
+            continue;
+        }
+
+        // Tier 1: Played/friend scenario with population growth or no check timestamp yet.
+        if has_any_scores && (entries_grew || check.is_none()) {
+            let order_key = if let Some(c) = check {
+                -(sc.entries - c.checked_entries)
+            } else {
+                0
+            };
+            queued.push((1, order_key, Reverse(sc.entries), sc.lid.clone(), sc.entries));
+            continue;
+        }
+
+        // Tier 2: Previously empty scenario whose unique-player entry count increased since last check.
+        if entries_grew {
+            let delta = sc.entries - check.map(|c| c.checked_entries).unwrap_or(0);
+            queued.push((2, -delta, Reverse(sc.entries), sc.lid.clone(), sc.entries));
+            continue;
+        }
+
+        // Tier 3: Never checked before.
+        if check.is_none() {
+            queued.push((3, 0, Reverse(sc.entries), sc.lid.clone(), sc.entries));
+            continue;
+        }
+
+        // Tier 4: Played/friend scenario whose score & entries count did not change since last check.
+        let c = check.unwrap();
+        if has_any_scores {
+            if mode != FetchMode::ForceFull
+                && age_secs.is_some_and(|age| age < PLAYED_UNCHANGED_TTL_SECS)
+            {
+                cached_skipped += 1;
+                continue;
+            }
+            queued.push((4, c.checked_at, Reverse(sc.entries), sc.lid.clone(), sc.entries));
+            continue;
+        }
+
+        // Tier 5: Previously empty and entries did not increase.
+        if mode != FetchMode::ForceFull
+            && age_secs.is_some_and(|age| age < EMPTY_UNCHANGED_TTL_SECS)
+        {
+            cached_skipped += 1;
+            continue;
+        }
+        queued.push((5, c.checked_at, Reverse(sc.entries), sc.lid.clone(), sc.entries));
+    }
+
+    queued.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let targets = queued
+        .into_iter()
+        .map(|(tier, _, _, lid, entries)| FetchTarget { lid, entries, tier })
+        .collect();
+    (targets, cached_skipped)
+}
+
+/// Filter startup-pending CSV filenames so permanently scoreless/aborted old CSVs do not
+/// trigger redundant startup auto-syncs and duplicate logins on every app launch.
+pub fn filter_startup_pending_stats_files(
+    stats_dir: &Path,
+    candidates: &[String],
+    now: SystemTime,
+) -> Vec<String> {
+    let mut kept = Vec::new();
+    for fname in candidates {
+        let fpath = stats_dir.join(fname);
+        if read_score_from_csv(&fpath).is_some() {
+            kept.push(fname.clone());
+            continue;
+        }
+        // Only retry scoreless files if they were modified in the last 60s (in-progress write).
+        let recently_modified = std::fs::metadata(&fpath)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age <= Duration::from_secs(60));
+        if recently_modified {
+            kept.push(fname.clone());
+        }
+    }
+    kept
+}
+
+/// Acquire a valid JWT from `SharedAuth`, serializing logins across concurrent workers so
+/// startup fetch and local-score auto-sync never log in twice simultaneously.
+fn acquire_jwt_token(
+    client: &reqwest::blocking::Client,
+    auth: &Arc<Mutex<SharedAuth>>,
+    stale_token: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, ApiError> {
+    let login_lock = {
+        let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+        if stale_token.is_none()
+            && let Some(ref tok) = guard.jwt_token
+            && !tok.is_empty()
+        {
+            return Ok(Some(tok.clone()));
+        }
+        Arc::clone(&guard.login_lock)
+    };
+
+    let _login_guard = login_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (username, password) = {
+        let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref tok) = guard.jwt_token
+            && !tok.is_empty()
+            && stale_token.is_none_or(|stale| stale != tok.as_str())
+        {
+            return Ok(Some(tok.clone()));
+        }
+        (guard.username.trim().to_string(), guard.password.clone())
+    };
+
+    if username.is_empty() || password.is_empty() {
+        return Ok(None);
+    }
+
+    let tok = kovaaks_login(client, &username, &password, cancel)?;
+    {
+        let mut guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.username.trim() == username {
+            guard.jwt_token = Some(tok.clone());
+        }
+    }
+    Ok(Some(tok))
+}
+
+/// Full background refresh worker: GitHub scenarios + history (or API fallback), optional
+/// `auto_refresh_github_only` skip, coordinated login, fast `total-play` discovery pass,
+/// prioritized resumable score fetching, and dedicated persistent-connection SQLite writer.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_fetch_all(
     db: CacheDb,
     config: AppConfig,
-    username: String,
-    password: String,
+    auth: Arc<Mutex<SharedAuth>>,
+    mode: FetchMode,
     cancel: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
@@ -440,6 +709,7 @@ pub fn spawn_fetch_all(
             let mut updated_etags = config.last_etags.clone();
             let mut jwt_token: Option<String> = None;
             let mut session_expired = false;
+            let mut skipped_unchanged_auto = false;
             let stats_dir = expand_user_path(&config.effective_stats_dir());
 
             let emit_reload = || {
@@ -466,15 +736,21 @@ pub fn spawn_fetch_all(
                 notifier.status("Fetching all scenarios...");
                 log_memory("fetch started");
 
-                let client = build_http_client()?;
+                let client = shared_http_client()?;
+                if let Ok(Some(saved_rpm)) = db.get_meta("pacer_rpm")
+                    && let Ok(rpm) = saved_rpm.parse::<f64>()
+                {
+                    shared_pacer().seed_window_cap(rpm);
+                }
                 let etag_sc = db.get_meta("etag:scenarios.json.gz").ok().flatten();
                 let lm_sc = db.get_meta("lm:scenarios.json.gz").ok().flatten();
 
                 // 1. Stream scenarios.json.gz directly into SQLite (releases immediately).
                 notifier.progress(0.01, 1.0, false);
                 let mut have_scenarios = false;
+                let mut scenarios_updated = false;
                 match download_scenarios_to_db(
-                    &client,
+                    client,
                     &db,
                     etag_sc.as_deref(),
                     lm_sc.as_deref(),
@@ -489,6 +765,7 @@ pub fn spawn_fetch_all(
                         count,
                     }) => {
                         have_scenarios = count > 0;
+                        scenarios_updated = true;
                         if let Some(ref e) = etag {
                             let _ = db.set_meta("etag:scenarios.json.gz", e);
                             updated_etags.insert("scenarios.json.gz".to_string(), e.clone());
@@ -516,8 +793,9 @@ pub fn spawn_fetch_all(
                 notifier.progress(0.05, 1.0, false);
                 let etag_h = db.get_meta("etag:scenarios_history.json.gz").ok().flatten();
                 let lm_h = db.get_meta("lm:scenarios_history.json.gz").ok().flatten();
+                let mut history_updated = false;
                 match download_and_merge_history_to_db(
-                    &client,
+                    client,
                     &db,
                     etag_h.as_deref(),
                     lm_h.as_deref(),
@@ -529,6 +807,7 @@ pub fn spawn_fetch_all(
                         last_modified,
                         count,
                     }) => {
+                        history_updated = true;
                         if let Some(ref e) = etag {
                             let _ = db.set_meta("etag:scenarios_history.json.gz", e);
                             updated_etags
@@ -553,6 +832,19 @@ pub fn spawn_fetch_all(
                 log_memory("fetch history merged");
                 notifier.progress(0.10, 1.0, false);
 
+                // Honor "Wait for scenario data update" on periodic auto-refresh when both
+                // GitHub datasets returned 304 Not Modified.
+                if mode == FetchMode::AutoRefresh
+                    && config.auto_refresh_github_only
+                    && !scenarios_updated
+                    && !history_updated
+                    && have_scenarios
+                {
+                    skipped_unchanged_auto = true;
+                    log::info!("Auto-refresh skipped: GitHub scenario datasets up to date (304).");
+                    return Ok("Ready (Scenario data up to date)".to_string());
+                }
+
                 // 3. API fallback if GitHub scenarios failed and cache is empty.
                 if !have_scenarios {
                     if is_cancelled(&cancel) {
@@ -560,7 +852,7 @@ pub fn spawn_fetch_all(
                     }
                     notifier.status("Fetching scenarios (API fallback)...");
                     let fallback = fetch_all_scenarios_fallback(
-                        &client,
+                        client,
                         config.min_entries,
                         &cancel,
                         |done, total, msg| {
@@ -581,32 +873,54 @@ pub fn spawn_fetch_all(
                     db.replace_scenarios(&fallback)?;
                 }
 
-                // 4. Record current hourly history points for filtered scenarios.
-                let filtered = db.load_filtered_scenarios_and_scores(config.min_entries)?.0;
+                let (username, has_password) = {
+                    let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        guard.username.trim().to_string(),
+                        !guard.password.is_empty(),
+                    )
+                };
+
+                if !username.is_empty()
+                    && let Ok(true) = db.reset_score_checks_if_account_changed(&username)
+                {
+                    log::info!("Account changed to '{username}'; cleared cached score checks.");
+                }
+
+                // 4. Record current hourly history points (skips recomputation if unchanged).
+                let (filtered, cached_scores) =
+                    db.load_filtered_scenarios_and_scores(config.min_entries)?;
                 let history_inputs: Vec<(String, i64)> =
                     filtered.iter().map(|s| (s.lid.clone(), s.entries)).collect();
                 let _ = db.record_history_points(&history_inputs, None);
-                let total_to_fetch = filtered.len();
-                let lids_to_fetch: Vec<String> = filtered.into_iter().map(|s| s.lid).collect();
-                notifier.progress(0.22, 1.0, false);
+                let total_matching = filtered.len();
+                notifier.progress(0.18, 1.0, false);
 
                 if is_cancelled(&cancel) {
                     return Err(ApiError::Cancelled);
                 }
 
-                // 5. Login to KovaaKs.
-                if !password.is_empty() && !username.is_empty() {
-                    notifier.status("Logging in to KovaaKs...");
-                    match kovaaks_login(&client, &username, &password, &cancel) {
-                        Ok(tok) => {
+                // 5. Coordinated login to KovaaKs (reuses active token when available).
+                if has_password && !username.is_empty() {
+                    let already_logged_in = auth
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.jwt_token.as_ref().map(|t| !t.is_empty()))
+                        .unwrap_or(false);
+                    if !already_logged_in {
+                        notifier.status("Logging in to KovaaKs...");
+                    }
+                    match acquire_jwt_token(client, &auth, None, &cancel) {
+                        Ok(Some(tok)) => {
                             jwt_token = Some(tok);
-                            notifier.progress(0.25, 1.0, false);
+                            notifier.progress(0.20, 1.0, false);
                         }
+                        Ok(None) => {}
                         Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
                         Err(err) => {
                             log::warn!("Login failed, skipping score fetch: {err}");
                             notifier.status("Login failed - showing scenario list only.");
-                            notifier.progress(0.25, 1.0, false);
+                            notifier.progress(0.20, 1.0, false);
                         }
                     }
                 }
@@ -614,87 +928,345 @@ pub fn spawn_fetch_all(
                 if jwt_token.is_none() {
                     emit_reload();
                     return Ok(format!(
-                        "Done (Scenario list updated) - {total_to_fetch} scenarios."
+                        "Done (Scenario list updated) - {total_matching} scenarios."
                     ));
                 }
 
-                if total_to_fetch == 0 {
+                if total_matching == 0 {
                     emit_reload();
                     return Ok("Done - 0 scenarios matching filter.".to_string());
                 }
 
+                // 6. Lightweight `/user/scenario/total-play` discovery pass (for queue priority
+                // and PB change detection ONLY — authoritative ranks always come from
+                // `/leaderboard/scores/friends`).
+                let (cached_total_play, mut discovered_played) =
+                    db.load_user_played_lids().unwrap_or_default();
+                let live_total = kovaaks_get_user_played_total(client, &username, &cancel)?;
+                let need_discovery = match (live_total, cached_total_play) {
+                    (Some(live), Some(prev)) => live != prev || (live > 0 && discovered_played.is_empty()),
+                    (Some(live), None) => live > 0,
+                    (None, _) => false,
+                };
+                if need_discovery {
+                    notifier.status("Discovering played scenarios...");
+                    if let Some((new_total, items)) =
+                        kovaaks_discover_user_played(client, &username, &cancel, |done, total| {
+                            notifier.status(format!(
+                                "Discovering played scenarios... page {done}/{total}"
+                            ));
+                            if total > 0 {
+                                notifier.progress(
+                                    0.20 + 0.05 * (done as f32 / total as f32),
+                                    1.0,
+                                    false,
+                                );
+                            }
+                        })?
+                    {
+                        let save_total = (new_total > 0).then_some(new_total);
+                        let _ = db.replace_user_played_lids(save_total, &items);
+                        discovered_played = items.into_iter().collect();
+                        log::info!(
+                            "Discovered {} played scenarios via total-play (total={new_total})",
+                            discovered_played.len()
+                        );
+                    }
+                }
+                notifier.progress(0.25, 1.0, false);
+
+                if is_cancelled(&cancel) {
+                    return Err(ApiError::Cancelled);
+                }
+
+                // 7. Plan prioritized, resumable score-fetch queue.
+                let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
+                let score_checks = db.load_score_checks().unwrap_or_default();
+                let (targets, cached_count) = plan_score_fetch_queue(
+                    &filtered,
+                    &cached_scores,
+                    &score_checks,
+                    &local_stats,
+                    &discovered_played,
+                    mode,
+                    now_unix_secs_i64(),
+                );
+                let total_to_fetch = targets.len();
+                drop(filtered);
+                drop(cached_scores);
+                drop(score_checks);
+                drop(local_stats);
+                drop(discovered_played);
+
+                if total_to_fetch == 0 {
+                    return Ok(format!(
+                        "Up to date ({cached_count} cached scenarios skipped)."
+                    ));
+                }
+
+                // Precompute per-tier spans so the status bar clearly shows active phase progress
+                // (e.g. missing played scores vs one-time unplayed sweep).
+                let mut tier_counts = [0usize; 6];
+                let mut tier_starts = [0usize; 6];
+                for (i, t) in targets.iter().enumerate() {
+                    let ti = (t.tier as usize).min(5);
+                    if tier_counts[ti] == 0 {
+                        tier_starts[ti] = i;
+                    }
+                    tier_counts[ti] += 1;
+                }
+                let active_tiers = tier_counts.iter().filter(|&&c| c > 0).count();
+                log::info!(
+                    "Score fetch plan: {total_to_fetch} to fetch ({cached_count} cached) | played/updated={}, active_played={}, active_empty={}, unchecked={}, stale_played={}, stale_empty={}",
+                    tier_counts[0],
+                    tier_counts[1],
+                    tier_counts[2],
+                    tier_counts[3],
+                    tier_counts[4],
+                    tier_counts[5],
+                );
                 notifier.status(format!(
-                    "Fetching scores for {total_to_fetch} scenarios (0 cached)..."
+                    "Fetching scores for {total_to_fetch} scenarios ({cached_count} cached)..."
                 ));
                 emit_reload();
 
-                // 6. Parallel 4-worker score fetch with bounded cursor & batched SQLite commits.
-                let token_str = jwt_token.as_deref().unwrap_or("");
+                // 8. Parallel HTTP/2 score fetch + dedicated single-connection SQLite writer
+                // emitting incremental UI score deltas (no worker stalls or stats-dir rescans).
+                let active_token = RwLock::new(jwt_token.clone().unwrap_or_default());
                 let cursor = AtomicUsize::new(0);
                 let completed = AtomicUsize::new(0);
                 let errors = AtomicUsize::new(0);
                 let expired = AtomicBool::new(false);
-                type ScoreBatchItem = (String, Option<UserScore>, Vec<FriendScore>);
                 struct EtaTracker {
                     started: Instant,
                     window: Vec<(usize, Instant)>,
-                    last_flush: Instant,
                 }
-                let pending_batch: Mutex<Vec<ScoreBatchItem>> = Mutex::new(Vec::new());
                 let eta_state = Mutex::new(EtaTracker {
                     started: Instant::now(),
                     window: Vec::new(),
-                    last_flush: Instant::now(),
                 });
 
+                let (db_tx, db_rx) = std::sync::mpsc::channel::<ScoreCheckBatchItem>();
+
                 std::thread::scope(|scope| {
-                    for _ in 0..API_FETCH_WORKERS {
-                        scope.spawn(|| loop {
-                            if is_cancelled(&cancel) || expired.load(Ordering::Relaxed) {
-                                break;
+                    // Dedicated DB writer thread reusing a single SQLite WAL connection.
+                    let db_ref = &db;
+                    let notifier_ref = &notifier;
+                    let cancel_ref = &cancel;
+                    scope.spawn(move || {
+                        let mut conn = match db_ref.connect() {
+                            Ok(c) => Some(c),
+                            Err(err) => {
+                                log::warn!("Could not open score writer connection: {err}");
+                                None
                             }
-                            let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                            if idx >= lids_to_fetch.len() {
-                                break;
+                        };
+                        let mut db_buf: Vec<ScoreCheckBatchItem> = Vec::with_capacity(32);
+                        let mut ui_buf: Vec<(String, Option<ScoreRecord>)> = Vec::with_capacity(64);
+                        let mut last_db_flush = Instant::now();
+                        let mut last_ui_flush = Instant::now();
+
+                        let flush_db = |conn_opt: &mut Option<rusqlite::Connection>,
+                                        buf: &mut Vec<ScoreCheckBatchItem>|
+                         -> Option<i64> {
+                            if buf.is_empty() {
+                                return None;
                             }
-                            let lid = &lids_to_fetch[idx];
-                            match kovaaks_get_friends_scores(
-                                &client,
-                                token_str,
-                                lid,
-                                Duration::from_secs(30),
-                                2,
-                                &cancel,
-                            ) {
-                                Ok(entries) => {
-                                    if is_cancelled(&cancel) {
-                                        break;
-                                    }
-                                    let (user, friends) =
-                                        parse_leaderboard_entries(&entries, &username);
-                                    let flush_now = {
-                                        let mut batch =
-                                            pending_batch.lock().unwrap_or_else(|e| e.into_inner());
-                                        batch.push((lid.clone(), user, friends));
-                                        if batch.len() >= 25 {
-                                            Some(std::mem::take(&mut *batch))
-                                        } else {
-                                            None
-                                        }
+                            if conn_opt.is_none() {
+                                *conn_opt = db_ref.connect().ok();
+                            }
+                            let res = if let Some(c) = conn_opt.as_mut() {
+                                CacheDb::upsert_scores_and_checks_on_conn(c, buf)
+                            } else {
+                                db_ref.upsert_scores_and_checks_batch(buf)
+                            };
+                            if let Err(err) = res {
+                                log::warn!("Could not save score batch: {err}");
+                                *conn_opt = None;
+                            }
+                            buf.clear();
+                            conn_opt
+                                .as_ref()
+                                .and_then(|c| CacheDb::compute_global_points_on_conn(c).ok())
+                        };
+
+                        let mut latest_global_points: Option<i64> = None;
+
+                        loop {
+                            match db_rx.recv_timeout(Duration::from_millis(500)) {
+                                Ok(item) => {
+                                    let ui_rec = if item.2.is_some() || !item.3.is_empty() {
+                                        Some(ScoreRecord {
+                                            user: item.2.clone(),
+                                            friends: item.3.clone(),
+                                        })
+                                    } else {
+                                        None
                                     };
-                                    if let Some(to_save) = flush_now
-                                        && let Err(err) = db.upsert_scores_batch(&to_save)
+                                    ui_buf.push((item.0.clone(), ui_rec));
+                                    db_buf.push(item);
+
+                                    if db_buf.len() >= 25
+                                        || last_db_flush.elapsed() >= Duration::from_secs(2)
                                     {
-                                        log::warn!("Could not save score batch: {err}");
+                                        if let Some(pts) = flush_db(&mut conn, &mut db_buf) {
+                                            latest_global_points = Some(pts);
+                                        }
+                                        last_db_flush = Instant::now();
                                     }
 
-                                    let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if (done.is_multiple_of(20) || done == total_to_fetch)
-                                        && !is_cancelled(&cancel)
+                                    if !cancel_ref.load(Ordering::Relaxed)
+                                        && (ui_buf.len() >= 50
+                                            || last_ui_flush.elapsed() >= Duration::from_secs(3))
                                     {
-                                        let errs = errors.load(Ordering::Relaxed);
-                                        let (eta_str, should_flush_time) = {
-                                            let mut st = eta_state
+                                        if !db_buf.is_empty() {
+                                            if let Some(pts) = flush_db(&mut conn, &mut db_buf) {
+                                                latest_global_points = Some(pts);
+                                            }
+                                            last_db_flush = Instant::now();
+                                        }
+                                        let global_points = latest_global_points.unwrap_or_else(
+                                            || db_ref.compute_global_points().unwrap_or(0),
+                                        );
+                                        notifier_ref.send(WorkerEvent::ScoresBatchUpdated {
+                                            updates: std::mem::take(&mut ui_buf),
+                                            global_points,
+                                        });
+                                        last_ui_flush = Instant::now();
+                                    }
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    if !db_buf.is_empty()
+                                        && last_db_flush.elapsed() >= Duration::from_secs(2)
+                                    {
+                                        if let Some(pts) = flush_db(&mut conn, &mut db_buf) {
+                                            latest_global_points = Some(pts);
+                                        }
+                                        last_db_flush = Instant::now();
+                                    }
+                                    if !ui_buf.is_empty()
+                                        && !cancel_ref.load(Ordering::Relaxed)
+                                        && last_ui_flush.elapsed() >= Duration::from_secs(3)
+                                    {
+                                        let global_points = latest_global_points.unwrap_or_else(
+                                            || db_ref.compute_global_points().unwrap_or(0),
+                                        );
+                                        notifier_ref.send(WorkerEvent::ScoresBatchUpdated {
+                                            updates: std::mem::take(&mut ui_buf),
+                                            global_points,
+                                        });
+                                        last_ui_flush = Instant::now();
+                                    }
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    let _ = flush_db(&mut conn, &mut db_buf);
+                                    break;
+                                }
+                            }
+                        }
+                    });
+
+                    for _ in 0..API_FETCH_WORKERS {
+                        let tx = db_tx.clone();
+                        let auth_ref = &auth;
+                        let active_token_ref = &active_token;
+                        let username_ref = &username;
+                        let targets_ref = &targets;
+                        let cursor_ref = &cursor;
+                        let completed_ref = &completed;
+                        let errors_ref = &errors;
+                        let expired_ref = &expired;
+                        let eta_ref = &eta_state;
+                        let cancel_ref = &cancel;
+                        let notifier_ref = &notifier;
+
+                        scope.spawn(move || loop {
+                            if is_cancelled(cancel_ref) || expired_ref.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= targets_ref.len() {
+                                break;
+                            }
+                            let target = &targets_ref[idx];
+
+                            // Attempt fetch, transparently re-logging in once on 401.
+                            let mut fetch_result = None;
+                            for auth_try in 0..2 {
+                                let tok = active_token_ref
+                                    .read()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .clone();
+                                match kovaaks_get_friends_scores_parsed(
+                                    client,
+                                    &tok,
+                                    username_ref,
+                                    &target.lid,
+                                    Duration::from_secs(30),
+                                    2,
+                                    cancel_ref,
+                                    false,
+                                ) {
+                                    Ok(parsed) => {
+                                        fetch_result = Some(Ok(parsed));
+                                        break;
+                                    }
+                                    Err(ApiError::HttpStatus { status: 401, .. })
+                                        if auth_try == 0 =>
+                                    {
+                                        log::warn!(
+                                            "Session expired mid-fetch (401); attempting automatic re-login..."
+                                        );
+                                        match acquire_jwt_token(
+                                            client,
+                                            auth_ref,
+                                            Some(&tok),
+                                            cancel_ref,
+                                        ) {
+                                            Ok(Some(new_tok)) => {
+                                                let mut w = active_token_ref
+                                                    .write()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                *w = new_tok;
+                                                continue;
+                                            }
+                                            Err(ApiError::Cancelled) => {
+                                                fetch_result = Some(Err(ApiError::Cancelled));
+                                                break;
+                                            }
+                                            _ => {
+                                                expired_ref.store(true, Ordering::Relaxed);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        fetch_result = Some(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+
+                            match fetch_result {
+                                Some(Ok((user, friends))) => {
+                                    if is_cancelled(cancel_ref) {
+                                        break;
+                                    }
+                                    let _ = tx.send((
+                                        target.lid.clone(),
+                                        target.entries,
+                                        user,
+                                        friends,
+                                        now_unix_secs_i64(),
+                                    ));
+
+                                    let done = completed_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if (done.is_multiple_of(20) || done == total_to_fetch)
+                                        && !is_cancelled(cancel_ref)
+                                    {
+                                        let errs = errors_ref.load(Ordering::Relaxed);
+                                        let eta_str = {
+                                            let mut st = eta_ref
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner());
                                             let now = Instant::now();
@@ -724,36 +1296,29 @@ pub fn spawn_fetch_all(
                                                 0
                                             };
                                             let (m, s) = (rem / 60, rem % 60);
-                                            let eta = if m > 0 {
+                                            if m > 0 {
                                                 format!("{m}m{s:02}s")
                                             } else {
                                                 format!("{s}s")
-                                            };
-                                            let flush_t = now.duration_since(st.last_flush)
-                                                >= Duration::from_secs(5);
-                                            if flush_t {
-                                                st.last_flush = now;
                                             }
-                                            (eta, flush_t)
                                         };
-                                        if should_flush_time || done.is_multiple_of(100) {
-                                            let to_save = {
-                                                let mut batch = pending_batch
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner());
-                                                std::mem::take(&mut *batch)
-                                            };
-                                            if !to_save.is_empty() {
-                                                let _ = db.upsert_scores_batch(&to_save);
-                                            }
-                                            if done.is_multiple_of(100) && !is_cancelled(&cancel) {
-                                                emit_reload();
-                                            }
-                                        }
-                                        notifier.status(format!(
-                                            "Fetching scores... {done}/{total_to_fetch} (0 cached, {errs} errors) - ETA {eta_str}"
-                                        ));
-                                        notifier.progress(
+                                        let ti = (target.tier as usize).min(5);
+                                        let label = fetch_tier_label(target.tier);
+                                        let status_msg = if active_tiers > 1 && tier_counts[ti] > 0 {
+                                            let t_done = done
+                                                .saturating_sub(tier_starts[ti])
+                                                .min(tier_counts[ti]);
+                                            format!(
+                                                "{label} {t_done}/{} | Total {done}/{total_to_fetch} ({cached_count} cached, {errs} errors) - ETA {eta_str}",
+                                                tier_counts[ti]
+                                            )
+                                        } else {
+                                            format!(
+                                                "{label}... {done}/{total_to_fetch} ({cached_count} cached, {errs} errors) - ETA {eta_str}"
+                                            )
+                                        };
+                                        notifier_ref.status(status_msg);
+                                        notifier_ref.progress(
                                             (0.25
                                                 + 0.75 * (done as f32 / total_to_fetch as f32))
                                                 .min(1.0),
@@ -762,25 +1327,33 @@ pub fn spawn_fetch_all(
                                         );
                                     }
                                 }
-                                Err(ApiError::Cancelled) => break,
-                                Err(ApiError::HttpStatus { status: 401, .. }) => {
-                                    expired.store(true, Ordering::Relaxed);
+                                Some(Err(ApiError::Cancelled)) => break,
+                                Some(Err(ApiError::HttpStatus { status: 401, .. })) => {
+                                    expired_ref.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                Err(_) => {
-                                    errors.fetch_add(1, Ordering::Relaxed);
+                                Some(Err(_)) => {
+                                    errors_ref.fetch_add(1, Ordering::Relaxed);
                                 }
+                                None => break,
                             }
                         });
                     }
+                    // Close writer channel once all worker senders drop at scope end.
+                    drop(db_tx);
                 });
 
-                // Always flush any remaining accepted scores before exiting.
-                let leftover = pending_batch
+                // Persist learned rolling-window rate cap across restarts.
+                if let Some(rpm) = shared_pacer().current_window_cap() {
+                    let _ = db.set_meta("pacer_rpm", &format!("{rpm:.1}"));
+                }
+
+                // Keep final active token (may have been refreshed after a mid-fetch 401).
+                let final_tok = active_token
                     .into_inner()
                     .unwrap_or_default();
-                if !leftover.is_empty() {
-                    let _ = db.upsert_scores_batch(&leftover);
+                if !final_tok.is_empty() {
+                    jwt_token = Some(final_tok);
                 }
 
                 if is_cancelled(&cancel) {
@@ -789,18 +1362,23 @@ pub fn spawn_fetch_all(
                 if expired.load(Ordering::Relaxed) {
                     session_expired = true;
                     jwt_token = None;
+                    if let Ok(mut guard) = auth.lock() {
+                        guard.jwt_token = None;
+                    }
                     return Ok("Session expired - progress saved. Try again.".to_string());
                 }
 
                 Ok(format!(
-                    "Fetch complete with {} errors.",
+                    "Fetch complete ({cached_count} cached, {} errors).",
                     errors.load(Ordering::Relaxed)
                 ))
             })();
 
             release_unused_memory();
             log_memory("fetch finished");
-            emit_reload();
+            if !skipped_unchanged_auto {
+                emit_reload();
+            }
 
             match run {
                 Ok(msg) => {
@@ -902,11 +1480,11 @@ pub fn spawn_next_rank_lookup(
                 }
             }
 
-            let Ok(client) = build_http_client() else {
+            let Ok(client) = shared_http_client() else {
                 return;
             };
             match get_next_leaderboard_position_points(
-                &client,
+                client,
                 &username,
                 current_points as f64,
                 &cancel,
@@ -957,11 +1535,11 @@ pub fn spawn_zombie_check(
     std::thread::Builder::new()
         .name("kovaaks-zombie-check".to_string())
         .spawn(move || {
-            let Ok(client) = build_http_client() else {
+            let Ok(client) = shared_http_client() else {
                 return;
             };
             let norm = normalize_scenario_name(&scenario_name);
-            let mut zombie = is_scenario_zombie(&client, &scenario_name, &stats_dir, &cached_zombies);
+            let mut zombie = is_scenario_zombie(client, &scenario_name, &stats_dir, &cached_zombies);
             let mut download_failed = false;
 
             if zombie && is_scenario_downloaded(&scenario_name, &stats_dir) {
@@ -1008,13 +1586,26 @@ pub fn spawn_zombie_check(
         .ok();
 }
 
-/// Shared credential snapshot read by the background local-score auto-sync worker.
-#[derive(Clone, Default)]
+/// Shared credential snapshot read by the background fetch and local-score auto-sync workers.
+#[derive(Clone)]
 pub struct SharedAuth {
     pub username: String,
     pub password: String,
     pub jwt_token: Option<String>,
     pub min_entries: u32,
+    pub login_lock: Arc<Mutex<()>>,
+}
+
+impl Default for SharedAuth {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            password: String::new(),
+            jwt_token: None,
+            min_entries: crate::constants::MIN_ENTRIES,
+            login_lock: Arc::new(Mutex::new(())),
+        }
+    }
 }
 
 /// Start a native OS file watcher (`notify`: inotify / ReadDirectoryChangesW) with 250ms polling fallback.
@@ -1030,12 +1621,14 @@ pub fn spawn_stats_watcher(
         .spawn(move || {
             let mut known_observed = list_stats_files(&stats_dir).unwrap_or_default();
 
-            // Check if any files exist on disk that weren't parsed yet.
+            // Check if any newly valid or actively-written files exist on disk that weren't parsed yet.
             let (_, cached_known) = db.load_local_stats_cache().unwrap_or_default();
-            let initial_new: Vec<String> = known_observed
+            let raw_initial_new: Vec<String> = known_observed
                 .difference(&cached_known)
                 .cloned()
                 .collect();
+            let initial_new =
+                filter_startup_pending_stats_files(&stats_dir, &raw_initial_new, SystemTime::now());
             if !initial_new.is_empty() {
                 spawn_handle_new_stats_files(
                     db.clone(),
@@ -1160,12 +1753,12 @@ fn spawn_handle_new_stats_files(
             }
 
             // 2. Parse scores from new CSVs with short retries for in-progress writes.
-            let mut lids_to_update: HashMap<String, (String, f64)> = HashMap::new();
+            let mut lids_to_update: HashMap<String, (String, i64, f64)> = HashMap::new();
             for fname in &new_files {
                 let Some((sname, _, _)) = parse_stats_filename(fname) else {
                     continue;
                 };
-                let Ok(Some(lid)) = db.find_lid_by_name(&sname) else {
+                let Ok(Some((lid, entries))) = db.find_lid_and_entries_by_name(&sname) else {
                     continue;
                 };
                 let fpath = stats_dir.join(fname);
@@ -1180,8 +1773,8 @@ fn spawn_handle_new_stats_files(
                 let expected = score_val.unwrap_or(-999_999.0);
                 lids_to_update
                     .entry(lid)
-                    .and_modify(|(_, prev)| *prev = prev.max(expected))
-                    .or_insert((sname, expected));
+                    .and_modify(|(_, _, prev)| *prev = prev.max(expected))
+                    .or_insert((sname, entries, expected));
             }
 
             // Refresh local stats in SQLite & push immediate table update.
@@ -1213,58 +1806,49 @@ fn spawn_handle_new_stats_files(
                 return;
             }
 
-            let (username, password, mut token) = {
+            let username = {
                 let guard = auth.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    guard.username.trim().to_string(),
-                    guard.password.clone(),
-                    guard.jwt_token.clone(),
-                )
+                guard.username.trim().to_string()
             };
 
-            let Ok(client) = build_http_client() else {
+            let Ok(client) = shared_http_client() else {
                 return;
             };
 
-            if token.is_none() {
-                if username.is_empty() || password.is_empty() {
+            let mut token = match acquire_jwt_token(client, &auth, None, &stop) {
+                Ok(Some(tok)) => Some(tok),
+                Ok(None) => {
                     log::info!(
                         "Auto-sync: Local run detected, but cannot fetch API scores (not logged in)."
                     );
                     return;
                 }
-                match kovaaks_login(&client, &username, &password, &stop) {
-                    Ok(tok) => {
-                        if let Ok(mut guard) = auth.lock() {
-                            guard.jwt_token = Some(tok.clone());
-                        }
-                        token = Some(tok);
-                    }
-                    Err(err) => {
-                        log::debug!("Failed silent login during stats sync: {err}");
-                        return;
-                    }
+                Err(ApiError::Cancelled) => return,
+                Err(err) => {
+                    log::debug!("Failed silent login during stats sync: {err}");
+                    return;
                 }
-            }
+            };
 
             let mut updated = false;
-            for (lid, (sname, expected_score)) in lids_to_update {
+            for (lid, (sname, entries, expected_score)) in lids_to_update {
                 let max_attempts = 5;
                 for attempt in 0..max_attempts {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
                     let Some(ref tok) = token else { break };
-                    match kovaaks_get_friends_scores(
-                        &client,
+                    match kovaaks_get_friends_scores_parsed(
+                        client,
                         tok,
+                        &username,
                         &lid,
                         Duration::from_secs(10),
                         2,
                         &stop,
+                        true,
                     ) {
-                        Ok(entries) => {
-                            let (user, friends) = parse_leaderboard_entries(&entries, &username);
+                        Ok((user, friends)) => {
                             let mut target_met = true;
                             if expected_score > -999_999.0 {
                                 match &user {
@@ -1282,7 +1866,13 @@ fn spawn_handle_new_stats_files(
                             }
                             if target_met || attempt == max_attempts - 1 {
                                 if db
-                                    .upsert_scores_batch(&[(lid.clone(), user, friends)])
+                                    .upsert_scores_and_checks_batch(&[(
+                                        lid.clone(),
+                                        entries,
+                                        user,
+                                        friends,
+                                        now_unix_secs_i64(),
+                                    )])
                                     .is_ok()
                                 {
                                     updated = true;
@@ -1302,13 +1892,9 @@ fn spawn_handle_new_stats_files(
                         }
                         Err(ApiError::HttpStatus { status: 401, .. }) => {
                             log::warn!("Session expired during auto-update. Attempting re-login.");
-                            if !username.is_empty() && !password.is_empty()
-                                && let Ok(new_tok) =
-                                    kovaaks_login(&client, &username, &password, &stop)
+                            if let Ok(Some(new_tok)) =
+                                acquire_jwt_token(client, &auth, Some(tok), &stop)
                             {
-                                if let Ok(mut guard) = auth.lock() {
-                                    guard.jwt_token = Some(new_tok.clone());
-                                }
                                 token = Some(new_tok);
                                 continue;
                             }
