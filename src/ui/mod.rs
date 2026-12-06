@@ -131,11 +131,178 @@ pub struct KovaaksApp {
     log_cached_rev: u64,
     log_cached_text: String,
 
-    // Modals & column width persistence
+    // Modals, column picker & column width persistence
     login_modal: LoginModalState,
     settings_modal: SettingsModalState,
+    column_menu_pos: Option<egui::Pos2>,
     prev_header_widths: HashMap<String, f32>,
     pending_width_save_at: Option<Instant>,
+}
+
+/// Logical grouping for the table column-visibility right-click picker.
+pub const COLUMN_MENU_GROUPS: &[(&str, &[usize])] = &[
+    ("SCENARIO", &[0, 1, 2, 3, 4, 5]),
+    ("MY SCORES", &[6, 7, 8, 13]),
+    ("FRIENDS", &[9, 10, 11, 12, 14, 15, 16]),
+];
+
+/// Action returned by [`render_column_picker_contents`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnMenuAction {
+    Toggle(String),
+    ShowAll,
+    HideOptional,
+}
+
+/// Render the interior of the column-visibility picker menu.
+/// Returns an action if the user toggled a column or clicked a quick action.
+pub fn render_column_picker_contents(
+    ui: &mut egui::Ui,
+    vis_config: &Option<Vec<String>>,
+    auto_hidden: &[bool],
+    max_list_height: f32,
+) -> Option<ColumnMenuAction> {
+    let mut action: Option<ColumnMenuAction> = None;
+
+    let visible_count = ALL_COLUMNS
+        .iter()
+        .enumerate()
+        .filter(|&(idx, name)| {
+            idx == 0
+                || (!auto_hidden.get(idx).copied().unwrap_or(false)
+                    && vis_config
+                        .as_ref()
+                        .is_none_or(|v| v.iter().any(|x| x == name)))
+        })
+        .count();
+    let all_configured_visible = vis_config
+        .as_ref()
+        .is_none_or(|v| ALL_COLUMNS.iter().skip(1).all(|c| v.iter().any(|x| x == c)));
+    let any_optional_configured_visible = vis_config
+        .as_ref()
+        .is_none_or(|v| ALL_COLUMNS.iter().skip(1).any(|c| v.iter().any(|x| x == c)));
+
+    ui.set_width(228.0);
+    ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+
+    // Header row: title + visible counter + All / None quick actions
+    ui.allocate_ui_with_layout(
+        Vec2::new(228.0, 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add_space(4.0);
+            ui.label(theme::bold_text("COLUMNS", 11.0, theme::TEXT_SECONDARY));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(format!("{visible_count}/{}", ALL_COLUMNS.len()))
+                    .color(theme::ZOMBIE_TEXT)
+                    .size(11.0),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(1.0);
+                if theme::compact_menu_action(ui, "None", any_optional_configured_visible)
+                    .on_hover_text("Hide all optional columns")
+                    .clicked()
+                {
+                    action = Some(ColumnMenuAction::HideOptional);
+                }
+                if theme::compact_menu_action(ui, "All", !all_configured_visible)
+                    .on_hover_text("Show all columns")
+                    .clicked()
+                {
+                    action = Some(ColumnMenuAction::ShowAll);
+                }
+            });
+        },
+    );
+
+    // Crisp hairline divider beneath header
+    let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(228.0, 7.0), Sense::hover());
+    ui.painter().line_segment(
+        [
+            egui::pos2(sep_rect.left() + 8.0, sep_rect.center().y),
+            egui::pos2(sep_rect.right() - 8.0, sep_rect.center().y),
+        ],
+        Stroke::new(1.0_f32, theme::GRID_LINE),
+    );
+
+    let mut render_groups = |ui: &mut egui::Ui| {
+        let list_w = ui.available_width().max(212.0);
+        ui.set_min_width(list_w);
+        ui.spacing_mut().item_spacing.y = 1.0;
+
+        for (group_idx, &(group_title, col_indices)) in COLUMN_MENU_GROUPS.iter().enumerate() {
+            if group_idx > 0 {
+                let (div_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(list_w, 9.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(div_rect.left() + 8.0, div_rect.center().y),
+                        egui::pos2(div_rect.right() - 8.0, div_rect.center().y),
+                    ],
+                    Stroke::new(1.0_f32, theme::GRID_LINE),
+                );
+            }
+
+            ui.horizontal(|ui| {
+                ui.add_space(4.0);
+                ui.label(theme::bold_text(
+                    group_title,
+                    10.0,
+                    egui::Color32::from_rgb(120, 122, 140),
+                ));
+            });
+            ui.add_space(2.0);
+
+            for &col_idx in col_indices {
+                let col_name = ALL_COLUMNS[col_idx];
+                let is_auto_hidden = auto_hidden.get(col_idx).copied().unwrap_or(false);
+                let configured_visible = col_idx == 0
+                    || vis_config
+                        .as_ref()
+                        .is_none_or(|v| v.iter().any(|x| x == col_name));
+
+                let item_state = if col_idx == 0 {
+                    theme::ColumnMenuItemState::Pinned
+                } else if is_auto_hidden {
+                    theme::ColumnMenuItemState::AutoHidden { configured_visible }
+                } else {
+                    theme::ColumnMenuItemState::Toggleable {
+                        visible: configured_visible,
+                    }
+                };
+
+                let resp = theme::column_menu_item(ui, col_name, item_state);
+                match item_state {
+                    theme::ColumnMenuItemState::Pinned => {
+                        resp.on_hover_text("Scenario column is always visible");
+                    }
+                    theme::ColumnMenuItemState::AutoHidden { .. } => {
+                        resp.on_hover_text(
+                            "Auto-hidden while current filters have no values in this column",
+                        );
+                    }
+                    theme::ColumnMenuItemState::Toggleable { .. } => {
+                        if resp.clicked() {
+                            action = Some(ColumnMenuAction::Toggle(col_name.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if max_list_height >= 500.0 {
+        render_groups(ui);
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("column_picker_scroll")
+            .max_height(max_list_height)
+            .auto_shrink([false, true])
+            .show(ui, render_groups);
+    }
+
+    action
 }
 
 impl KovaaksApp {
@@ -244,6 +411,7 @@ impl KovaaksApp {
             log_cached_text: String::new(),
             login_modal: LoginModalState::default(),
             settings_modal: SettingsModalState::default(),
+            column_menu_pos: None,
             prev_header_widths: HashMap::new(),
             pending_width_save_at: None,
         }
@@ -601,6 +769,20 @@ impl KovaaksApp {
             vis.push(col_name.to_string());
         }
         self.persist_config();
+    }
+
+    fn apply_column_menu_action(&mut self, action: ColumnMenuAction) {
+        match action {
+            ColumnMenuAction::Toggle(col_name) => self.toggle_column_visibility(&col_name),
+            ColumnMenuAction::ShowAll => {
+                self.config.visible_columns = None;
+                self.persist_config();
+            }
+            ColumnMenuAction::HideOptional => {
+                self.config.visible_columns = Some(vec!["Scenario".to_string()]);
+                self.persist_config();
+            }
+        }
     }
 
     fn default_col_width(col_idx: usize) -> f32 {
@@ -972,7 +1154,7 @@ impl KovaaksApp {
             Vec2::new(ui.available_width(), 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new("Filter:").color(theme::TEXT_SECONDARY).size(12.5));
+                ui.label(RichText::new("Filter:").color(theme::TEXT_SECONDARY).size(12.0));
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.filters.search)
                         .desired_width(250.0)
@@ -984,101 +1166,96 @@ impl KovaaksApp {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} rows", self.filtered_indices.len()))
-                        .color(theme::TEXT_SECONDARY)
-                        .size(12.0),
-                );
-                ui.add_space(12.0);
-
-                let (pts_display, pot_display, next_display) =
-                    if self.config.always_show_total_points {
-                        (
-                            format_with_commas(self.global_stats.points),
-                            format_with_commas(self.global_stats.potential_points),
-                            self.next_rank_display.clone(),
-                        )
-                    } else {
-                        let (pts, pot) =
-                            compute_filtered_point_totals(&self.all_rows, &self.filtered_indices);
-                        (
-                            format_with_commas(pts),
-                            format_with_commas(pot),
-                            "+?".to_string(),
-                        )
-                    };
-
-                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new(format!("{} rows", self.filtered_indices.len()))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(12.0),
+                    );
+                    ui.add_space(14.0);
+
+                    let (pts_display, pot_display, next_display) =
+                        if self.config.always_show_total_points {
+                            (
+                                format_with_commas(self.global_stats.points),
+                                format_with_commas(self.global_stats.potential_points),
+                                self.next_rank_display.clone(),
+                            )
+                        } else {
+                            let (pts, pot) = compute_filtered_point_totals(
+                                &self.all_rows,
+                                &self.filtered_indices,
+                            );
+                            (
+                                format_with_commas(pts),
+                                format_with_commas(pot),
+                                "+?".to_string(),
+                            )
+                        };
+
                     ui.label(theme::bold_text(pot_display, 12.0, theme::TEXT_PRIMARY));
                     ui.label(
                         RichText::new("Potential Points:")
                             .color(theme::TEXT_SECONDARY)
                             .size(12.0),
                     );
-                });
-                ui.add_space(12.0);
+                    ui.add_space(14.0);
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
                     ui.label(theme::bold_text(pts_display, 12.0, theme::TEXT_PRIMARY));
                     ui.label(
                         RichText::new("Points:")
                             .color(theme::TEXT_SECONDARY)
                             .size(12.0),
                     );
-                });
-                ui.add_space(12.0);
+                    ui.add_space(14.0);
 
-                let tooltip_ui = |ui: &mut egui::Ui| {
-                    let (live_gap, left, cur_pct, req_pct) =
-                        if self.config.always_show_total_points {
-                            (
-                                self.next_rank_breakdown.live_gap.as_str(),
-                                self.next_rank_breakdown.scenarios_left.as_str(),
-                                self.next_rank_breakdown.global_avg_pct.as_str(),
-                                self.next_rank_breakdown.required_avg_pct.as_str(),
-                            )
-                        } else {
-                            ("?", "?", "?", "?")
-                        };
-                    egui::Grid::new("next_rank_tooltip_grid")
-                        .num_columns(2)
-                        .spacing([14.0, 4.0])
-                        .show(ui, |ui| {
-                            ui.label(theme::bold_text(
-                                "Live Gap to Target:",
-                                11.5,
-                                theme::TEXT_PRIMARY,
-                            ));
-                            ui.label(RichText::new(live_gap).size(11.5));
-                            ui.end_row();
-                            ui.label(theme::bold_text(
-                                "Scenarios to Next:",
-                                11.5,
-                                theme::TEXT_PRIMARY,
-                            ));
-                            ui.label(RichText::new(left).size(11.5));
-                            ui.end_row();
-                            ui.label(theme::bold_text(
-                                "Current Avg Percentile:",
-                                11.5,
-                                theme::TEXT_PRIMARY,
-                            ));
-                            ui.label(RichText::new(cur_pct).size(11.5));
-                            ui.end_row();
-                            ui.label(theme::bold_text(
-                                "Required Avg Percentile:",
-                                11.5,
-                                theme::TEXT_PRIMARY,
-                            ));
-                            ui.label(RichText::new(req_pct).size(11.5));
-                            ui.end_row();
-                        });
-                };
+                    let tooltip_ui = |ui: &mut egui::Ui| {
+                        let (live_gap, left, cur_pct, req_pct) =
+                            if self.config.always_show_total_points {
+                                (
+                                    self.next_rank_breakdown.live_gap.as_str(),
+                                    self.next_rank_breakdown.scenarios_left.as_str(),
+                                    self.next_rank_breakdown.global_avg_pct.as_str(),
+                                    self.next_rank_breakdown.required_avg_pct.as_str(),
+                                )
+                            } else {
+                                ("?", "?", "?", "?")
+                            };
+                        egui::Grid::new("next_rank_tooltip_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(theme::bold_text(
+                                    "Live Gap to Target:",
+                                    12.0,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.label(RichText::new(live_gap).size(12.0));
+                                ui.end_row();
+                                ui.label(theme::bold_text(
+                                    "Scenarios to Next:",
+                                    12.0,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.label(RichText::new(left).size(12.0));
+                                ui.end_row();
+                                ui.label(theme::bold_text(
+                                    "Current Avg Percentile:",
+                                    12.0,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.label(RichText::new(cur_pct).size(12.0));
+                                ui.end_row();
+                                ui.label(theme::bold_text(
+                                    "Required Avg Percentile:",
+                                    12.0,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.label(RichText::new(req_pct).size(12.0));
+                                ui.end_row();
+                            });
+                    };
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
                     let val_resp = ui.add(
                         egui::Label::new(theme::bold_text(
                             next_display,
@@ -1106,7 +1283,6 @@ impl KovaaksApp {
                         .sense(Sense::hover()),
                     );
                     lbl_resp.on_hover_ui(tooltip_ui);
-                });
                 });
             },
         );
@@ -1150,12 +1326,12 @@ impl KovaaksApp {
         });
     }
 
-    fn render_table(&mut self, ui: &mut egui::Ui) {
+    fn render_table(&mut self, ui: &mut egui::Ui) -> Option<egui::Pos2> {
         let visible_cols = self.visible_column_indices();
         let auto_fit = self.config.auto_fit_columns;
 
         let mut sort_clicked: Option<usize> = None;
-        let mut toggle_col_vis: Option<String> = None;
+        let mut open_col_menu_at: Option<egui::Pos2> = None;
         let mut play_requested: Option<String> = None;
         let mut select_requested: Option<String> = None;
         let mut hide_requested: Option<String> = None;
@@ -1308,8 +1484,6 @@ impl KovaaksApp {
 
                     let all_rows = &self.all_rows;
                     let filtered = &self.filtered_indices;
-                    let auto_hidden = &self.auto_hidden_cols;
-                    let vis_config = &self.config.visible_columns;
                     let sort_col = self.sort_col;
                     let sort_asc = self.sort_asc;
                     let selected_name = self.selected_scenario.as_deref();
@@ -1321,8 +1495,12 @@ impl KovaaksApp {
                                 let col_name = ALL_COLUMNS[col_idx];
                                 header.col(|ui| {
                                     let cell_rect = ui.max_rect();
-                                    let is_hovered = ui.rect_contains_pointer(cell_rect);
-                                    if is_hovered {
+                                    let resp = ui.interact(
+                                        cell_rect,
+                                        ui.id().with(("tbl_hdr", col_idx)),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
                                         ui.painter().rect_filled(
                                             cell_rect,
                                             CornerRadius::ZERO,
@@ -1352,24 +1530,25 @@ impl KovaaksApp {
                                     ui.add(
                                         egui::Label::new(theme::bold_text(
                                             col_name,
-                                            12.5,
+                                            13.0,
                                             theme::TEXT_PRIMARY,
                                         ))
                                         .truncate()
-                                        .selectable(false),
+                                        .selectable(false)
+                                        .sense(Sense::empty()),
                                     );
                                     if col_idx == sort_col {
                                         ui.add_space(6.0);
                                         theme::paint_sort_arrow(ui, sort_asc, theme::TEXT_PRIMARY);
                                     }
 
-                                    let resp = ui.interact(
-                                        cell_rect,
-                                        ui.id().with(("tbl_hdr", col_idx)),
-                                        Sense::click(),
-                                    );
                                     if resp.clicked() {
                                         sort_clicked = Some(col_idx);
+                                    }
+                                    if resp.secondary_clicked() {
+                                        open_col_menu_at = ui
+                                            .input(|i| i.pointer.interact_pos())
+                                            .or_else(|| Some(cell_rect.left_bottom()));
                                     }
                                     if col_name == "Potential" {
                                         resp.clone().on_hover_text(
@@ -1380,48 +1559,21 @@ impl KovaaksApp {
                                             "Leaderboard population growth. Informational only; does not multiply Potential.",
                                         );
                                     }
-
-                                    // Right-click any header to toggle column visibility.
-                                    resp.context_menu(|ui| {
-                                        ui.set_min_width(185.0);
-                                        for (idx, &c) in ALL_COLUMNS.iter().enumerate() {
-                                            let is_auto_hidden =
-                                                auto_hidden.get(idx).copied().unwrap_or(false);
-                                            let is_visible = !is_auto_hidden
-                                                && (c == "Scenario"
-                                                    || vis_config.as_ref().is_none_or(|v| {
-                                                        v.iter().any(|x| x == c)
-                                                    }));
-                                            let prefix = if is_auto_hidden {
-                                                "   "
-                                            } else if is_visible {
-                                                "[x] "
-                                            } else {
-                                                "[ ] "
-                                            };
-                                            let text = if is_auto_hidden {
-                                                format!("{prefix}{c} (filtered)")
-                                            } else {
-                                                format!("{prefix}{c}")
-                                            };
-                                            let enabled = c != "Scenario" && !is_auto_hidden;
-                                            if ui
-                                                .add_enabled(
-                                                    enabled,
-                                                    egui::Button::new(text).frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                toggle_col_vis = Some(c.to_string());
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
                                 });
                             }
                             if !auto_fit {
                                 header.col(|ui| {
                                     let cell_rect = ui.max_rect();
+                                    let filler_resp = ui.interact(
+                                        cell_rect,
+                                        ui.id().with("tbl_hdr_filler"),
+                                        Sense::click(),
+                                    );
+                                    if filler_resp.secondary_clicked() {
+                                        open_col_menu_at = ui
+                                            .input(|i| i.pointer.interact_pos())
+                                            .or_else(|| Some(cell_rect.left_bottom()));
+                                    }
                                     let x = cell_rect.left() + 0.5;
                                     ui.painter().line_segment(
                                         [
@@ -1480,7 +1632,7 @@ impl KovaaksApp {
                                             }
                                             let mut rt = RichText::new(cell_text)
                                                 .color(text_color)
-                                                .size(12.5);
+                                                .size(13.0);
                                             if rec.is_zombie {
                                                 rt = rt.strikethrough();
                                             }
@@ -1519,7 +1671,7 @@ impl KovaaksApp {
                                             ui.add_space(10.0);
                                             let mut rt = RichText::new(cell_text)
                                                 .color(text_color)
-                                                .size(12.5);
+                                                .size(13.0);
                                             if rec.is_zombie {
                                                 rt = rt.strikethrough();
                                             }
@@ -1694,9 +1846,6 @@ impl KovaaksApp {
             }
             self.reapply_filter_and_sort();
         }
-        if let Some(col_name) = toggle_col_vis {
-            self.toggle_column_visibility(&col_name);
-        }
         if let Some(name) = select_requested {
             self.selected_scenario = Some(name.clone());
             if self.autoplay_active {
@@ -1713,6 +1862,62 @@ impl KovaaksApp {
         if let Some(name) = play_requested {
             self.selected_scenario = Some(name.clone());
             self.play_scenario(&name);
+        }
+
+        open_col_menu_at
+    }
+
+    fn render_column_menu(&mut self, ctx: &egui::Context, just_opened: bool) {
+        if self.login_modal.open || self.settings_modal.open {
+            self.column_menu_pos = None;
+            return;
+        }
+        let Some(pos) = self.column_menu_pos else {
+            return;
+        };
+
+        let menu_frame = Frame::new()
+            .fill(theme::SURFACE_COLOR)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(ctx.style().visuals.popup_shadow)
+            .inner_margin(Margin::symmetric(6, 8));
+
+        let max_list_h = (ctx.screen_rect().height() - 60.0).max(200.0);
+
+        let area_resp = egui::Area::new(egui::Id::new("table_column_picker_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain(true)
+            .interactable(true)
+            .show(ctx, |ui| {
+                menu_frame
+                    .show(ui, |ui| {
+                        render_column_picker_contents(
+                            ui,
+                            &self.config.visible_columns,
+                            &self.auto_hidden_cols,
+                            max_list_h,
+                        )
+                    })
+                    .inner
+            });
+
+        if let Some(action) = area_resp.inner {
+            self.apply_column_menu_action(action);
+        }
+
+        if !just_opened {
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .is_some_and(|p| !area_resp.response.rect.contains(p))
+            });
+            if esc_pressed || clicked_outside {
+                self.column_menu_pos = None;
+            }
         }
     }
 
@@ -1933,7 +2138,7 @@ impl KovaaksApp {
                         ui.label(
                             RichText::new(&self.login_modal.message)
                                 .color(theme::TEXT_SECONDARY)
-                                .size(11.5),
+                                .size(11.0),
                         );
                     }
 
@@ -2061,7 +2266,7 @@ impl KovaaksApp {
 
                         ui.add_enabled_ui(!self.settings_modal.busy, |ui| {
                             // Account section
-                            ui.label(theme::bold_text("ACCOUNT", 10.5, theme::TEXT_SECONDARY));
+                            ui.label(theme::bold_text("ACCOUNT", 11.0, theme::TEXT_SECONDARY));
                             ui.add_space(4.0);
 
                             ui.label(
@@ -2143,7 +2348,7 @@ impl KovaaksApp {
                                             ui.label(
                                                 RichText::new(&self.settings_modal.message)
                                                     .color(msg_color)
-                                                    .size(11.5),
+                                                    .size(11.0),
                                             );
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2167,7 +2372,7 @@ impl KovaaksApp {
                                 ui.label(
                                     RichText::new(&self.settings_modal.message)
                                         .color(msg_color)
-                                        .size(11.5),
+                                        .size(11.0),
                                 );
                                 ui.add_space(4.0);
                                 let forget_btn = theme::secondary_button(
@@ -2192,7 +2397,7 @@ impl KovaaksApp {
                             // Data & Refresh section
                             ui.label(theme::bold_text(
                                 "DATA & REFRESH",
-                                10.5,
+                                11.0,
                                 theme::TEXT_SECONDARY,
                             ));
                             ui.add_space(4.0);
@@ -2267,7 +2472,7 @@ impl KovaaksApp {
                             ui.add_space(8.0);
 
                             // Display section
-                            ui.label(theme::bold_text("DISPLAY", 10.5, theme::TEXT_SECONDARY));
+                            ui.label(theme::bold_text("DISPLAY", 11.0, theme::TEXT_SECONDARY));
                             ui.add_space(4.0);
 
                             theme::styled_checkbox(
@@ -2508,7 +2713,7 @@ impl KovaaksApp {
                                 // Scenario header + Potential badge
                                 ui.label(theme::bold_text(
                                     &row.scenario_name,
-                                    13.5,
+                                    14.0,
                                     theme::TEXT_PRIMARY,
                                 ));
                                 ui.add_space(4.0);
@@ -2564,7 +2769,7 @@ impl KovaaksApp {
                                 ui.label(
                                     RichText::new(status_line)
                                         .color(theme::TEXT_SECONDARY)
-                                        .size(11.5),
+                                        .size(11.0),
                                 );
 
                                 if bd.is_unsynced_played {
@@ -2574,7 +2779,7 @@ impl KovaaksApp {
                                             "This scenario is in your played list, but its leaderboard rank has not synced yet. Click Refresh to fetch its rank and compute Potential.",
                                         )
                                         .color(theme::ORANGE)
-                                        .size(11.5),
+                                        .size(11.0),
                                     );
                                     return;
                                 }
@@ -2591,7 +2796,7 @@ impl KovaaksApp {
                                 ui.add_space(10.0);
                                 ui.label(theme::bold_text(
                                     "EXPECTED PERCENTILE",
-                                    10.5,
+                                    11.0,
                                     theme::TEXT_SECONDARY,
                                 ));
                                 ui.add_space(3.0);
@@ -2657,7 +2862,7 @@ impl KovaaksApp {
                                 ui.add_space(10.0);
                                 ui.label(theme::bold_text(
                                     "DRIVERS & MODIFIERS",
-                                    10.5,
+                                    11.0,
                                     theme::TEXT_SECONDARY,
                                 ));
                                 ui.add_space(3.0);
@@ -2775,7 +2980,7 @@ impl KovaaksApp {
                                     ui.add_space(10.0);
                                     ui.label(theme::bold_text(
                                         "RECENT CLEAN RUNS",
-                                        10.5,
+                                        11.0,
                                         theme::TEXT_SECONDARY,
                                     ));
                                     ui.add_space(3.0);
@@ -2804,7 +3009,7 @@ impl KovaaksApp {
                                     ui.label(
                                         RichText::new(caption)
                                             .color(theme::TEXT_SECONDARY)
-                                            .size(10.8),
+                                            .size(11.0),
                                     );
                                 }
                             });
@@ -2815,7 +3020,7 @@ impl KovaaksApp {
                         ui.add_space(4.0);
                         ui.label(theme::bold_text(
                             format!("LIVE PROFILE · {}", self.potential_profile.name),
-                            10.5,
+                            11.0,
                             theme::TEXT_SECONDARY,
                         ));
                         let c = &self.global_stats.fitted_curve;
@@ -2826,7 +3031,7 @@ impl KovaaksApp {
                                     c.pct_at_1k, c.pct_at_10k, c.pct_at_100k
                                 ))
                                 .color(theme::TEXT_PRIMARY)
-                                .size(11.2),
+                                .size(11.0),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -2835,13 +3040,13 @@ impl KovaaksApp {
                                     c.qualified_friends
                                 ))
                                 .color(theme::TEXT_SECONDARY)
-                                .size(10.8),
+                                .size(11.0),
                             );
                         } else {
                             ui.label(
                                 RichText::new("Hot-reload watching data/potential_profile.json")
                                     .color(theme::TEXT_SECONDARY)
-                                    .size(10.8),
+                                    .size(11.0),
                             );
                         }
                         ui.add_space(4.0);
@@ -2890,8 +3095,8 @@ impl KovaaksApp {
 }
 
 fn inspector_kv(ui: &mut egui::Ui, label: &str, value: &str, val_color: egui::Color32) {
-    ui.label(RichText::new(label).color(theme::TEXT_SECONDARY).size(11.5));
-    ui.label(theme::bold_text(value, 11.5, val_color));
+    ui.label(RichText::new(label).color(theme::TEXT_SECONDARY).size(11.0));
+    ui.label(theme::bold_text(value, 11.0, val_color));
     ui.end_row();
 }
 
@@ -2972,19 +3177,19 @@ fn paint_percentile_gauge(
             ui.label(
                 RichText::new(format!("You {cur:.1}%"))
                     .color(theme::PRIMARY_RED)
-                    .size(10.8),
+                    .size(11.0),
             );
         }
         ui.label(
             RichText::new(format!("Target {expected_pct:.1}%"))
                 .color(theme::AUTOPLAY_GREEN)
-                .size(10.8),
+                .size(11.0),
         );
         if let Some(fp) = friend_pct {
             ui.label(
                 RichText::new(format!("Top Fr {fp:.1}%"))
                     .color(theme::YELLOW)
-                    .size(10.8),
+                    .size(11.0),
             );
         }
     });
@@ -3090,6 +3295,8 @@ impl eframe::App for KovaaksApp {
         // Optional right-hand Potential Inspector panel
         self.render_potential_inspector(ctx);
 
+        let mut col_menu_just_opened = false;
+
         // Main surface card containing search/stats, filter bar, and virtualized table
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
@@ -3114,7 +3321,10 @@ impl eframe::App for KovaaksApp {
                         ui.set_min_size(ui.available_size());
                         self.render_top_and_filter_bars(ui);
                         ui.add_space(8.0);
-                        self.render_table(ui);
+                        if let Some(pos) = self.render_table(ui) {
+                            self.column_menu_pos = Some(pos);
+                            col_menu_just_opened = true;
+                        }
                         if self.filtered_indices.is_empty() && self.startup_done {
                             ui.add_space(24.0);
                             ui.vertical_centered(|ui| {
@@ -3133,6 +3343,7 @@ impl eframe::App for KovaaksApp {
                     });
             });
 
+        self.render_column_menu(ctx, col_menu_just_opened);
         self.render_login_modal(ctx);
         self.render_settings_modal(ctx);
     }

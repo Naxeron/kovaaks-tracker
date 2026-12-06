@@ -1727,3 +1727,148 @@ fn test_profile_watcher_live_reloads_on_edit() {
     assert_eq!(reloaded.name, "Live Tweaked");
     assert!((reloaded.friend_anchor_weight - 1.4).abs() < 1e-9);
 }
+
+#[test]
+fn test_column_menu_groups_cover_all_columns_without_duplicates() {
+    use kovaaks_tracker::constants::ALL_COLUMNS;
+    use kovaaks_tracker::ui::COLUMN_MENU_GROUPS;
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    for &(title, indices) in COLUMN_MENU_GROUPS {
+        assert!(!title.is_empty());
+        assert!(!indices.is_empty());
+        for &idx in indices {
+            assert!(
+                idx < ALL_COLUMNS.len(),
+                "column index {idx} out of range for group {title}"
+            );
+            assert!(
+                seen.insert(idx),
+                "duplicate column index {idx} ({}) in COLUMN_MENU_GROUPS",
+                ALL_COLUMNS[idx]
+            );
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        ALL_COLUMNS.len(),
+        "COLUMN_MENU_GROUPS must include every column in ALL_COLUMNS"
+    );
+}
+
+#[test]
+fn test_column_picker_headless_rendering_and_interactions() {
+    use kovaaks_tracker::constants::ALL_COLUMNS;
+    use kovaaks_tracker::ui::{ColumnMenuAction, render_column_picker_contents, theme};
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx);
+
+    let vis = Some(vec![
+        "Scenario".to_string(),
+        "Entry Count".to_string(),
+        "Potential".to_string(),
+        "Percentile".to_string(),
+    ]);
+    let mut auto_hidden = vec![false; ALL_COLUMNS.len()];
+    auto_hidden[10] = true; // Friend Rank auto-hidden
+
+    let run_picker = |ctx: &egui::Context,
+                      vis_cfg: &Option<Vec<String>>,
+                      auto_hid: &[bool],
+                      events: Vec<egui::Event>|
+     -> (Option<ColumnMenuAction>, egui::Rect) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut action = None;
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            let area = egui::Area::new(egui::Id::new("test_col_picker"))
+                .fixed_pos(egui::pos2(100.0, 100.0))
+                .show(ctx, |ui| {
+                    action = render_column_picker_contents(ui, vis_cfg, auto_hid, 520.0);
+                });
+            rect = area.response.rect;
+        });
+        (action, rect)
+    };
+
+    // Run two warmup frames so ScrollArea settles its exact content height.
+    let (act, _) = run_picker(&ctx, &vis, &auto_hidden, vec![]);
+    assert_eq!(act, None);
+    let (act, menu_rect) = run_picker(&ctx, &vis, &auto_hidden, vec![]);
+    assert_eq!(act, None);
+    assert!(
+        (menu_rect.width() - 228.0).abs() < 2.0,
+        "expected crisp 228px menu width without stray scrollbar growth, got {menu_rect:?}"
+    );
+    assert!(
+        menu_rect.height() > 420.0 && menu_rect.height() < 560.0,
+        "unexpected menu height: {menu_rect:?}"
+    );
+
+    // Helper: hover -> press -> release across frames (matching egui hit-testing).
+    let click_picker = |vis_cfg: &Option<Vec<String>>, pos: egui::Pos2| {
+        let _ = run_picker(&ctx, vis_cfg, &auto_hidden, vec![egui::Event::PointerMoved(pos)]);
+        let _ = run_picker(
+            &ctx,
+            vis_cfg,
+            &auto_hidden,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_picker(
+            &ctx,
+            vis_cfg,
+            &auto_hidden,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .0
+    };
+
+    // Header quick actions: right-aligned "None" and "All" at top of menu.
+    let none_pos = egui::pos2(menu_rect.right() - 18.0, menu_rect.top() + 11.0);
+    assert_eq!(
+        click_picker(&vis, none_pos),
+        Some(ColumnMenuAction::HideOptional)
+    );
+
+    let all_pos = egui::pos2(menu_rect.right() - 52.0, menu_rect.top() + 11.0);
+    assert_eq!(
+        click_picker(&vis, all_pos),
+        Some(ColumnMenuAction::ShowAll)
+    );
+
+    // When all columns are already visible (`None` in config), clicking "All" is a no-op.
+    assert_eq!(click_picker(&None, all_pos), None);
+
+    // When only Scenario is visible, clicking "None" is a no-op.
+    let minimal = Some(vec!["Scenario".to_string()]);
+    assert_eq!(click_picker(&minimal, none_pos), None);
+
+    // Clicking the pinned "Scenario" row is a no-op, while clicking "Entry Count" right below it toggles.
+    let scenario_pos = egui::pos2(menu_rect.center().x, menu_rect.top() + 56.0);
+    assert_eq!(click_picker(&vis, scenario_pos), None);
+
+    let entry_count_pos = egui::pos2(menu_rect.center().x, menu_rect.top() + 81.0);
+    assert_eq!(
+        click_picker(&vis, entry_count_pos),
+        Some(ColumnMenuAction::Toggle("Entry Count".to_string()))
+    );
+}

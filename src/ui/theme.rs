@@ -50,19 +50,38 @@ fn first_existing_font(candidates: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
+fn load_matched_font_pair(pairs: &[(&[&str], &[&str])]) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+    for &(reg_paths, bold_paths) in pairs {
+        if let Some(reg) = first_existing_font(reg_paths) {
+            let bold = first_existing_font(bold_paths);
+            if bold.is_some() {
+                return (Some(reg), bold);
+            }
+        }
+    }
+    let reg = pairs
+        .iter()
+        .find_map(|&(reg_paths, _)| first_existing_font(reg_paths));
+    let bold = pairs
+        .iter()
+        .find_map(|&(_, bold_paths)| first_existing_font(bold_paths));
+    (reg, bold)
+}
+
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
     #[cfg(target_os = "windows")]
-    let (regular_paths, bold_paths, symbol_groups) = (
+    let (font_pairs, symbol_groups) = (
         &[
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-        ][..],
-        &[
-            r"C:\Windows\Fonts\seguisb.ttf",
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
+            (
+                &[r"C:\Windows\Fonts\segoeui.ttf"][..],
+                &[r"C:\Windows\Fonts\seguisb.ttf", r"C:\Windows\Fonts\segoeuib.ttf"][..],
+            ),
+            (
+                &[r"C:\Windows\Fonts\arial.ttf"][..],
+                &[r"C:\Windows\Fonts\arialbd.ttf"][..],
+            ),
         ][..],
         &[
             &[r"C:\Windows\Fonts\seguisym.ttf"][..],
@@ -71,37 +90,61 @@ fn configure_fonts(ctx: &egui::Context) {
     );
 
     #[cfg(target_os = "macos")]
-    let (regular_paths, bold_paths, symbol_groups) = (
+    let (font_pairs, symbol_groups) = (
         &[
-            "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
+            (&["/System/Library/Fonts/SFNS.ttf"][..], &["/System/Library/Fonts/SFNS.ttf"][..]),
+            (
+                &["/System/Library/Fonts/Helvetica.ttc"][..],
+                &["/System/Library/Fonts/Helvetica.ttc"][..],
+            ),
         ][..],
-        &["/System/Library/Fonts/SFNS.ttf"][..],
         &[&["/System/Library/Fonts/Apple Symbols.ttf"][..]][..],
     );
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    let (regular_paths, bold_paths, symbol_groups) = (
+    let (font_pairs, symbol_groups) = (
         &[
-            "/usr/share/fonts/inter/Inter-Regular.ttf",
-            "/usr/share/fonts/TTF/Inter-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ][..],
-        &[
-            "/usr/share/fonts/inter/Inter-SemiBold.ttf",
-            "/usr/share/fonts/TTF/Inter-SemiBold.ttf",
-            "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
-            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            (
+                &[
+                    "/usr/share/fonts/inter/Inter-Regular.ttf",
+                    "/usr/share/fonts/TTF/Inter-Regular.ttf",
+                ][..],
+                &[
+                    "/usr/share/fonts/inter/Inter-SemiBold.ttf",
+                    "/usr/share/fonts/TTF/Inter-SemiBold.ttf",
+                ][..],
+            ),
+            (
+                &[
+                    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                ][..],
+                &[
+                    "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+                    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                ][..],
+            ),
+            (
+                &[
+                    "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                ][..],
+                &[
+                    "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                ][..],
+            ),
+            (
+                &[
+                    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                ][..],
+                &[
+                    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                ][..],
+            ),
         ][..],
         &[
             &[
@@ -119,7 +162,9 @@ fn configure_fonts(ctx: &egui::Context) {
         ][..],
     );
 
-    if let Some(bytes) = first_existing_font(regular_paths) {
+    let (regular_bytes, bold_bytes) = load_matched_font_pair(font_pairs);
+
+    if let Some(bytes) = regular_bytes {
         fonts
             .font_data
             .insert("sys_regular".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -131,7 +176,7 @@ fn configure_fonts(ctx: &egui::Context) {
     }
 
     let mut bold_chain = Vec::new();
-    if let Some(bytes) = first_existing_font(bold_paths) {
+    if let Some(bytes) = bold_bytes {
         fonts
             .font_data
             .insert("sys_bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -234,18 +279,21 @@ pub fn apply_theme(ctx: &egui::Context) {
     scroll.handle_min_length = 14.0;
     style.spacing.scroll = scroll;
 
+    // Use integer point sizes separated by >= 1.0pt so epaint's pixel-rounded
+    // FontImplCache never aliases e.g. 11.5pt Proportional into 12.0pt Proportional
+    // while Bold 12.0pt gets distinct metrics (which shifts bold text down by 1px).
     style
         .text_styles
         .insert(TextStyle::Body, FontId::proportional(13.0));
     style
         .text_styles
-        .insert(TextStyle::Button, FontId::proportional(12.5));
+        .insert(TextStyle::Button, FontId::proportional(12.0));
     style
         .text_styles
-        .insert(TextStyle::Small, FontId::proportional(11.5));
+        .insert(TextStyle::Small, FontId::proportional(11.0));
     style
         .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(11.5));
+        .insert(TextStyle::Monospace, FontId::monospace(11.0));
     style
         .text_styles
         .insert(TextStyle::Heading, FontId::new(18.0, bold_family()));
@@ -416,9 +464,9 @@ pub fn icon_button(
 
     let galley = label.map(|text| {
         let font = if bold {
-            FontId::new(12.5, bold_family())
+            FontId::new(12.0, bold_family())
         } else {
-            FontId::proportional(12.5)
+            FontId::proportional(12.0)
         };
         ui.painter()
             .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER)
@@ -567,7 +615,7 @@ pub fn play_icon_button(ui: &mut egui::Ui, hit_size: f32) -> egui::Response {
 
 /// Draw a subtle dashed underline beneath `rect` (for interactive hover-tooltip triggers).
 pub fn paint_dashed_underline(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let y = rect.bottom() + 1.0;
+    let y = rect.bottom() - 0.5;
     let stroke = Stroke::new(1.0_f32, color);
     let mut x = rect.left();
     while x < rect.right() {
@@ -622,7 +670,7 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> eg
         let box_size = 16.0;
         let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
         let lbl_resp = ui.add(
-            egui::Label::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5))
+            egui::Label::new(RichText::new(label).color(TEXT_PRIMARY).size(12.0))
                 .sense(Sense::click()),
         );
         let resp = box_resp.union(lbl_resp);
@@ -692,7 +740,7 @@ pub fn action_button(
     fill: Color32,
     enabled: bool,
 ) -> egui::Response {
-    let btn = egui::Button::new(bold_text(label, 12.5, Color32::WHITE))
+    let btn = egui::Button::new(bold_text(label, 12.0, Color32::WHITE))
         .fill(fill)
         .stroke(Stroke::NONE)
         .min_size(Vec2::new(0.0, 28.0))
@@ -703,13 +751,235 @@ pub fn action_button(
 
 /// Secondary subtle outline button (Cancel, Forget password, Clear).
 pub fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5))
+    let btn = egui::Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.0))
         .fill(Color32::TRANSPARENT)
         .stroke(Stroke::new(1.0_f32, BORDER_COLOR))
         .min_size(Vec2::new(0.0, 28.0))
         .corner_radius(CornerRadius::same(4));
     ui.add_enabled(enabled, btn)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// State of a single row in the table column-visibility menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnMenuItemState {
+    /// Interactive toggleable column.
+    Toggleable { visible: bool },
+    /// Permanently visible column (e.g. `Scenario`).
+    Pinned,
+    /// Temporarily hidden because no currently filtered rows have values in this column.
+    AutoHidden { configured_visible: bool },
+}
+
+/// Full-width styled menu item with a crisp vector checkbox, fixed text rail,
+/// full-row rounded hover highlight, and optional subtle right-aligned status tag.
+pub fn column_menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    state: ColumnMenuItemState,
+) -> egui::Response {
+    let width = ui.available_width().max(196.0);
+    let height = 22.0;
+    let enabled = matches!(state, ColumnMenuItemState::Toggleable { .. });
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+
+    // Full-row rounded hover/active fill
+    if pressed {
+        painter.rect_filled(
+            row_rect,
+            CornerRadius::same(4),
+            Color32::from_rgb(56, 58, 74),
+        );
+    } else if hovered {
+        painter.rect_filled(row_rect, CornerRadius::same(4), SURFACE_HOVER);
+    }
+
+    // Crisp vector checkbox on a fixed left rail
+    let box_size = 14.0;
+    let box_rect = Rect::from_min_size(
+        Pos2::new(row_rect.left() + 8.0, row_rect.center().y - box_size * 0.5),
+        Vec2::splat(box_size),
+    );
+
+    let (box_fill, box_border, check_color, draw_dash) = match state {
+        ColumnMenuItemState::Toggleable { visible: true } => (
+            if hovered {
+                PRIMARY_RED.linear_multiply(1.08)
+            } else {
+                PRIMARY_RED
+            },
+            PRIMARY_RED,
+            Some(Color32::WHITE),
+            false,
+        ),
+        ColumnMenuItemState::Toggleable { visible: false } => (
+            if hovered {
+                Color32::from_rgb(30, 31, 41)
+            } else {
+                INPUT_BG
+            },
+            if hovered {
+                TEXT_SECONDARY
+            } else {
+                Color32::from_rgb(76, 78, 98)
+            },
+            None,
+            false,
+        ),
+        ColumnMenuItemState::Pinned => (
+            Color32::from_rgb(56, 58, 74),
+            Color32::from_rgb(76, 78, 98),
+            Some(TEXT_SECONDARY),
+            false,
+        ),
+        ColumnMenuItemState::AutoHidden { configured_visible } => (
+            Color32::from_rgb(28, 29, 38),
+            Color32::from_rgb(54, 56, 70),
+            None,
+            configured_visible,
+        ),
+    };
+
+    painter.rect(
+        box_rect,
+        CornerRadius::same(3),
+        box_fill,
+        Stroke::new(1.0_f32, box_border),
+        egui::StrokeKind::Inside,
+    );
+
+    if let Some(ink) = check_color {
+        let c = box_rect.center();
+        let stroke = Stroke::new(1.7_f32, ink);
+        let p1 = Pos2::new(c.x - 3.5, c.y + 0.2);
+        let p2 = Pos2::new(c.x - 1.0, c.y + 2.8);
+        let p3 = Pos2::new(c.x + 3.6, c.y - 2.6);
+        painter.line_segment([p1, p2], stroke);
+        painter.line_segment([p2, p3], stroke);
+    } else if draw_dash {
+        let c = box_rect.center();
+        painter.line_segment(
+            [Pos2::new(c.x - 3.2, c.y), Pos2::new(c.x + 3.2, c.y)],
+            Stroke::new(1.5_f32, ZOMBIE_TEXT),
+        );
+    }
+
+    // Label text on fixed X rail
+    let text_color = match state {
+        ColumnMenuItemState::Toggleable { visible: true } => {
+            if hovered {
+                Color32::WHITE
+            } else {
+                TEXT_PRIMARY
+            }
+        }
+        ColumnMenuItemState::Toggleable { visible: false } => {
+            if hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            }
+        }
+        ColumnMenuItemState::Pinned => TEXT_SECONDARY,
+        ColumnMenuItemState::AutoHidden { .. } => Color32::from_rgb(104, 106, 122),
+    };
+
+    let text_galley = painter.layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.0),
+        text_color,
+    );
+    let text_pos = Pos2::new(
+        box_rect.right() + 9.0,
+        row_rect.center().y - text_galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, text_galley, text_color);
+
+    // Optional right-aligned subtle badge for locked or auto-hidden rows
+    let badge_text = match state {
+        ColumnMenuItemState::Pinned => Some("Pinned"),
+        ColumnMenuItemState::AutoHidden { .. } => Some("filtered"),
+        ColumnMenuItemState::Toggleable { .. } => None,
+    };
+    if let Some(tag) = badge_text {
+        let tag_color = Color32::from_rgb(112, 114, 130);
+        let tag_galley = painter.layout_no_wrap(
+            tag.to_string(),
+            FontId::proportional(10.0),
+            tag_color,
+        );
+        let pad_x = 5.0;
+        let pill_w = tag_galley.size().x + pad_x * 2.0;
+        let pill_h = (tag_galley.size().y + 2.0).min(height - 6.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(row_rect.right() - 8.0 - pill_w, row_rect.center().y - pill_h * 0.5),
+            Vec2::new(pill_w, pill_h),
+        );
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(3),
+            Color32::from_rgb(28, 29, 38),
+            Stroke::new(1.0_f32, Color32::from_rgb(52, 54, 68)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(
+                pill_rect.center().x - tag_galley.size().x * 0.5,
+                pill_rect.center().y - tag_galley.size().y * 0.5,
+            ),
+            tag_galley,
+            tag_color,
+        );
+    }
+
+    resp
+}
+
+/// Compact pill link button used inside popup headers (e.g. `All` / `None`).
+pub fn compact_menu_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.0),
+        Color32::PLACEHOLDER,
+    );
+    let size = Vec2::new(galley.size().x + 10.0, 20.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if hovered {
+        SURFACE_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        ZOMBIE_TEXT
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        TEXT_SECONDARY
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+    resp
 }
 
 /// Compute a vertical scrollbar thumb rect that always stays strictly inside `track_rect`,
@@ -865,4 +1135,166 @@ pub fn modal_backdrop(ctx: &egui::Context, id: &str) {
             ui.painter()
                 .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(170));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Align, Layout, Margin};
+
+    #[test]
+    fn bold_and_regular_stats_labels_share_exact_baseline_across_dpi_scales() {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            };
+            ctx.set_pixels_per_point(ppp);
+
+            let mut baselines: Vec<(&str, Rect, f32, f32, f32)> = Vec::new();
+            let _ = ctx.run(input, |ctx| {
+                // Render header, footer, and small text first (same pass order as KovaaksApp::update)
+                // to catch any FontImplCache aliasing between Small/Button and 12pt stats labels.
+                egui::TopBottomPanel::top("hdr").show(ctx, |ui| {
+                    ui.label(bold_text("KovaaKs Scenario Tracker", 20.0, PRIMARY_RED));
+                    let _ = icon_button(
+                        ui,
+                        ButtonIcon::Play,
+                        Some("Autoplay"),
+                        ButtonStyle::solid(ORANGE),
+                    );
+                });
+                egui::TopBottomPanel::bottom("ftr").show(ctx, |ui| {
+                    ui.label(RichText::new("Sweeping unchecked").size(12.0));
+                    ui.label(RichText::new("small caption").small());
+                    ui.label(bold_text("11pt bold", 11.0, TEXT_SECONDARY));
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Filter:").color(TEXT_SECONDARY).size(12.0));
+                            let mut s = String::new();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut s)
+                                    .desired_width(250.0)
+                                    .margin(Margin::symmetric(8, 5)),
+                            );
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (tag, rt) in [
+                                    (
+                                        "rows",
+                                        RichText::new("15145 rows")
+                                            .color(TEXT_SECONDARY)
+                                            .size(12.0),
+                                    ),
+                                    ("pot_val", bold_text("7,337,058", 12.0, TEXT_PRIMARY)),
+                                    (
+                                        "pot_lbl",
+                                        RichText::new("Potential Points:")
+                                            .color(TEXT_SECONDARY)
+                                            .size(12.0),
+                                    ),
+                                    ("pts_val", bold_text("80,878,900", 12.0, TEXT_PRIMARY)),
+                                    (
+                                        "pts_lbl",
+                                        RichText::new("Points:")
+                                            .color(TEXT_SECONDARY)
+                                            .size(12.0),
+                                    ),
+                                    ("next_val", bold_text("+724,479", 12.0, TEXT_PRIMARY)),
+                                    (
+                                        "next_lbl",
+                                        RichText::new("Next Rank:")
+                                            .color(TEXT_SECONDARY)
+                                            .size(12.0),
+                                    ),
+                                ] {
+                                    let (pos, galley, resp) =
+                                        egui::Label::new(rt).layout_in_ui(ui);
+                                    let g0 = &galley.rows[0].glyphs[0];
+                                    let baseline_y = pos.y + g0.pos.y;
+                                    baselines.push((
+                                        tag,
+                                        resp.rect,
+                                        baseline_y,
+                                        g0.font_ascent,
+                                        g0.line_height,
+                                    ));
+                                }
+                            });
+                        },
+                    );
+                });
+            });
+
+            assert_eq!(baselines.len(), 7);
+            let (ref_tag, ref_rect, ref_baseline, ref_asc, ref_lh) = baselines[0];
+            for &(tag, rect, baseline, asc, lh) in &baselines[1..] {
+                assert!(
+                    (rect.top() - ref_rect.top()).abs() < 1e-3,
+                    "ppp={ppp}: {tag} rect.top ({}) != {ref_tag} rect.top ({})",
+                    rect.top(),
+                    ref_rect.top()
+                );
+                assert!(
+                    (rect.bottom() - ref_rect.bottom()).abs() < 1e-3,
+                    "ppp={ppp}: {tag} rect.bottom ({}) != {ref_tag} rect.bottom ({})",
+                    rect.bottom(),
+                    ref_rect.bottom()
+                );
+                assert!(
+                    (baseline - ref_baseline).abs() < 1e-3,
+                    "ppp={ppp}: {tag} baseline_y ({baseline}) != {ref_tag} baseline_y ({ref_baseline}) [asc {asc} vs {ref_asc}, lh {lh} vs {ref_lh}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn column_menu_items_have_uniform_full_width_and_interactive_sense() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut rects = Vec::new();
+        let mut senses = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(228.0);
+                for (name, state) in [
+                    ("Scenario", ColumnMenuItemState::Pinned),
+                    ("Entry Count", ColumnMenuItemState::Toggleable { visible: true }),
+                    ("My Rank", ColumnMenuItemState::Toggleable { visible: false }),
+                    (
+                        "Friend Rank",
+                        ColumnMenuItemState::AutoHidden {
+                            configured_visible: true,
+                        },
+                    ),
+                ] {
+                    let resp = column_menu_item(ui, name, state);
+                    rects.push(resp.rect);
+                    senses.push(resp.sense);
+                }
+            });
+        });
+
+        assert_eq!(rects.len(), 4);
+        for r in &rects {
+            assert!((r.width() - rects[0].width()).abs() < 1e-3);
+            assert!((r.left() - rects[0].left()).abs() < 1e-3);
+            assert!((r.height() - 22.0).abs() < 1e-3);
+        }
+        assert!(!senses[0].senses_click(), "Pinned item must not be clickable");
+        assert!(senses[1].senses_click(), "Visible toggle item must be clickable");
+        assert!(senses[2].senses_click(), "Hidden toggle item must be clickable");
+        assert!(
+            !senses[3].senses_click(),
+            "Auto-hidden item must not be clickable"
+        );
+    }
 }
