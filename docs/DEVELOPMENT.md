@@ -69,7 +69,7 @@ The tracker streams `scenarios.json.gz` and `scenarios_history.json.gz` from the
 [Scenario data prerelease](https://github.com/Naxeron/kovaaks-tracker/releases/tag/scenario-data)
 directly into SQLite (`data/cache.sqlite`) without holding the full uncompressed JSON documents in memory.
 
-The scheduled `.github/workflows/fetch_scenarios.yml` workflow refreshes those two assets in place using `scripts/publish_scenarios.py` and `scripts/fetch_scenarios.py`.
+The scheduled `.github/workflows/fetch_scenarios.yml` workflow refreshes those two assets in place every 2 hours using a 3-stage sharded pipeline (`discover` -> 8 parallel `count-shard` matrix runners -> `merge` + `publish`) so full 50k+ accurate count refreshes complete in ~1 hour well inside GitHub Actions' 6-hour job limit.
 
 To generate datasets locally while preserving prior published history:
 

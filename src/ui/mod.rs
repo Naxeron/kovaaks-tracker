@@ -754,14 +754,17 @@ impl KovaaksApp {
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            theme::paint_crosshair(ui, 20.0, theme::PRIMARY_RED);
-            ui.add_space(2.0);
-            ui.label(theme::bold_text(
-                "KovaaKs Scenario Tracker",
-                20.0,
-                theme::PRIMARY_RED,
-            ));
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 28.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                theme::paint_crosshair(ui, 20.0, theme::PRIMARY_RED);
+                ui.add_space(2.0);
+                ui.label(theme::bold_text(
+                    "KovaaKs Scenario Tracker",
+                    20.0,
+                    theme::PRIMARY_RED,
+                ));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::icon_button(
@@ -842,7 +845,8 @@ impl KovaaksApp {
                     }
                 }
             });
-        });
+            },
+        );
     }
 
     fn render_top_and_filter_bars(&mut self, ui: &mut egui::Ui) {

@@ -2,20 +2,107 @@ name: Publish Scenario Data
 
 on:
   schedule:
-    - cron: '0/5 * * * *' # Every 5 minutes
-  workflow_dispatch: # Manual trigger
+    - cron: '0 */2 * * *' # Every 2 hours
+  workflow_dispatch:
+    inputs:
+      min_entries:
+        description: 'Minimum inflated entries threshold on /scenario/popular'
+        required: false
+        default: '10'
+        type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: scenario-data-publisher
   cancel-in-progress: false
 
 jobs:
-  fetch:
+  discover:
+    name: Discover scenarios
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Discover popular scenarios
+        env:
+          MIN_ENTRIES: ${{ inputs.min_entries || '10' }}
+        run: >-
+          python scripts/fetch_scenarios.py discover
+          --min-entries "$MIN_ENTRIES"
+          --output "$RUNNER_TEMP/discovered.json.gz"
+
+      - name: Upload discovered scenario list
+        uses: actions/upload-artifact@v7
+        with:
+          name: discovered-scenarios
+          path: ${{ runner.temp }}/discovered.json.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  count:
+    name: Count shard ${{ matrix.shard }}/8
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Download discovered scenario list
+        uses: actions/download-artifact@v8
+        with:
+          name: discovered-scenarios
+          path: ${{ runner.temp }}/discovered
+
+      - name: Fetch accurate entry counts for shard
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: >-
+          python scripts/fetch_scenarios.py count-shard
+          --discovered "$RUNNER_TEMP/discovered/discovered.json.gz"
+          --shard-index "$SHARD_INDEX"
+          --shard-count 8
+          --output "$RUNNER_TEMP/shard-${SHARD_INDEX}.json.gz"
+
+      - name: Upload shard counts
+        uses: actions/upload-artifact@v7
+        with:
+          name: scenario-counts-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard-${{ matrix.shard }}.json.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Merge and publish datasets
+    needs: [discover, count]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -33,6 +120,19 @@ jobs:
       - name: Install dependencies
         run: pip install requests
 
+      - name: Download discovered scenario list
+        uses: actions/download-artifact@v8
+        with:
+          name: discovered-scenarios
+          path: ${{ runner.temp }}/discovered
+
+      - name: Download shard counts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: scenario-counts-shard-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: true
+
       - name: Restore the previous published data
         run: >-
           python scripts/publish_scenarios.py bootstrap
@@ -40,9 +140,14 @@ jobs:
           --output-dir "$DATA_OUTPUT_DIR"
           --seed-ref bea7dcdcd815850d0441753bdfb184cd5cb63f7e
 
-      - name: Fetch scenarios
-        id: fetch
-        run: python scripts/fetch_scenarios.py --min-entries 10 --output-dir "$DATA_OUTPUT_DIR"
+      - name: Merge sharded counts into datasets
+        id: merge
+        run: >-
+          python scripts/fetch_scenarios.py merge
+          --discovered "$RUNNER_TEMP/discovered/discovered.json.gz"
+          --shards-dir "$RUNNER_TEMP/shards"
+          --shard-count 8
+          --output-dir "$DATA_OUTPUT_DIR"
 
       - name: Publish rolling release assets
         run: >-
@@ -51,7 +156,7 @@ jobs:
           --output-dir "$DATA_OUTPUT_DIR"
 
       - name: Preserve datasets after a publishing failure
-        if: failure() && steps.fetch.outcome == 'success'
+        if: failure() && steps.merge.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: scenario-data-recovery

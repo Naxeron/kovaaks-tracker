@@ -419,3 +419,163 @@ class TestGenerateDatasets:
             fetch_scenarios.main(["--output-dir", str(tmp_path), flag, "-1"])
         assert error.value.code == 2
         generate.assert_not_called()
+
+
+class TestShardedPipeline:
+    """Exercise discover -> count-shard -> merge end-to-end and failure modes."""
+
+    def test_discover_uses_original_inflated_counts_without_leaderboard_lookups(self, monkeypatch):
+        responses = [
+            {"data": [scenario(101, 5000, "Top"), scenario(102, 2000, "Mid")], "total": 4},
+            {"data": [scenario(103, 50, "Tail")], "total": 4},
+        ]
+        request = MagicMock(
+            side_effect=[MagicMock(json=MagicMock(return_value=data)) for data in responses]
+        )
+        count = MagicMock()
+        monkeypatch.setattr(fetch_scenarios, "api_request_with_retry", request)
+        monkeypatch.setattr(fetch_scenarios, "get_accurate_entry_count", count)
+        monkeypatch.setattr(fetch_scenarios.time, "sleep", MagicMock())
+
+        discovered = fetch_scenarios.discover_scenarios(entries_limit=100)
+
+        assert request.call_count == 2
+        count.assert_not_called()
+        assert [item["leaderboardId"] for item in discovered] == [101, 102, 103]
+        assert [item["counts"]["entries"] for item in discovered] == [5000, 2000, 50]
+
+    def test_count_shards_partition_all_scenarios_round_robin(self, monkeypatch):
+        discovered = [scenario(i, 99999, f"Scen {i}") for i in range(1, 11)]
+        called = []
+
+        def fake_count(lid, session):
+            called.append(lid)
+            return None if lid == 5 else lid * 10
+
+        monkeypatch.setattr(fetch_scenarios, "get_accurate_entry_count", fake_count)
+
+        shards = [fetch_scenarios.count_scenarios_shard(discovered, idx, 3) for idx in range(3)]
+
+        assert [len(s["counts"]) for s in shards] == [4, 3, 3]
+        merged_counts = {}
+        for shard in shards:
+            assert set(merged_counts).isdisjoint(shard["counts"])
+            merged_counts.update(shard["counts"])
+        assert set(merged_counts) == {str(i) for i in range(1, 11)}
+        assert merged_counts["5"] is None
+        assert merged_counts["10"] == 100
+        assert sorted(called) == list(range(1, 11))
+
+    def test_sharded_cli_end_to_end_matches_single_process_merge(self, tmp_path, monkeypatch):
+        out_dir = tmp_path / "release-data"
+        shards_dir = tmp_path / "shards"
+        discovered_path = tmp_path / "discovered.json.gz"
+
+        # Seed existing release pair (lid 20 will fail lookup and fall back to existing count 77;
+        # lid 99 is no longer discovered and must be retained).
+        write_gzip_json(
+            out_dir / "scenarios.json.gz",
+            [scenario(20, 77, "Old 20"), scenario(99, 15, "Retained 99")],
+        )
+        write_gzip_json(
+            out_dir / "scenarios_history.json.gz",
+            {"timestamps": ["2026-09-30T10:00:00"], "history": {"20": [77], "99": [15]}},
+        )
+
+        page_items = [
+            {"leaderboardId": 10, "scenarioName": "Scen 10", "counts": {"entries": 99999}, "scenario": {"counts": {"entries": 99999}}},
+            {"leaderboardId": 20, "scenarioName": "Scen 20", "counts": {"entries": 88888}},
+            {"leaderboardId": 30, "scenarioName": "Scen 30", "counts": {"entries": 77777}},
+        ]
+        page_resp = MagicMock(json=MagicMock(return_value={"data": page_items, "total": 3}))
+        monkeypatch.setattr(fetch_scenarios, "api_request_with_retry", MagicMock(return_value=page_resp))
+        monkeypatch.setattr(
+            fetch_scenarios,
+            "get_accurate_entry_count",
+            MagicMock(side_effect=lambda lid, session: {10: 500, 20: None, 30: 120}[lid]),
+        )
+        monkeypatch.setattr(fetch_scenarios.time, "sleep", MagicMock())
+
+        assert fetch_scenarios.main(["discover", "--min-entries", "10", "--output", str(discovered_path)]) == 0
+        for idx in range(2):
+            shard_out = shards_dir / f"shard-{idx}.json.gz"
+            assert fetch_scenarios.main([
+                "count-shard",
+                "--discovered", str(discovered_path),
+                "--shard-index", str(idx),
+                "--shard-count", "2",
+                "--output", str(shard_out),
+            ]) == 0
+
+        now = datetime.datetime(2026, 9, 30, 12)
+        assert fetch_scenarios.merge_sharded_datasets(
+            discovered_path, shards_dir, shard_count=2, output_dir=out_dir, now=now,
+        ) is True
+
+        merged = read_dataset(out_dir / "scenarios.json.gz")
+        assert [(item["leaderboardId"], item["counts"]["entries"]) for item in merged] == [
+            (10, 500), (30, 120), (20, 77), (99, 15),
+        ]
+        assert merged[0]["scenario"]["counts"]["entries"] == 500
+
+        history = read_dataset(out_dir / "scenarios_history.json.gz")
+        assert history == {
+            "timestamps": ["2026-09-30T10:00:00", "2026-09-30T12:00:00"],
+            "history": {
+                "10": [None, 500],
+                "20": [77, 77],
+                "30": [None, 120],
+                "99": [15, 15],
+            },
+        }
+
+    def test_merge_rejects_missing_shard_and_preserves_existing_datasets(self, tmp_path):
+        out_dir = tmp_path / "release-data"
+        shards_dir = tmp_path / "shards"
+        discovered_path = tmp_path / "discovered.json.gz"
+
+        write_gzip_json(out_dir / "scenarios.json.gz", [scenario(1, 50)])
+        write_gzip_json(
+            out_dir / "scenarios_history.json.gz",
+            {"timestamps": ["2026-09-30T10:00:00"], "history": {"1": [50]}},
+        )
+        originals = {
+            name: (out_dir / name).read_bytes()
+            for name in ("scenarios.json.gz", "scenarios_history.json.gz")
+        }
+
+        write_gzip_json(discovered_path, [scenario(1, 5000), scenario(2, 4000)])
+        write_gzip_json(shards_dir / "shard-0.json.gz", {"shard_index": 0, "shard_count": 2, "counts": {"1": 100}})
+
+        with pytest.raises(FileNotFoundError, match="shard-1"):
+            fetch_scenarios.merge_sharded_datasets(discovered_path, shards_dir, shard_count=2, output_dir=out_dir)
+
+        assert {name: (out_dir / name).read_bytes() for name in originals} == originals
+
+    def test_merge_rejects_incomplete_or_invalid_shard_counts(self, tmp_path):
+        out_dir = tmp_path / "release-data"
+        shards_dir = tmp_path / "shards"
+        discovered_path = tmp_path / "discovered.json.gz"
+
+        write_gzip_json(discovered_path, [scenario(1, 5000), scenario(2, 4000)])
+        # Missing lid 2
+        write_gzip_json(shards_dir / "shard-0.json.gz", {"shard_index": 0, "shard_count": 1, "counts": {"1": 100}})
+        with pytest.raises(ValueError, match="missing accurate counts"):
+            fetch_scenarios.merge_sharded_datasets(discovered_path, shards_dir, shard_count=1, output_dir=out_dir)
+
+        # Invalid negative count
+        write_gzip_json(shards_dir / "shard-0.json.gz", {"shard_index": 0, "shard_count": 1, "counts": {"1": -1, "2": 5}})
+        with pytest.raises(ValueError, match="Invalid shard count value"):
+            fetch_scenarios.merge_sharded_datasets(discovered_path, shards_dir, shard_count=1, output_dir=out_dir)
+
+    def test_count_shard_cli_rejects_out_of_range_shard_index(self, tmp_path):
+        discovered_path = tmp_path / "discovered.json.gz"
+        with pytest.raises(SystemExit) as error:
+            fetch_scenarios.main([
+                "count-shard",
+                "--discovered", str(discovered_path),
+                "--shard-index", "8",
+                "--shard-count", "8",
+                "--output", str(tmp_path / "shard.json.gz"),
+            ])
+        assert error.value.code == 2
