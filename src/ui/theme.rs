@@ -1,0 +1,860 @@
+//! Dark visual theme, system font loading, and crisp vector icons for KovaaKs Tracker.
+
+use std::f32::consts::TAU;
+use std::fs;
+use std::sync::Arc;
+
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, RichText,
+    Sense, Shadow, Stroke, Style, TextStyle, Vec2, Visuals,
+};
+
+pub const BG_COLOR: Color32 = Color32::from_rgb(30, 30, 38); // #1e1e26
+pub const INPUT_BG: Color32 = Color32::from_rgb(22, 22, 29); // #16161d
+pub const SURFACE_COLOR: Color32 = Color32::from_rgb(36, 37, 48); // #242530
+pub const HEADER_ROW_BG: Color32 = Color32::from_rgb(32, 33, 43); // #20212b
+pub const SURFACE_HOVER: Color32 = Color32::from_rgb(48, 50, 65); // #303241
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 228, 234); // #e4e4ea
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 170, 182); // #a8aab6
+pub const BORDER_COLOR: Color32 = Color32::from_rgb(63, 64, 80); // #3f4050
+pub const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(50, 51, 64, 255);
+pub const PRIMARY_RED: Color32 = Color32::from_rgb(242, 66, 93); // #f2425d
+pub const ORANGE: Color32 = Color32::from_rgb(245, 158, 11); // #f59e0b
+pub const YELLOW: Color32 = Color32::from_rgb(251, 191, 36); // #fbbf24
+pub const AUTOPLAY_GREEN: Color32 = Color32::from_rgb(46, 204, 113); // #2ecc71
+pub const ZOMBIE_TEXT: Color32 = Color32::from_rgb(90, 92, 110); // #5a5c6e
+pub const LOG_BG: Color32 = Color32::from_rgb(12, 12, 16);
+pub const LOG_TEXT: Color32 = Color32::from_rgb(96, 165, 250); // #60a5fa
+pub const ROW_ALT_BG: Color32 = Color32::from_rgb(40, 41, 53);
+
+const BOLD_FAMILY_NAME: &str = "Bold";
+
+pub fn bold_family() -> FontFamily {
+    FontFamily::Name(BOLD_FAMILY_NAME.into())
+}
+
+pub fn bold_text(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, bold_family()))
+        .color(color)
+}
+
+fn first_existing_font(candidates: &[&str]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = fs::read(path)
+            && !bytes.is_empty()
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    #[cfg(target_os = "windows")]
+    let (regular_paths, bold_paths, symbol_groups) = (
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ][..],
+        &[
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ][..],
+        &[
+            &[r"C:\Windows\Fonts\seguisym.ttf"][..],
+            &[r"C:\Windows\Fonts\seguiemj.ttf"][..],
+        ][..],
+    );
+
+    #[cfg(target_os = "macos")]
+    let (regular_paths, bold_paths, symbol_groups) = (
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ][..],
+        &["/System/Library/Fonts/SFNS.ttf"][..],
+        &[&["/System/Library/Fonts/Apple Symbols.ttf"][..]][..],
+    );
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (regular_paths, bold_paths, symbol_groups) = (
+        &[
+            "/usr/share/fonts/inter/Inter-Regular.ttf",
+            "/usr/share/fonts/TTF/Inter-Regular.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ][..],
+        &[
+            "/usr/share/fonts/inter/Inter-SemiBold.ttf",
+            "/usr/share/fonts/TTF/Inter-SemiBold.ttf",
+            "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        ][..],
+        &[
+            &[
+                "/usr/share/fonts/noto/NotoSansSymbols2-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            ][..],
+            &[
+                "/usr/share/fonts/noto/NotoSansSymbols-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            ][..],
+            &[
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ][..],
+        ][..],
+    );
+
+    if let Some(bytes) = first_existing_font(regular_paths) {
+        fonts
+            .font_data
+            .insert("sys_regular".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "sys_regular".to_owned());
+    }
+
+    let mut bold_chain = Vec::new();
+    if let Some(bytes) = first_existing_font(bold_paths) {
+        fonts
+            .font_data
+            .insert("sys_bold".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        bold_chain.push("sys_bold".to_owned());
+    }
+    if let Some(prop) = fonts.families.get(&FontFamily::Proportional) {
+        bold_chain.extend(prop.iter().cloned());
+    }
+
+    // Add distinct symbol fallbacks to Proportional, Bold, AND Monospace so scenario names
+    // with Unicode glyphs (e.g. `✦`, `★`, `◆`) render cleanly in both the table and log drawer.
+    for (idx, group) in symbol_groups.iter().enumerate() {
+        if let Some(bytes) = first_existing_font(group) {
+            let key = format!("sys_symbols_{idx}");
+            fonts
+                .font_data
+                .insert(key.clone(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push(key.clone());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push(key.clone());
+            bold_chain.push(key);
+        }
+    }
+
+    fonts.families.insert(bold_family(), bold_chain);
+    ctx.set_fonts(fonts);
+}
+
+pub fn apply_theme(ctx: &egui::Context) {
+    configure_fonts(ctx);
+
+    let mut visuals = Visuals::dark();
+    visuals.panel_fill = BG_COLOR;
+    visuals.window_fill = SURFACE_COLOR;
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_COLOR);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_shadow = Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(150),
+    };
+    visuals.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(140),
+    };
+    visuals.extreme_bg_color = INPUT_BG;
+    visuals.faint_bg_color = ROW_ALT_BG;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(242, 66, 93, 56);
+    visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY_RED);
+
+    visuals.widgets.noninteractive.bg_fill = SURFACE_COLOR;
+    visuals.widgets.noninteractive.weak_bg_fill = SURFACE_COLOR;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_COLOR);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    // Scrollbar handles use `bg_fill`, while standard buttons/menus use `weak_bg_fill`.
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(56, 58, 74);
+    visuals.widgets.inactive.weak_bg_fill = SURFACE_COLOR;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_COLOR);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(64, 67, 86);
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+
+    visuals.widgets.active.bg_fill = Color32::from_rgb(90, 94, 120);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(56, 58, 74);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY_RED);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+
+    let mut style = Style {
+        visuals,
+        ..Style::default()
+    };
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.text_edit_width = 240.0;
+
+    // Always-visible solid scrollbars (used by log drawer & modal fallback scroll).
+    // Keep handle_min_length compact so egui 0.31's center-expanded handle never overshoots.
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 8.0;
+    scroll.bar_inner_margin = 3.0;
+    scroll.bar_outer_margin = 2.0;
+    scroll.handle_min_length = 14.0;
+    style.spacing.scroll = scroll;
+
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(12.5));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(11.5));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::monospace(11.5));
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::new(18.0, bold_family()));
+
+    ctx.set_style(style);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ButtonIcon {
+    Play,
+    Refresh,
+    Stop,
+    Gear,
+    ChevronRight,
+    ChevronDown,
+    Close,
+}
+
+fn draw_vector_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: ButtonIcon, color: Color32) {
+    match icon {
+        ButtonIcon::Play => {
+            let r = size * 0.36;
+            let pts = vec![
+                Pos2::new(center.x - r * 0.65, center.y - r),
+                Pos2::new(center.x + r * 1.05, center.y),
+                Pos2::new(center.x - r * 0.65, center.y + r),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        ButtonIcon::Stop => {
+            let half = size * 0.30;
+            let rect = Rect::from_center_size(center, Vec2::splat(half * 2.0));
+            painter.rect_filled(rect, CornerRadius::same(1), color);
+        }
+        ButtonIcon::Refresh => {
+            let r = size * 0.36;
+            let stroke = Stroke::new(1.5_f32, color);
+            let steps = 14;
+            let start = -0.35 * TAU;
+            let end = 0.42 * TAU;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let a = start + (end - start) * (i as f32 / steps as f32);
+                pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+            }
+            painter.add(egui::Shape::line(pts, stroke));
+            // Arrowhead at the start of the arc
+            let tip = Pos2::new(center.x + r * start.cos(), center.y + r * start.sin());
+            let head = vec![
+                Pos2::new(tip.x + 3.2, tip.y - 1.0),
+                Pos2::new(tip.x - 1.5, tip.y - 3.0),
+                Pos2::new(tip.x - 1.5, tip.y + 2.5),
+            ];
+            painter.add(egui::Shape::convex_polygon(head, color, Stroke::NONE));
+        }
+        ButtonIcon::Gear => {
+            let r_outer = size * 0.36;
+            let r_inner = size * 0.19;
+            let stroke = Stroke::new(1.6_f32, color);
+            painter.circle_stroke(center, r_inner + 0.5, stroke);
+            let teeth = 8;
+            for i in 0..teeth {
+                let a = (i as f32 / teeth as f32) * TAU;
+                let p0 = Pos2::new(
+                    center.x + (r_inner + 1.0) * a.cos(),
+                    center.y + (r_inner + 1.0) * a.sin(),
+                );
+                let p1 = Pos2::new(
+                    center.x + (r_outer + 1.0) * a.cos(),
+                    center.y + (r_outer + 1.0) * a.sin(),
+                );
+                painter.line_segment([p0, p1], Stroke::new(2.0_f32, color));
+            }
+        }
+        ButtonIcon::ChevronRight => {
+            let r = size * 0.32;
+            let pts = vec![
+                Pos2::new(center.x - r * 0.55, center.y - r),
+                Pos2::new(center.x + r * 0.85, center.y),
+                Pos2::new(center.x - r * 0.55, center.y + r),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        ButtonIcon::ChevronDown => {
+            let r = size * 0.32;
+            let pts = vec![
+                Pos2::new(center.x - r, center.y - r * 0.5),
+                Pos2::new(center.x + r, center.y - r * 0.5),
+                Pos2::new(center.x, center.y + r * 0.85),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        ButtonIcon::Close => {
+            let r = size * 0.34;
+            let stroke = Stroke::new(1.6_f32, color);
+            painter.line_segment(
+                [Pos2::new(center.x - r, center.y - r), Pos2::new(center.x + r, center.y + r)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x + r, center.y - r), Pos2::new(center.x - r, center.y + r)],
+                stroke,
+            );
+        }
+    }
+}
+
+/// Visual styling for [`icon_button`].
+#[derive(Debug, Clone, Copy)]
+pub struct ButtonStyle {
+    pub fill: Color32,
+    pub border: Stroke,
+    pub fg: Color32,
+    pub bold: bool,
+    pub enabled: bool,
+}
+
+impl ButtonStyle {
+    pub fn solid(fill: Color32) -> Self {
+        Self {
+            fill,
+            border: Stroke::NONE,
+            fg: Color32::WHITE,
+            bold: true,
+            enabled: true,
+        }
+    }
+
+    pub fn danger_outline() -> Self {
+        Self {
+            fill: Color32::TRANSPARENT,
+            border: Stroke::new(1.0_f32, PRIMARY_RED),
+            fg: PRIMARY_RED,
+            bold: true,
+            enabled: true,
+        }
+    }
+
+    pub fn subtle() -> Self {
+        Self {
+            fill: Color32::TRANSPARENT,
+            border: Stroke::new(1.0_f32, BORDER_COLOR),
+            fg: TEXT_PRIMARY,
+            bold: false,
+            enabled: true,
+        }
+    }
+}
+
+/// Custom-painted button combining a crisp vector icon and optional bold label.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: ButtonIcon,
+    label: Option<&str>,
+    style: ButtonStyle,
+) -> egui::Response {
+    let ButtonStyle {
+        fill,
+        border,
+        fg,
+        bold,
+        enabled,
+    } = style;
+    let icon_size = 13.0;
+    let pad_x = if label.is_some() { 11.0 } else { 9.0 };
+    let pad_y = 6.0;
+    let gap = 6.0;
+
+    let galley = label.map(|text| {
+        let font = if bold {
+            FontId::new(12.5, bold_family())
+        } else {
+            FontId::proportional(12.5)
+        };
+        ui.painter()
+            .layout_no_wrap(text.to_string(), font, Color32::PLACEHOLDER)
+    });
+
+    let text_w = galley.as_ref().map(|g| g.size().x).unwrap_or(0.0);
+    let text_h = galley.as_ref().map(|g| g.size().y).unwrap_or(icon_size);
+    let total_w = pad_x * 2.0 + icon_size + if label.is_some() { gap + text_w } else { 0.0 };
+    let total_h = (text_h.max(icon_size) + pad_y * 2.0).max(28.0);
+
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if !enabled {
+        fill.gamma_multiply(0.5)
+    } else if resp.is_pointer_button_down_on() {
+        if fill == Color32::TRANSPARENT {
+            SURFACE_HOVER
+        } else {
+            fill.gamma_multiply(0.85)
+        }
+    } else if resp.hovered() {
+        if fill == Color32::TRANSPARENT {
+            if border.color == PRIMARY_RED {
+                PRIMARY_RED
+            } else {
+                SURFACE_HOVER
+            }
+        } else {
+            fill.linear_multiply(1.08)
+        }
+    } else {
+        fill
+    };
+
+    let active_fg = if enabled && resp.hovered() && fill == Color32::TRANSPARENT && border.color == PRIMARY_RED {
+        Color32::WHITE
+    } else if !enabled {
+        fg.gamma_multiply(0.5)
+    } else {
+        fg
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        bg,
+        border,
+        egui::StrokeKind::Inside,
+    );
+
+    let icon_center = Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y);
+    draw_vector_icon(painter, icon_center, icon_size, icon, active_fg);
+
+    if let Some(g) = galley {
+        let text_pos = Pos2::new(
+            rect.left() + pad_x + icon_size + gap,
+            rect.center().y - g.size().y * 0.5,
+        );
+        painter.galley(text_pos, g, active_fg);
+    }
+
+    resp
+}
+
+/// Draw the iconic KovaaKs Tracker crosshair logo (`⌖`) with crisp vector lines.
+pub fn paint_crosshair(ui: &mut egui::Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = rect.center();
+    let r = size * 0.30;
+    let arm = size * 0.46;
+    let stroke = Stroke::new(1.6_f32, color);
+    let p = ui.painter();
+    p.circle_stroke(c, r, stroke);
+    p.line_segment(
+        [Pos2::new(c.x - arm, c.y), Pos2::new(c.x - r * 0.45, c.y)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x + r * 0.45, c.y), Pos2::new(c.x + arm, c.y)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x, c.y - arm), Pos2::new(c.x, c.y - r * 0.45)],
+        stroke,
+    );
+    p.line_segment(
+        [Pos2::new(c.x, c.y + r * 0.45), Pos2::new(c.x, c.y + arm)],
+        stroke,
+    );
+}
+
+/// Draw a crisp solid upward/downward sort triangle (never produces missing-glyph tofu).
+pub fn paint_sort_arrow(ui: &mut egui::Ui, ascending: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 10.0), Sense::hover());
+    let c = rect.center();
+    let pts = if ascending {
+        vec![
+            Pos2::new(c.x, c.y - 3.2),
+            Pos2::new(c.x - 4.0, c.y + 3.0),
+            Pos2::new(c.x + 4.0, c.y + 3.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(c.x - 4.0, c.y - 3.0),
+            Pos2::new(c.x + 4.0, c.y - 3.0),
+            Pos2::new(c.x, c.y + 3.2),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Interactive vector play triangle (`▶`) that highlights red on hover.
+pub fn play_icon_button(ui: &mut egui::Ui, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let color = if hovered { PRIMARY_RED } else { TEXT_SECONDARY };
+    let c = rect.center();
+    let scale = if hovered { 1.15 } else { 1.0 };
+    let r = size * 0.30 * scale;
+    let pts = vec![
+        Pos2::new(c.x - r * 0.65, c.y - r),
+        Pos2::new(c.x + r * 1.05, c.y),
+        Pos2::new(c.x - r * 0.65, c.y + r),
+    ];
+    ui.painter()
+        .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    resp
+}
+
+/// Draw a subtle dashed underline beneath `rect` (for interactive hover-tooltip triggers).
+pub fn paint_dashed_underline(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let y = rect.bottom() + 1.0;
+    let stroke = Stroke::new(1.0_f32, color);
+    let mut x = rect.left();
+    while x < rect.right() {
+        let x2 = (x + 3.0).min(rect.right());
+        painter.line_segment([Pos2::new(x, y), Pos2::new(x2, y)], stroke);
+        x += 5.5;
+    }
+}
+
+/// Colored pill toggle button matching the filter bar chips.
+pub fn filter_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: &mut bool,
+    accent: Color32,
+) -> bool {
+    let (fill, text_color) = if *active {
+        let luma = 0.299 * f32::from(accent.r())
+            + 0.587 * f32::from(accent.g())
+            + 0.114 * f32::from(accent.b());
+        let ink = if luma > 150.0 {
+            Color32::from_rgb(20, 20, 28)
+        } else {
+            Color32::WHITE
+        };
+        (accent, ink)
+    } else {
+        (Color32::TRANSPARENT, accent)
+    };
+    let stroke_color = if *active {
+        accent
+    } else {
+        accent.gamma_multiply(0.75)
+    };
+    let btn = egui::Button::new(bold_text(label, 12.0, text_color))
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, stroke_color))
+        .corner_radius(CornerRadius::same(4));
+
+    let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *active = !*active;
+        return true;
+    }
+    false
+}
+
+/// Crisp custom-drawn checkbox with KovaaKs red accent fill and vector checkmark.
+pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let box_size = 16.0;
+        let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+        let lbl_resp = ui.add(
+            egui::Label::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5))
+                .sense(Sense::click()),
+        );
+        let resp = box_resp.union(lbl_resp);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            *checked = !*checked;
+        }
+
+        let fill = if *checked {
+            PRIMARY_RED
+        } else if resp.hovered() {
+            SURFACE_HOVER
+        } else {
+            INPUT_BG
+        };
+        let border_color = if *checked {
+            PRIMARY_RED
+        } else if resp.hovered() {
+            TEXT_SECONDARY
+        } else {
+            Color32::from_rgb(76, 78, 98)
+        };
+        let p = ui.painter();
+        p.rect(
+            box_rect,
+            CornerRadius::same(3),
+            fill,
+            Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let c = box_rect.center();
+            let check_stroke = Stroke::new(1.8_f32, Color32::WHITE);
+            let p1 = Pos2::new(c.x - 4.0, c.y + 0.2);
+            let p2 = Pos2::new(c.x - 1.2, c.y + 3.2);
+            let p3 = Pos2::new(c.x + 4.2, c.y - 3.0);
+            p.line_segment([p1, p2], check_stroke);
+            p.line_segment([p2, p3], check_stroke);
+        }
+        resp
+    })
+    .inner
+}
+
+/// Compact borderless icon button for modal close (`×`).
+pub fn modal_close_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    icon_button(
+        ui,
+        ButtonIcon::Close,
+        None,
+        ButtonStyle {
+            fill: Color32::TRANSPARENT,
+            border: Stroke::NONE,
+            fg: TEXT_SECONDARY,
+            bold: false,
+            enabled,
+        },
+    )
+}
+
+/// Solid accent action button (Modal Submit).
+pub fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let btn = egui::Button::new(bold_text(label, 12.5, Color32::WHITE))
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(0.0, 28.0))
+        .corner_radius(CornerRadius::same(4));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Secondary subtle outline button (Cancel, Forget password, Clear).
+pub fn secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::new(1.0_f32, BORDER_COLOR))
+        .min_size(Vec2::new(0.0, 28.0))
+        .corner_radius(CornerRadius::same(4));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compute a vertical scrollbar thumb rect that always stays strictly inside `track_rect`,
+/// even when `content_height >> viewport_height` (e.g. 15,000+ virtual table rows).
+pub fn clamped_vthumb_rect(
+    track_rect: Rect,
+    content_height: f32,
+    viewport_height: f32,
+    offset_y: f32,
+    min_thumb_len: f32,
+) -> Rect {
+    let track_h = track_rect.height().max(1.0);
+    let min_len = min_thumb_len.min(track_h);
+    let ratio = if content_height > 0.0 {
+        (viewport_height / content_height).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let thumb_h = (track_h * ratio).clamp(min_len, track_h);
+    let max_offset = (content_height - viewport_height).max(1.0);
+    let frac = (offset_y / max_offset).clamp(0.0, 1.0);
+    let thumb_top = track_rect.top() + frac * (track_h - thumb_h);
+    Rect::from_min_size(
+        Pos2::new(track_rect.left(), thumb_top),
+        Vec2::new(track_rect.width(), thumb_h),
+    )
+}
+
+/// Paint and drive an interactive, strictly-clamped vertical scrollbar for an egui `ScrollArea`.
+/// Avoids egui 0.31's `handle_min_length` center-expansion bug where long tables poke the thumb
+/// upward into the table header or past the bottom border.
+pub fn paint_clamped_vscrollbar(
+    ui: &mut egui::Ui,
+    gutter_rect: Rect,
+    scroll_id: egui::Id,
+    content_height: f32,
+    viewport_height: f32,
+    current_offset_y: f32,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        gutter_rect,
+        CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: 0,
+            se: 3,
+        },
+        Color32::from_rgb(26, 27, 36),
+    );
+    painter.line_segment(
+        [gutter_rect.left_top(), gutter_rect.left_bottom()],
+        Stroke::new(1.0_f32, GRID_LINE),
+    );
+
+    if content_height <= viewport_height + 1.0 || gutter_rect.height() < 16.0 {
+        return;
+    }
+
+    let pad_x = ((gutter_rect.width() - 7.0) * 0.5).max(2.0);
+    let track_rect = Rect::from_min_max(
+        Pos2::new(gutter_rect.left() + pad_x, gutter_rect.top() + 3.0),
+        Pos2::new(gutter_rect.right() - pad_x, gutter_rect.bottom() - 3.0),
+    );
+    if track_rect.height() < 12.0 {
+        return;
+    }
+
+    let min_thumb_len = 28.0;
+    let mut thumb_rect = clamped_vthumb_rect(
+        track_rect,
+        content_height,
+        viewport_height,
+        current_offset_y,
+        min_thumb_len,
+    );
+
+    let bar_id = scroll_id.with("__clamped_vbar");
+    let grab_id = scroll_id.with("__clamped_vbar_grab");
+    let resp = ui.interact(gutter_rect, bar_id, Sense::click_and_drag());
+
+    let max_offset = (content_height - viewport_height).max(1.0);
+    let travel = (track_rect.height() - thumb_rect.height()).max(1.0);
+
+    if (resp.drag_started() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let grab = if thumb_rect.contains(pos) {
+            pos.y - thumb_rect.top()
+        } else {
+            thumb_rect.height() * 0.5
+        };
+        ui.data_mut(|d| d.insert_temp(grab_id, grab));
+    }
+
+    if (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let grab = ui
+            .data(|d| d.get_temp::<f32>(grab_id))
+            .unwrap_or(thumb_rect.height() * 0.5);
+        let new_top =
+            (pos.y - grab).clamp(track_rect.top(), track_rect.bottom() - thumb_rect.height());
+        let new_offset = ((new_top - track_rect.top()) / travel) * max_offset;
+        if let Some(mut state) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+            state.offset.y = new_offset;
+            state.store(ui.ctx(), scroll_id);
+            ui.ctx().request_repaint();
+        }
+        thumb_rect = clamped_vthumb_rect(
+            track_rect,
+            content_height,
+            viewport_height,
+            new_offset,
+            min_thumb_len,
+        );
+    } else if !resp.dragged() {
+        ui.data_mut(|d| d.remove_temp::<f32>(grab_id));
+    }
+
+    let thumb_hovered = resp.hovered()
+        && ui.input(|i| {
+            i.pointer
+                .latest_pos()
+                .is_some_and(|p| thumb_rect.expand(3.0).contains(p))
+        });
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let thumb_color = if resp.dragged() {
+        Color32::from_rgb(122, 126, 158)
+    } else if thumb_hovered {
+        Color32::from_rgb(94, 98, 126)
+    } else {
+        Color32::from_rgb(68, 71, 92)
+    };
+
+    let painter = ui.painter();
+    painter.rect_filled(track_rect, CornerRadius::same(4), INPUT_BG);
+    painter.rect_filled(thumb_rect, CornerRadius::same(4), thumb_color);
+}
+
+/// Dim translucent backdrop behind centered modals that absorbs clicks outside the dialog.
+pub fn modal_backdrop(ctx: &egui::Context, id: &str) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (_rect, _resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(170));
+        });
+}

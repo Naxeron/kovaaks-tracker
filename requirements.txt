@@ -1,2 +1,2 @@
-# Compatibility entry point for existing source-checkout install commands.
--r requirements/runtime.txt
+# Dependencies for the scenario dataset publishing scripts (scripts/fetch_scenarios.py).
+requests>=2.28.0

@@ -1,0 +1,285 @@
+//! JSON configuration persistence compatible with existing `data/config.json`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::constants::MIN_ENTRIES;
+use crate::paths::{default_stats_dir, existing_data_path, migrate_legacy_file};
+
+fn default_min_entries() -> u32 {
+    MIN_ENTRIES
+}
+
+fn default_refresh_interval() -> u32 {
+    2
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_u32_flexible<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|f| f.max(0.0) as u64))
+            .map(|v| v.min(u32::MAX as u64) as u32)
+            .unwrap_or(MIN_ENTRIES),
+        Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(MIN_ENTRIES),
+        _ => MIN_ENTRIES,
+    })
+}
+
+fn deserialize_refresh_interval<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let parsed = match val {
+        Some(Value::Number(n)) => n.as_u64().map(|v| v as u32).unwrap_or(2),
+        Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(2),
+        _ => 2,
+    };
+    Ok(parsed.max(1))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub username: String,
+
+    #[serde(default)]
+    pub stats_dir: String,
+
+    #[serde(default = "default_min_entries", deserialize_with = "deserialize_u32_flexible")]
+    pub min_entries: u32,
+
+    #[serde(default)]
+    pub auto_refresh: bool,
+
+    #[serde(default)]
+    pub auto_refresh_github_only: bool,
+
+    #[serde(default = "default_refresh_interval", deserialize_with = "deserialize_refresh_interval")]
+    pub refresh_interval: u32,
+
+    #[serde(default = "default_true")]
+    pub always_show_total_points: bool,
+
+    #[serde(default)]
+    pub auto_fit_columns: bool,
+
+    #[serde(default)]
+    pub visible_columns: Option<Vec<String>>,
+
+    #[serde(default)]
+    pub column_widths: HashMap<String, f32>,
+
+    #[serde(default)]
+    pub hidden_scenarios: Vec<String>,
+
+    #[serde(default)]
+    pub last_etags: HashMap<String, String>,
+
+    /// Preserves any unrecognized keys when round-tripping config.json.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            username: String::new(),
+            stats_dir: default_stats_dir(),
+            min_entries: MIN_ENTRIES,
+            auto_refresh: false,
+            auto_refresh_github_only: false,
+            refresh_interval: 2,
+            always_show_total_points: true,
+            auto_fit_columns: false,
+            visible_columns: None,
+            column_widths: HashMap::new(),
+            hidden_scenarios: Vec::new(),
+            last_etags: HashMap::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn effective_stats_dir(&self) -> String {
+        if self.stats_dir.trim().is_empty() {
+            default_stats_dir()
+        } else {
+            self.stats_dir.clone()
+        }
+    }
+
+    pub fn hidden_set(&self) -> HashSet<String> {
+        self.hidden_scenarios.iter().cloned().collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    pub config: AppConfig,
+    pub path: PathBuf,
+    /// Present only if an older config.json still contained a plaintext `"password"` key.
+    pub legacy_password: Option<String>,
+}
+
+fn read_config_file(path: &Path) -> Option<(AppConfig, Option<String>)> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            log::warn!("Could not load config: {err}");
+            return None;
+        }
+    };
+    let mut value: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            log::warn!("Could not load config: {err}");
+            return None;
+        }
+    };
+    let Some(map) = value.as_object_mut() else {
+        log::warn!("Could not load config: expected a JSON object");
+        return None;
+    };
+    let legacy_password = map
+        .remove("password")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .filter(|s| !s.is_empty());
+
+    match serde_json::from_value::<AppConfig>(value) {
+        Ok(mut cfg) => {
+            cfg.extra.remove("password");
+            if cfg.stats_dir.trim().is_empty() {
+                cfg.stats_dir = default_stats_dir();
+            }
+            Some((cfg, legacy_password))
+        }
+        Err(err) => {
+            log::warn!("Could not parse config: {err}");
+            None
+        }
+    }
+}
+
+/// Load `data_dir/config.json`, migrating a legacy sibling config if needed.
+pub fn load_config(data_dir: &Path) -> LoadedConfig {
+    let preferred = data_dir.join("config.json");
+    let source = existing_data_path(&preferred);
+    let mut active_path = preferred.clone();
+
+    let Some((cfg, legacy_password)) = read_config_file(&source) else {
+        if source != preferred && source.symlink_metadata().is_err()
+            && let Some((cfg2, legacy2)) = read_config_file(&preferred)
+        {
+            return LoadedConfig {
+                config: cfg2,
+                path: preferred,
+                legacy_password: legacy2,
+            };
+        }
+        return LoadedConfig {
+            config: AppConfig::default(),
+            path: preferred,
+            legacy_password: None,
+        };
+    };
+
+    if source != preferred {
+        match migrate_legacy_file(&source, &preferred) {
+            Ok(_) => {
+                if let Some((migrated_cfg, migrated_pw)) = read_config_file(&preferred) {
+                    return LoadedConfig {
+                        config: migrated_cfg,
+                        path: preferred,
+                        legacy_password: migrated_pw,
+                    };
+                }
+            }
+            Err(err) => {
+                log::warn!("Could not move config to data directory: {err}");
+                active_path = source;
+            }
+        }
+    }
+
+    LoadedConfig {
+        config: cfg,
+        path: active_path,
+        legacy_password,
+    }
+}
+
+/// Atomically persist `config` without ever writing a `"password"` field.
+pub fn save_config(path: &Path, config: &AppConfig) -> io::Result<()> {
+    let mut clean = config.clone();
+    clean.extra.remove("password");
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let base = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let tmp = parent.join(format!(".{base}.{}.tmp", std::process::id()));
+
+    let serialized = serde_json::to_string_pretty(&clean)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = replace_file(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) => {
+            if dst.exists() {
+                let _ = fs::remove_file(dst);
+            }
+            fs::rename(src, dst)
+        }
+        #[cfg(not(windows))]
+        Err(err) => Err(err),
+    }
+}

@@ -1,0 +1,2325 @@
+//! Main `eframe::App` implementation for KovaaK's Scenario Tracker.
+
+pub mod theme;
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use egui_extras::{Column, TableBuilder};
+
+use crate::config::{AppConfig, load_config, save_config};
+use crate::constants::{ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX};
+use crate::credentials::CredentialStorage;
+use crate::db::{CacheDb, ScenarioRecord, ScoreRecord};
+use crate::logging::{clear_logs, get_logs_snapshot, log_revision};
+use crate::paths::{expand_user_path, resolve_data_dir};
+use crate::scoring::{format_with_commas, normalize_scenario_name};
+use crate::stats::LocalScenarioStats;
+use crate::table::{
+    FilterState, GlobalStats, NextRankBreakdown, TableRow, build_table_rows,
+    compute_auto_hidden_columns, compute_filtered_point_totals, compute_next_rank_breakdown,
+    filter_and_sort_indices,
+};
+use crate::worker::{
+    SharedAuth, UiNotifier, WorkerEvent, spawn_fetch_all, spawn_forget_credentials,
+    spawn_next_rank_lookup, spawn_reload_data, spawn_save_credentials_and_settings,
+    spawn_startup_load, spawn_stats_watcher, spawn_zombie_check,
+};
+
+#[derive(Default)]
+struct LoginModalState {
+    open: bool,
+    username: String,
+    password: String,
+    show_password: bool,
+    message: String,
+    busy: bool,
+}
+
+#[derive(Default)]
+struct SettingsModalState {
+    open: bool,
+    username: String,
+    password: String,
+    show_password: bool,
+    stats_dir: String,
+    min_entries: String,
+    auto_refresh: bool,
+    auto_refresh_github_only: bool,
+    refresh_interval: String,
+    always_show_total_points: bool,
+    auto_fit_columns: bool,
+    message: String,
+    busy: bool,
+}
+
+pub struct KovaaksApp {
+    db: CacheDb,
+    config: AppConfig,
+    config_path: PathBuf,
+    hidden_scenarios: HashSet<String>,
+
+    // Auth & credentials state
+    password: String,
+    jwt_token: Option<String>,
+    cred_storage: CredentialStorage,
+    cred_message: String,
+    cred_warning: bool,
+    legacy_migration_pending: bool,
+    credential_generation: u64,
+    shared_auth: Arc<Mutex<SharedAuth>>,
+
+    // Cached dataset & view model
+    scenarios: Vec<ScenarioRecord>,
+    scores: HashMap<String, ScoreRecord>,
+    local_stats: HashMap<String, LocalScenarioStats>,
+    zombies: HashSet<String>,
+    global_points_sum: i64,
+
+    all_rows: Vec<TableRow>,
+    global_stats: GlobalStats,
+    filtered_indices: Vec<usize>,
+    auto_hidden_cols: Vec<bool>,
+
+    // Filters, sorting & selection
+    filters: FilterState,
+    sort_col: usize,
+    sort_asc: bool,
+    selected_scenario: Option<String>,
+    scroll_to_row_idx: Option<usize>,
+
+    // Autoplay
+    autoplay_active: bool,
+    autoplay_current_scenario: Option<String>,
+
+    // Next rank header display
+    next_rank_display: String,
+    next_rank_target_points: Option<f64>,
+    next_rank_breakdown: NextRankBreakdown,
+
+    // Background worker coordination
+    rx: Receiver<WorkerEvent>,
+    notifier: UiNotifier,
+    shutdown: Arc<AtomicBool>,
+    fetch_cancel: Arc<AtomicBool>,
+    watcher_stop: Arc<AtomicBool>,
+    startup_done: bool,
+    initial_fetch_triggered: bool,
+    fetch_in_progress: bool,
+    last_auto_refresh: Instant,
+
+    // Status, progress & log drawer
+    status_text: String,
+    progress_current: f32,
+    progress_total: f32,
+    progress_indeterminate: bool,
+    log_open: bool,
+    log_cached_rev: u64,
+    log_cached_text: String,
+
+    // Modals & column width persistence
+    login_modal: LoginModalState,
+    settings_modal: SettingsModalState,
+    prev_header_widths: HashMap<String, f32>,
+    pending_width_save_at: Option<Instant>,
+}
+
+impl KovaaksApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply_theme(&cc.egui_ctx);
+
+        let data_dir = resolve_data_dir();
+        let loaded = load_config(&data_dir);
+        let config = loaded.config;
+        let config_path = loaded.path;
+        let hidden_scenarios = config.hidden_set();
+        let legacy_migration_pending = loaded.legacy_password.is_some();
+
+        let db = CacheDb::open_at(data_dir.join("cache.sqlite"))
+            .expect("Could not initialize SQLite cache");
+
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = cc.egui_ctx.clone();
+        let notifier = UiNotifier::new(tx, Arc::new(move || ctx_clone.request_repaint()));
+
+        let shared_auth = Arc::new(Mutex::new(SharedAuth {
+            username: config.username.clone(),
+            password: String::new(),
+            jwt_token: None,
+            min_entries: config.min_entries,
+        }));
+
+        spawn_startup_load(
+            db.clone(),
+            config.clone(),
+            config_path.clone(),
+            loaded.legacy_password,
+            notifier.clone(),
+        );
+
+        Self {
+            db,
+            config,
+            config_path,
+            hidden_scenarios,
+            password: String::new(),
+            jwt_token: None,
+            cred_storage: CredentialStorage::Empty,
+            cred_message: CredentialStorage::Empty.default_message().to_string(),
+            cred_warning: false,
+            legacy_migration_pending,
+            credential_generation: 0,
+            shared_auth,
+            scenarios: Vec::new(),
+            scores: HashMap::new(),
+            local_stats: HashMap::new(),
+            zombies: HashSet::new(),
+            global_points_sum: 0,
+            all_rows: Vec::new(),
+            global_stats: GlobalStats::default(),
+            filtered_indices: Vec::new(),
+            auto_hidden_cols: vec![false; ALL_COLUMNS.len()],
+            filters: FilterState::default(),
+            sort_col: 1, // Default: Entry Count descending
+            sort_asc: false,
+            selected_scenario: None,
+            scroll_to_row_idx: None,
+            autoplay_active: false,
+            autoplay_current_scenario: None,
+            next_rank_display: "Loading...".to_string(),
+            next_rank_target_points: None,
+            next_rank_breakdown: NextRankBreakdown::default(),
+            rx,
+            notifier,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            fetch_cancel: Arc::new(AtomicBool::new(false)),
+            watcher_stop: Arc::new(AtomicBool::new(false)),
+            startup_done: false,
+            initial_fetch_triggered: false,
+            fetch_in_progress: false,
+            last_auto_refresh: Instant::now(),
+            status_text: "Loading cache...".to_string(),
+            progress_current: 0.0,
+            progress_total: 1.0,
+            progress_indeterminate: true,
+            log_open: false,
+            log_cached_rev: 0,
+            log_cached_text: String::new(),
+            login_modal: LoginModalState::default(),
+            settings_modal: SettingsModalState::default(),
+            prev_header_widths: HashMap::new(),
+            pending_width_save_at: None,
+        }
+    }
+
+    fn sync_shared_auth(&self) {
+        if let Ok(mut guard) = self.shared_auth.lock() {
+            guard.username = self.config.username.clone();
+            guard.password = self.password.clone();
+            guard.jwt_token = self.jwt_token.clone();
+            guard.min_entries = self.config.min_entries;
+        }
+    }
+
+    fn persist_config(&self) {
+        if self.legacy_migration_pending {
+            return;
+        }
+        if let Err(err) = save_config(&self.config_path, &self.config) {
+            log::warn!("Could not save config: {err}");
+        }
+    }
+
+    fn start_file_watcher(&mut self) {
+        self.watcher_stop.store(true, Ordering::Relaxed);
+        self.watcher_stop = Arc::new(AtomicBool::new(false));
+        let stats_dir = expand_user_path(&self.config.effective_stats_dir());
+        spawn_stats_watcher(
+            self.db.clone(),
+            stats_dir,
+            Arc::clone(&self.shared_auth),
+            Arc::clone(&self.watcher_stop),
+            self.notifier.clone(),
+        );
+    }
+
+    fn rebuild_rows(&mut self) {
+        let (rows, stats) = build_table_rows(
+            &self.scenarios,
+            &self.scores,
+            &self.local_stats,
+            &self.zombies,
+            &self.hidden_scenarios,
+            self.filters.hidden,
+            self.global_points_sum,
+        );
+        self.all_rows = rows;
+        self.global_stats = stats;
+        self.reapply_filter_and_sort();
+        self.next_rank_breakdown =
+            compute_next_rank_breakdown(&self.global_stats, self.next_rank_target_points);
+    }
+
+    fn reapply_filter_and_sort(&mut self) {
+        self.filtered_indices = filter_and_sort_indices(
+            &self.all_rows,
+            &self.filters,
+            false,
+            self.sort_col,
+            self.sort_asc,
+        );
+        self.auto_hidden_cols =
+            compute_auto_hidden_columns(&self.all_rows, &self.filtered_indices);
+    }
+
+    fn trigger_next_rank_refresh(&mut self) {
+        if !self.config.always_show_total_points {
+            return;
+        }
+        if self.global_stats.points <= 0 {
+            self.next_rank_display = "N/A".to_string();
+            self.next_rank_target_points = None;
+            self.next_rank_breakdown = NextRankBreakdown::default();
+            return;
+        }
+        if self.config.username.trim().is_empty() {
+            self.next_rank_display = "N/A (No Username)".to_string();
+            self.next_rank_target_points = None;
+            self.next_rank_breakdown = NextRankBreakdown::default();
+            return;
+        }
+        self.next_rank_display = "Loading...".to_string();
+        spawn_next_rank_lookup(
+            self.db.clone(),
+            self.config.username.clone(),
+            self.global_stats.points,
+            self.credential_generation,
+            Arc::clone(&self.shutdown),
+            self.notifier.clone(),
+        );
+    }
+
+    fn start_fetch(&mut self, silent: bool) {
+        if self.fetch_in_progress || self.shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        self.initial_fetch_triggered = true;
+        self.fetch_in_progress = true;
+        self.last_auto_refresh = Instant::now();
+        self.fetch_cancel = Arc::new(AtomicBool::new(false));
+        if !silent {
+            self.status_text = "Fetching stats from KovaaKs...".to_string();
+            self.progress_indeterminate = true;
+        }
+        spawn_fetch_all(
+            self.db.clone(),
+            self.config.clone(),
+            self.config.username.trim().to_string(),
+            self.password.clone(),
+            Arc::clone(&self.fetch_cancel),
+            self.notifier.clone(),
+        );
+    }
+
+    fn request_cancel_fetch(&mut self) {
+        if self.fetch_in_progress {
+            self.fetch_cancel.store(true, Ordering::Relaxed);
+            log::info!("Cancellation requested for the current fetch.");
+            self.status_text = "Stopping fetch...".to_string();
+        }
+    }
+
+    fn open_login_modal(&mut self) {
+        self.initial_fetch_triggered = true;
+        self.login_modal = LoginModalState {
+            open: true,
+            username: self.config.username.clone(),
+            password: String::new(),
+            show_password: false,
+            message: self.cred_message.clone(),
+            busy: false,
+        };
+    }
+
+    fn open_settings_modal(&mut self) {
+        self.settings_modal = SettingsModalState {
+            open: true,
+            username: self.config.username.clone(),
+            password: String::new(),
+            show_password: false,
+            stats_dir: self.config.effective_stats_dir(),
+            min_entries: self.config.min_entries.to_string(),
+            auto_refresh: self.config.auto_refresh,
+            auto_refresh_github_only: self.config.auto_refresh_github_only,
+            refresh_interval: self.config.refresh_interval.to_string(),
+            always_show_total_points: self.config.always_show_total_points,
+            auto_fit_columns: self.config.auto_fit_columns,
+            message: self.cred_message.clone(),
+            busy: false,
+        };
+    }
+
+    fn play_scenario(&mut self, name: &str) {
+        if name.trim().is_empty() {
+            return;
+        }
+        let norm = normalize_scenario_name(name);
+        if self.zombies.contains(&norm) {
+            let msg = format!("Error: '{name}' has been deleted from Steam Workshop.");
+            log::warn!("Scenario '{name}' is a zombie scenario (deleted from Steam Workshop).");
+            self.status_text = msg;
+            self.on_zombie_detected(name, &norm);
+            return;
+        }
+
+        if self.autoplay_active {
+            self.autoplay_current_scenario = Some(name.to_string());
+            self.status_text = format!("Autoplay: launching '{name}' - waiting for score...");
+        } else {
+            self.status_text = format!("Launching: {name}");
+        }
+        log::info!("{}", self.status_text);
+
+        let uri = format!("{STEAM_LAUNCH_URI_PREFIX}{}", urlencoding::encode(name));
+        if let Err(err) = open::that(&uri) {
+            log::error!("Error launching scenario '{name}': {err}");
+            self.status_text = format!("Error launching: {name}");
+            return;
+        }
+
+        let stats_dir = expand_user_path(&self.config.effective_stats_dir());
+        spawn_zombie_check(
+            self.db.clone(),
+            name.to_string(),
+            stats_dir,
+            self.zombies.clone(),
+            Arc::clone(&self.shutdown),
+            self.notifier.clone(),
+        );
+    }
+
+    fn toggle_hide_scenario(&mut self, lid: &str) {
+        if self.hidden_scenarios.contains(lid) {
+            self.hidden_scenarios.remove(lid);
+        } else {
+            self.hidden_scenarios.insert(lid.to_string());
+        }
+        self.config.hidden_scenarios = self.hidden_scenarios.iter().cloned().collect();
+        self.config.hidden_scenarios.sort();
+        self.persist_config();
+        self.rebuild_rows();
+    }
+
+    fn on_local_score_detected(&mut self, scenario_name: &str) {
+        if self.autoplay_active
+            && self.autoplay_current_scenario.as_deref() == Some(scenario_name)
+        {
+            self.status_text =
+                format!("Autoplay: local score detected for '{scenario_name}', advancing...");
+            log::info!("{}", self.status_text);
+            self.autoplay_advance();
+        }
+    }
+
+    fn on_zombie_detected(&mut self, scenario_name: &str, norm_name: &str) {
+        if self.zombies.insert(norm_name.to_string()) {
+            self.rebuild_rows();
+        }
+        if self.autoplay_active
+            && self.autoplay_current_scenario.as_deref() == Some(scenario_name)
+        {
+            self.status_text =
+                format!("Autoplay: '{scenario_name}' is a zombie scenario, advancing...");
+            log::info!("{}", self.status_text);
+            self.autoplay_advance();
+        }
+    }
+
+    fn autoplay_advance(&mut self) {
+        if !self.autoplay_active {
+            return;
+        }
+        if self.filtered_indices.is_empty() {
+            self.status_text = "Autoplay: no scenarios in list".to_string();
+            return;
+        }
+        let Some(current_name) = self.autoplay_current_scenario.clone() else {
+            return;
+        };
+
+        let mut list = self.filtered_indices.clone();
+        let mut current_pos = list
+            .iter()
+            .position(|&idx| self.all_rows[idx].scenario_name == current_name);
+
+        if current_pos.is_none() {
+            // Locate zombie-filtered scenario in order including zombies.
+            list = filter_and_sort_indices(
+                &self.all_rows,
+                &self.filters,
+                true,
+                self.sort_col,
+                self.sort_asc,
+            );
+            current_pos = list
+                .iter()
+                .position(|&idx| self.all_rows[idx].scenario_name == current_name);
+        }
+
+        let Some(pos) = current_pos else {
+            self.status_text = format!("Autoplay: '{current_name}' not found in current view");
+            return;
+        };
+
+        let mut next_pos = pos + 1;
+        while next_pos < list.len() && self.all_rows[list[next_pos]].is_zombie {
+            next_pos += 1;
+        }
+
+        if next_pos >= list.len() {
+            self.autoplay_active = false;
+            self.autoplay_current_scenario = None;
+            self.status_text = "Autoplay: reached end of list, autoplay disabled".to_string();
+            return;
+        }
+
+        let next_name = self.all_rows[list[next_pos]].scenario_name.clone();
+        self.autoplay_current_scenario = Some(next_name.clone());
+        self.selected_scenario = Some(next_name.clone());
+        if let Some(vis_pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.all_rows[idx].scenario_name == next_name)
+        {
+            self.scroll_to_row_idx = Some(vis_pos);
+        }
+        self.play_scenario(&next_name);
+    }
+
+    fn visible_column_indices(&self) -> Vec<usize> {
+        ALL_COLUMNS
+            .iter()
+            .enumerate()
+            .filter(|&(idx, name)| {
+                if idx == 0 {
+                    return true;
+                }
+                if self.auto_hidden_cols.get(idx).copied().unwrap_or(false) {
+                    return false;
+                }
+                if let Some(ref vis) = self.config.visible_columns {
+                    return vis.iter().any(|c| c == name);
+                }
+                true
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    fn toggle_column_visibility(&mut self, col_name: &str) {
+        if col_name == "Scenario" {
+            return;
+        }
+        let vis = self
+            .config
+            .visible_columns
+            .get_or_insert_with(|| ALL_COLUMNS.iter().map(|s| s.to_string()).collect());
+        if let Some(pos) = vis.iter().position(|c| c == col_name) {
+            vis.remove(pos);
+        } else {
+            vis.push(col_name.to_string());
+        }
+        self.persist_config();
+    }
+
+    fn default_col_width(col_idx: usize) -> f32 {
+        DEFAULT_COLUMN_WIDTHS
+            .get(col_idx)
+            .map(|(_, w)| *w)
+            .unwrap_or(100.0)
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                WorkerEvent::StartupComplete {
+                    scenarios,
+                    scores,
+                    local_stats,
+                    zombies,
+                    global_points,
+                    next_rank,
+                    password,
+                    cred_storage,
+                    cred_message,
+                    cred_warning,
+                    legacy_migration_pending,
+                    status_msg,
+                } => {
+                    self.startup_done = true;
+                    self.scenarios = scenarios;
+                    self.scores = scores;
+                    self.local_stats = local_stats;
+                    self.zombies = zombies;
+                    self.global_points_sum = global_points;
+                    self.password = password;
+                    self.cred_storage = cred_storage;
+                    self.cred_message = cred_message;
+                    self.cred_warning = cred_warning;
+                    self.legacy_migration_pending = legacy_migration_pending;
+                    self.status_text = status_msg;
+                    self.progress_indeterminate = false;
+                    self.progress_current = 1.0;
+                    self.progress_total = 1.0;
+
+                    if let Some(nr) = next_rank
+                        && nr.username == self.config.username.trim()
+                    {
+                        self.next_rank_target_points = Some(nr.points);
+                    }
+
+                    self.sync_shared_auth();
+                    self.rebuild_rows();
+                    self.trigger_next_rank_refresh();
+                    self.start_file_watcher();
+
+                    // Match startup behavior: auto-fetch on launch if signed in, or prompt login.
+                    if !self.initial_fetch_triggered && !self.config.username.trim().is_empty() {
+                        if !self.password.is_empty() {
+                            self.start_fetch(false);
+                        } else {
+                            self.open_login_modal();
+                        }
+                    } else if !self.initial_fetch_triggered && self.scenarios.is_empty() {
+                        // Fresh cache without credentials yet: fetch public scenario catalog automatically.
+                        self.start_fetch(false);
+                    }
+                }
+                WorkerEvent::DataReloaded {
+                    scenarios,
+                    scores,
+                    local_stats,
+                    zombies,
+                    global_points,
+                } => {
+                    self.scenarios = scenarios;
+                    self.scores = scores;
+                    self.local_stats = local_stats;
+                    self.zombies = zombies;
+                    self.global_points_sum = global_points;
+                    self.rebuild_rows();
+                    self.trigger_next_rank_refresh();
+                }
+                WorkerEvent::CredentialsActionResult {
+                    ok,
+                    generation,
+                    username,
+                    password,
+                    storage,
+                    message,
+                    warning,
+                    legacy_migration_pending,
+                    start_fetch_after,
+                    close_modal,
+                    reload_data,
+                } => {
+                    if generation != self.credential_generation {
+                        continue;
+                    }
+                    self.login_modal.busy = false;
+                    self.settings_modal.busy = false;
+                    self.cred_storage = storage;
+                    self.cred_message = message.clone();
+                    self.cred_warning = warning;
+                    self.legacy_migration_pending = legacy_migration_pending;
+
+                    if ok {
+                        self.config.username = username;
+                        self.password = password;
+                        self.sync_shared_auth();
+                        if close_modal {
+                            self.login_modal.open = false;
+                            self.login_modal.password.clear();
+                            self.settings_modal.open = false;
+                            self.settings_modal.password.clear();
+                        } else {
+                            self.settings_modal.message = message;
+                        }
+                        if start_fetch_after {
+                            self.start_fetch(false);
+                        } else if reload_data {
+                            let stats_dir = expand_user_path(&self.config.effective_stats_dir());
+                            spawn_reload_data(
+                                self.db.clone(),
+                                self.config.min_entries,
+                                stats_dir,
+                                self.notifier.clone(),
+                            );
+                        }
+                    } else {
+                        self.login_modal.message = message.clone();
+                        self.settings_modal.message = message;
+                    }
+                }
+                WorkerEvent::StatusText(msg) => {
+                    self.status_text = msg;
+                }
+                WorkerEvent::Progress {
+                    current,
+                    total,
+                    indeterminate,
+                } => {
+                    self.progress_current = current;
+                    self.progress_total = total;
+                    self.progress_indeterminate = indeterminate;
+                }
+                WorkerEvent::FetchFinished {
+                    cancelled,
+                    session_expired,
+                    jwt_token,
+                    status_msg,
+                    updated_etags,
+                } => {
+                    self.fetch_in_progress = false;
+                    self.progress_indeterminate = false;
+                    self.status_text = status_msg;
+                    if session_expired {
+                        self.jwt_token = None;
+                    } else if jwt_token.is_some() {
+                        self.jwt_token = jwt_token;
+                    }
+                    if updated_etags != self.config.last_etags {
+                        self.config.last_etags = updated_etags;
+                        self.persist_config();
+                    }
+                    self.sync_shared_auth();
+                    if cancelled {
+                        self.progress_current = 0.0;
+                    }
+                }
+                WorkerEvent::NextRankUpdated {
+                    generation,
+                    username,
+                    display,
+                    target_points,
+                } => {
+                    if generation == self.credential_generation
+                        && username == self.config.username.trim()
+                    {
+                        self.next_rank_display = display;
+                        self.next_rank_target_points = target_points;
+                        self.next_rank_breakdown = compute_next_rank_breakdown(
+                            &self.global_stats,
+                            self.next_rank_target_points,
+                        );
+                    }
+                }
+                WorkerEvent::LocalScoreDetected { scenario_name } => {
+                    self.on_local_score_detected(&scenario_name);
+                }
+                WorkerEvent::ZombieDetected {
+                    scenario_name,
+                    norm_name,
+                } => {
+                    self.on_zombie_detected(&scenario_name, &norm_name);
+                }
+            }
+        }
+
+        // Periodic auto-refresh timer check.
+        if self.startup_done
+            && self.config.auto_refresh
+            && !self.fetch_in_progress
+            && !self.config.username.trim().is_empty()
+            && !self.password.is_empty()
+        {
+            let interval = Duration::from_secs(u64::from(self.config.refresh_interval.max(1)) * 3600);
+            if self.last_auto_refresh.elapsed() >= interval {
+                self.start_fetch(true);
+            }
+        }
+
+        // Flush debounced column width saves after drag finishes.
+        if let Some(due) = self.pending_width_save_at
+            && Instant::now() >= due
+        {
+            self.pending_width_save_at = None;
+            self.persist_config();
+        }
+    }
+
+    fn render_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            theme::paint_crosshair(ui, 20.0, theme::PRIMARY_RED);
+            ui.add_space(2.0);
+            ui.label(theme::bold_text(
+                "KovaaKs Scenario Tracker",
+                20.0,
+                theme::PRIMARY_RED,
+            ));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(
+                    ui,
+                    theme::ButtonIcon::Gear,
+                    None,
+                    theme::ButtonStyle::solid(theme::PRIMARY_RED),
+                )
+                .on_hover_text("Settings")
+                .clicked()
+                {
+                    self.open_settings_modal();
+                }
+
+                if self.fetch_in_progress {
+                    if theme::icon_button(
+                        ui,
+                        theme::ButtonIcon::Stop,
+                        Some("Stop"),
+                        theme::ButtonStyle::danger_outline(),
+                    )
+                    .clicked()
+                    {
+                        self.request_cancel_fetch();
+                    }
+                } else if theme::icon_button(
+                    ui,
+                    theme::ButtonIcon::Refresh,
+                    Some("Refresh"),
+                    theme::ButtonStyle::solid(theme::PRIMARY_RED),
+                )
+                .clicked()
+                {
+                    if self.config.username.trim().is_empty() || self.password.is_empty() {
+                        self.open_login_modal();
+                    } else {
+                        self.start_fetch(false);
+                    }
+                }
+
+                let autoplay_fill = if self.autoplay_active {
+                    theme::AUTOPLAY_GREEN
+                } else {
+                    theme::ORANGE
+                };
+                let autoplay_lbl = if self.autoplay_active {
+                    "Autoplay: ON"
+                } else {
+                    "Autoplay"
+                };
+                if theme::icon_button(
+                    ui,
+                    theme::ButtonIcon::Play,
+                    Some(autoplay_lbl),
+                    theme::ButtonStyle::solid(autoplay_fill),
+                )
+                .clicked()
+                {
+                    self.autoplay_active = !self.autoplay_active;
+                    if self.autoplay_active {
+                        let target = self.selected_scenario.clone().or_else(|| {
+                            self.filtered_indices
+                                .first()
+                                .map(|&i| self.all_rows[i].scenario_name.clone())
+                        });
+                        if let Some(name) = target {
+                            self.selected_scenario = Some(name.clone());
+                            self.autoplay_current_scenario = Some(name.clone());
+                            self.status_text = format!("Autoplay ON - waiting for score on: {name}");
+                        } else {
+                            self.autoplay_current_scenario = None;
+                            self.status_text =
+                                "Autoplay ON - select or play a scenario to begin".to_string();
+                        }
+                    } else {
+                        self.autoplay_current_scenario = None;
+                        self.status_text = "Autoplay OFF".to_string();
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_top_and_filter_bars(&mut self, ui: &mut egui::Ui) {
+        // Top bar: search input + global stats vertically centered on one baseline
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 28.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new("Filter:").color(theme::TEXT_SECONDARY).size(12.5));
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.filters.search)
+                        .desired_width(250.0)
+                        .margin(Margin::symmetric(8, 5))
+                        .hint_text("Search scenarios, friends, scores..."),
+                );
+                if search_resp.changed() {
+                    self.reapply_filter_and_sort();
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} rows", self.filtered_indices.len()))
+                        .color(theme::TEXT_SECONDARY)
+                        .size(12.0),
+                );
+                ui.add_space(12.0);
+
+                let (pts_display, pot_display, next_display) =
+                    if self.config.always_show_total_points {
+                        (
+                            format_with_commas(self.global_stats.points),
+                            format_with_commas(self.global_stats.potential_points),
+                            self.next_rank_display.clone(),
+                        )
+                    } else {
+                        let (pts, pot) =
+                            compute_filtered_point_totals(&self.all_rows, &self.filtered_indices);
+                        (
+                            format_with_commas(pts),
+                            format_with_commas(pot),
+                            "+?".to_string(),
+                        )
+                    };
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(theme::bold_text(pot_display, 12.0, theme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new("Potential Points:")
+                            .color(theme::TEXT_SECONDARY)
+                            .size(12.0),
+                    );
+                });
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(theme::bold_text(pts_display, 12.0, theme::TEXT_PRIMARY));
+                    ui.label(
+                        RichText::new("Points:")
+                            .color(theme::TEXT_SECONDARY)
+                            .size(12.0),
+                    );
+                });
+                ui.add_space(12.0);
+
+                let tooltip_ui = |ui: &mut egui::Ui| {
+                    let (live_gap, left, cur_pct, req_pct) =
+                        if self.config.always_show_total_points {
+                            (
+                                self.next_rank_breakdown.live_gap.as_str(),
+                                self.next_rank_breakdown.scenarios_left.as_str(),
+                                self.next_rank_breakdown.global_avg_pct.as_str(),
+                                self.next_rank_breakdown.required_avg_pct.as_str(),
+                            )
+                        } else {
+                            ("?", "?", "?", "?")
+                        };
+                    egui::Grid::new("next_rank_tooltip_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(theme::bold_text(
+                                "Live Gap to Target:",
+                                11.5,
+                                theme::TEXT_PRIMARY,
+                            ));
+                            ui.label(RichText::new(live_gap).size(11.5));
+                            ui.end_row();
+                            ui.label(theme::bold_text(
+                                "Scenarios to Next:",
+                                11.5,
+                                theme::TEXT_PRIMARY,
+                            ));
+                            ui.label(RichText::new(left).size(11.5));
+                            ui.end_row();
+                            ui.label(theme::bold_text(
+                                "Current Avg Percentile:",
+                                11.5,
+                                theme::TEXT_PRIMARY,
+                            ));
+                            ui.label(RichText::new(cur_pct).size(11.5));
+                            ui.end_row();
+                            ui.label(theme::bold_text(
+                                "Required Avg Percentile:",
+                                11.5,
+                                theme::TEXT_PRIMARY,
+                            ));
+                            ui.label(RichText::new(req_pct).size(11.5));
+                            ui.end_row();
+                        });
+                };
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let val_resp = ui.add(
+                        egui::Label::new(theme::bold_text(
+                            next_display,
+                            12.0,
+                            theme::TEXT_PRIMARY,
+                        ))
+                        .sense(Sense::hover()),
+                    );
+                    theme::paint_dashed_underline(
+                        ui.painter(),
+                        val_resp.rect,
+                        theme::TEXT_SECONDARY,
+                    );
+                    if val_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
+                    }
+                    val_resp.on_hover_ui(tooltip_ui);
+
+                    let lbl_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new("Next Rank:")
+                                .color(theme::TEXT_SECONDARY)
+                                .size(12.0),
+                        )
+                        .sense(Sense::hover()),
+                    );
+                    lbl_resp.on_hover_ui(tooltip_ui);
+                });
+                });
+            },
+        );
+
+        ui.add_space(4.0);
+
+        // Filter toggle chips
+        ui.horizontal(|ui| {
+            let mut filter_changed = false;
+            filter_changed |=
+                theme::filter_chip(ui, "Losing", &mut self.filters.losing, theme::YELLOW);
+            filter_changed |=
+                theme::filter_chip(ui, "Played", &mut self.filters.played, theme::YELLOW);
+            filter_changed |= theme::filter_chip(
+                ui,
+                "Unplayed",
+                &mut self.filters.unplayed,
+                theme::PRIMARY_RED,
+            );
+            filter_changed |=
+                theme::filter_chip(ui, "Zombies", &mut self.filters.zombies, theme::ORANGE);
+            let hidden_changed = theme::filter_chip(
+                ui,
+                "Hidden",
+                &mut self.filters.hidden,
+                theme::TEXT_SECONDARY,
+            );
+            if hidden_changed {
+                self.rebuild_rows();
+            } else if filter_changed {
+                self.reapply_filter_and_sort();
+            }
+        });
+    }
+
+    fn render_table(&mut self, ui: &mut egui::Ui) {
+        let visible_cols = self.visible_column_indices();
+        let auto_fit = self.config.auto_fit_columns;
+
+        let mut sort_clicked: Option<usize> = None;
+        let mut toggle_col_vis: Option<String> = None;
+        let mut play_requested: Option<String> = None;
+        let mut select_requested: Option<String> = None;
+        let mut hide_requested: Option<String> = None;
+        let mut copy_requested: Option<String> = None;
+        let mut observed_widths: Vec<(String, f32)> = Vec::new();
+
+        let available_w = ui.available_width();
+        let total_fixed_w: f32 = if auto_fit {
+            available_w
+        } else {
+            visible_cols
+                .iter()
+                .map(|&col_idx| {
+                    let col_name = ALL_COLUMNS[col_idx];
+                    self.config
+                        .column_widths
+                        .get(col_name)
+                        .copied()
+                        .unwrap_or_else(|| Self::default_col_width(col_idx))
+                        .max(30.0)
+                })
+                .sum::<f32>()
+        };
+        const HEADER_HEIGHT: f32 = 31.0;
+        const SCROLLBAR_GUTTER_W: f32 = 13.0;
+        let needs_hscroll = !auto_fit && total_fixed_w > available_w - SCROLLBAR_GUTTER_W - 4.0;
+        let bottom_reserve = if needs_hscroll { 16.0 } else { 0.0 };
+        let scroll_to = self.scroll_to_row_idx.take();
+
+        Frame::new()
+            .fill(theme::SURFACE_COLOR)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::same(1))
+            .show(ui, |ui| {
+                // Zero item_spacing prevents egui_extras StripLayout's gapless_rect
+                // (`max_rect.expand2(0.5 * item_spacing)`) from bleeding 4px outside
+                // the left table border or into the right scrollbar gutter.
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+
+                let table_top_left = ui.cursor().min;
+                let inner_w = ui.available_width();
+                // Keep the bordered table Frame at full width even though the built-in scrollbar
+                // is hidden, so the custom vertical scrollbar sits cleanly *inside* the right border.
+                ui.set_min_width(inner_w);
+                // Subtract header height and any horizontal scrollbar reserve so the body
+                // stays strictly inside the rounded table border with zero overflow.
+                let body_max_h = (ui.available_height() - HEADER_HEIGHT - bottom_reserve).max(60.0);
+
+                // Paint the full-width header background across the entire table width
+                // (including seamlessly above the vertical scrollbar gutter).
+                let full_header_rect =
+                    egui::Rect::from_min_size(table_top_left, Vec2::new(inner_w, HEADER_HEIGHT));
+                ui.painter().rect_filled(
+                    full_header_rect,
+                    CornerRadius {
+                        nw: 3,
+                        ne: 3,
+                        sw: 0,
+                        se: 0,
+                    },
+                    theme::HEADER_ROW_BG,
+                );
+
+                // Balanced widths for auto-fit mode: Scenario absorbs remaining space,
+                // numeric/date columns expand modestly when few columns are visible and
+                // scale down smoothly when many columns are enabled.
+                let auto_fit_widths: HashMap<usize, f32> = if auto_fit {
+                    let scrollbar_reserve = ui.spacing().scroll.allocated_width();
+                    let usable_w = (inner_w - scrollbar_reserve).max(320.0);
+                    let non_scenario_raw: f32 = visible_cols
+                        .iter()
+                        .filter(|&&i| i != 0)
+                        .map(|&i| Self::default_col_width(i))
+                        .sum();
+                    let scale = if non_scenario_raw > 0.0 {
+                        let max_non_scenario = (usable_w - 220.0).max(120.0);
+                        if non_scenario_raw > max_non_scenario {
+                            max_non_scenario / non_scenario_raw
+                        } else {
+                            // Share modest extra space with numeric columns while keeping Scenario dominant.
+                            let generous_budget = (usable_w * 0.44).max(non_scenario_raw);
+                            (generous_budget / non_scenario_raw).min(1.28)
+                        }
+                    } else {
+                        1.0
+                    };
+                    visible_cols
+                        .iter()
+                        .filter(|&&i| i != 0)
+                        .map(|&i| (i, (Self::default_col_width(i) * scale).max(60.0)))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+
+                let mut scroll_info: Option<(egui::Id, f32, f32, f32, f32)> = None;
+
+                let mut render_table_inner = |ui: &mut egui::Ui| {
+                    // Keep native wheel scrolling & scroll_to_row, but hide egui 0.31's
+                    // un-clamped built-in scrollbar in favor of our strictly-clamped bar below.
+                    let mut builder = TableBuilder::new(ui)
+                        .id_salt("scenarios_table")
+                        .striped(true)
+                        .resizable(!auto_fit)
+                        .cell_layout(Layout::left_to_right(Align::Center))
+                        .min_scrolled_height(0.0)
+                        .max_scroll_height(body_max_h)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .sense(Sense::click());
+
+                    if let Some(row_idx) = scroll_to {
+                        builder = builder.scroll_to_row(row_idx, Some(Align::Center));
+                    }
+
+                    for &col_idx in &visible_cols {
+                        let col_name = ALL_COLUMNS[col_idx];
+                        let col = if auto_fit {
+                            if col_idx == 0 {
+                                Column::remainder().at_least(180.0).clip(true)
+                            } else {
+                                let w = auto_fit_widths.get(&col_idx).copied().unwrap_or(100.0);
+                                Column::exact(w).clip(true)
+                            }
+                        } else {
+                            let initial = self
+                                .config
+                                .column_widths
+                                .get(col_name)
+                                .copied()
+                                .unwrap_or_else(|| Self::default_col_width(col_idx))
+                                .max(30.0);
+                            Column::initial(initial)
+                                .at_least(30.0)
+                                .resizable(true)
+                                .clip(true)
+                        };
+                        builder = builder.column(col);
+                    }
+                    if !auto_fit {
+                        // Trailing filler column so headers, row stripes, and selections extend
+                        // cleanly to the right edge of the card when fewer columns are visible.
+                        builder = builder.column(Column::remainder().at_least(1.0));
+                    }
+
+                    let all_rows = &self.all_rows;
+                    let filtered = &self.filtered_indices;
+                    let auto_hidden = &self.auto_hidden_cols;
+                    let vis_config = &self.config.visible_columns;
+                    let sort_col = self.sort_col;
+                    let sort_asc = self.sort_asc;
+                    let selected_name = self.selected_scenario.as_deref();
+                    let show_hidden = self.filters.hidden;
+                    let num_visible = visible_cols.len();
+
+                    let scroll_out = builder
+                        .header(HEADER_HEIGHT, |mut header| {
+                            for (pos, &col_idx) in visible_cols.iter().enumerate() {
+                                let col_name = ALL_COLUMNS[col_idx];
+                                let is_last_data = pos + 1 == num_visible && auto_fit;
+                                header.col(|ui| {
+                                    let cell_rect = ui.max_rect();
+                                    let is_hovered = ui.rect_contains_pointer(cell_rect);
+                                    if is_hovered {
+                                        ui.painter().rect_filled(
+                                            cell_rect,
+                                            CornerRadius::ZERO,
+                                            theme::SURFACE_HOVER,
+                                        );
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if !is_last_data {
+                                        ui.painter().line_segment(
+                                            [cell_rect.right_top(), cell_rect.right_bottom()],
+                                            Stroke::new(1.0_f32, theme::GRID_LINE),
+                                        );
+                                    }
+
+                                    if !auto_fit {
+                                        observed_widths
+                                            .push((col_name.to_string(), ui.available_width()));
+                                    }
+                                    ui.add_space(10.0);
+                                    ui.add(
+                                        egui::Label::new(theme::bold_text(
+                                            col_name,
+                                            12.5,
+                                            theme::TEXT_PRIMARY,
+                                        ))
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                    if col_idx == sort_col {
+                                        ui.add_space(6.0);
+                                        theme::paint_sort_arrow(ui, sort_asc, theme::TEXT_PRIMARY);
+                                    }
+
+                                    let resp = ui.interact(
+                                        cell_rect,
+                                        ui.id().with(("tbl_hdr", col_idx)),
+                                        Sense::click(),
+                                    );
+                                    if resp.clicked() {
+                                        sort_clicked = Some(col_idx);
+                                    }
+                                    if col_name == "Potential" {
+                                        resp.clone().on_hover_text(
+                                            "Experimental priority for gaining global points: category-based rank opportunity, with small adjustments for observed progress. Includes unplayed scenarios. Higher is better; this is not a guaranteed gain or points per minute.",
+                                        );
+                                    } else if col_name == "Trend Mult" {
+                                        resp.clone().on_hover_text(
+                                            "Leaderboard population growth. Informational only; does not multiply Potential.",
+                                        );
+                                    }
+
+                                    // Right-click any header to toggle column visibility.
+                                    resp.context_menu(|ui| {
+                                        ui.set_min_width(185.0);
+                                        for (idx, &c) in ALL_COLUMNS.iter().enumerate() {
+                                            let is_auto_hidden =
+                                                auto_hidden.get(idx).copied().unwrap_or(false);
+                                            let is_visible = !is_auto_hidden
+                                                && (c == "Scenario"
+                                                    || vis_config.as_ref().is_none_or(|v| {
+                                                        v.iter().any(|x| x == c)
+                                                    }));
+                                            let prefix = if is_auto_hidden {
+                                                "   "
+                                            } else if is_visible {
+                                                "[x] "
+                                            } else {
+                                                "[ ] "
+                                            };
+                                            let text = if is_auto_hidden {
+                                                format!("{prefix}{c} (filtered)")
+                                            } else {
+                                                format!("{prefix}{c}")
+                                            };
+                                            let enabled = c != "Scenario" && !is_auto_hidden;
+                                            if ui
+                                                .add_enabled(
+                                                    enabled,
+                                                    egui::Button::new(text).frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                toggle_col_vis = Some(c.to_string());
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                            if !auto_fit {
+                                header.col(|_ui| {});
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(28.0, filtered.len(), |mut row| {
+                                let vis_row_idx = row.index();
+                                let data_idx = filtered[vis_row_idx];
+                                let rec = &all_rows[data_idx];
+                                let is_selected = selected_name == Some(rec.scenario_name.as_str());
+                                row.set_selected(is_selected);
+
+                                for (pos, &col_idx) in visible_cols.iter().enumerate() {
+                                    let is_last_data = pos + 1 == num_visible && auto_fit;
+                                    row.col(|ui| {
+                                        let cell_rect = ui.max_rect();
+                                        let grid_stroke = Stroke::new(1.0_f32, theme::GRID_LINE);
+                                        ui.painter().line_segment(
+                                            [cell_rect.left_bottom(), cell_rect.right_bottom()],
+                                            grid_stroke,
+                                        );
+                                        if !is_last_data {
+                                            ui.painter().line_segment(
+                                                [cell_rect.right_top(), cell_rect.right_bottom()],
+                                                grid_stroke,
+                                            );
+                                        }
+
+                                        let cell_text = &rec.cells[col_idx];
+                                        let text_color = if rec.is_zombie {
+                                            theme::ZOMBIE_TEXT
+                                        } else {
+                                            theme::TEXT_PRIMARY
+                                        };
+
+                                        ui.add_space(10.0);
+                                        if col_idx == 0 {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let play_resp = theme::play_icon_button(ui, 14.0);
+                                            if play_resp.clicked() {
+                                                play_requested = Some(rec.scenario_name.clone());
+                                            }
+                                            let mut rt = RichText::new(cell_text)
+                                                .color(text_color)
+                                                .size(12.5);
+                                            if rec.is_zombie {
+                                                rt = rt.strikethrough();
+                                            }
+                                            let lbl = ui.add(
+                                                egui::Label::new(rt)
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                            );
+                                            if lbl.double_clicked() {
+                                                play_requested = Some(rec.scenario_name.clone());
+                                            } else if lbl.clicked() {
+                                                select_requested = Some(rec.scenario_name.clone());
+                                            }
+                                            lbl.context_menu(|ui| {
+                                                if ui.button("Play Scenario").clicked() {
+                                                    play_requested =
+                                                        Some(rec.scenario_name.clone());
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Scenario Name").clicked() {
+                                                    copy_requested =
+                                                        Some(rec.scenario_name.clone());
+                                                    ui.close_menu();
+                                                }
+                                                let hide_lbl = if show_hidden {
+                                                    "Unhide Scenario"
+                                                } else {
+                                                    "Hide Scenario"
+                                                };
+                                                if ui.button(hide_lbl).clicked() {
+                                                    hide_requested = Some(rec.lid.clone());
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        } else {
+                                            let mut rt = RichText::new(cell_text)
+                                                .color(text_color)
+                                                .size(12.5);
+                                            if rec.is_zombie {
+                                                rt = rt.strikethrough();
+                                            }
+                                            let lbl = ui.add(
+                                                egui::Label::new(rt)
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                            );
+                                            if lbl.double_clicked() {
+                                                play_requested = Some(rec.scenario_name.clone());
+                                            } else if lbl.clicked() {
+                                                select_requested = Some(rec.scenario_name.clone());
+                                            }
+                                            lbl.context_menu(|ui| {
+                                                if ui.button("Play Scenario").clicked() {
+                                                    play_requested =
+                                                        Some(rec.scenario_name.clone());
+                                                    ui.close_menu();
+                                                }
+                                                if ui.button("Copy Scenario Name").clicked() {
+                                                    copy_requested =
+                                                        Some(rec.scenario_name.clone());
+                                                    ui.close_menu();
+                                                }
+                                                let hide_lbl = if show_hidden {
+                                                    "Unhide Scenario"
+                                                } else {
+                                                    "Hide Scenario"
+                                                };
+                                                if ui.button(hide_lbl).clicked() {
+                                                    hide_requested = Some(rec.lid.clone());
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                                if !auto_fit {
+                                    row.col(|ui| {
+                                        let cell_rect = ui.max_rect();
+                                        ui.painter().line_segment(
+                                            [cell_rect.left_bottom(), cell_rect.right_bottom()],
+                                            Stroke::new(1.0_f32, theme::GRID_LINE),
+                                        );
+                                    });
+                                }
+
+                                let resp = row.response();
+                                if resp.double_clicked() {
+                                    play_requested = Some(rec.scenario_name.clone());
+                                } else if resp.clicked() {
+                                    select_requested = Some(rec.scenario_name.clone());
+                                }
+                                resp.context_menu(|ui| {
+                                    if ui.button("Play Scenario").clicked() {
+                                        play_requested = Some(rec.scenario_name.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Copy Scenario Name").clicked() {
+                                        copy_requested = Some(rec.scenario_name.clone());
+                                        ui.close_menu();
+                                    }
+                                    let hide_lbl = if show_hidden {
+                                        "Unhide Scenario"
+                                    } else {
+                                        "Hide Scenario"
+                                    };
+                                    if ui.button(hide_lbl).clicked() {
+                                        hide_requested = Some(rec.lid.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+                        });
+                    scroll_info = Some((
+                        scroll_out.id,
+                        scroll_out.content_size.y,
+                        scroll_out.inner_rect.height(),
+                        scroll_out.state.offset.y,
+                        scroll_out.inner_rect.bottom(),
+                    ));
+                };
+
+                if needs_hscroll {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("table_hscroll")
+                        .max_width((inner_w - SCROLLBAR_GUTTER_W).max(120.0))
+                        .show(ui, render_table_inner);
+                } else {
+                    render_table_inner(ui);
+                }
+
+                // Paint the crisp header bottom divider ON TOP of row 0's gapless stripe fill.
+                let header_bottom_y = full_header_rect.bottom();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(full_header_rect.left(), header_bottom_y),
+                        egui::pos2(full_header_rect.right(), header_bottom_y),
+                    ],
+                    Stroke::new(1.0_f32, theme::BORDER_COLOR),
+                );
+
+                // Paint and drive the strictly-clamped vertical scrollbar in the reserved right gutter.
+                if let Some((scroll_id, content_h, viewport_h, offset_y, body_bottom)) = scroll_info
+                {
+                    let gutter_rect = egui::Rect::from_min_max(
+                        egui::pos2(
+                            full_header_rect.right() - SCROLLBAR_GUTTER_W,
+                            header_bottom_y + 0.5,
+                        ),
+                        egui::pos2(full_header_rect.right(), body_bottom.max(header_bottom_y + 1.0)),
+                    );
+                    ui.expand_to_include_rect(gutter_rect);
+                    theme::paint_clamped_vscrollbar(
+                        ui,
+                        gutter_rect,
+                        scroll_id,
+                        content_h,
+                        viewport_h,
+                        offset_y,
+                    );
+                }
+            });
+
+        // Persist column widths only when a column actively changes width from the prior frame
+        // (avoids padding-offset shrink drift across restarts).
+        if !auto_fit {
+            let mut widths_changed = false;
+            for (name, w) in observed_widths {
+                let rounded = w.round().max(30.0);
+                if let Some(&prev) = self.prev_header_widths.get(&name)
+                    && (rounded - prev).abs() >= 2.0
+                {
+                    self.config.column_widths.insert(name.clone(), rounded);
+                    widths_changed = true;
+                }
+                self.prev_header_widths.insert(name, rounded);
+            }
+            if widths_changed {
+                self.pending_width_save_at = Some(Instant::now() + Duration::from_millis(400));
+            }
+        }
+
+        if let Some(col_idx) = sort_clicked {
+            if self.sort_col == col_idx {
+                self.sort_asc = !self.sort_asc;
+            } else {
+                self.sort_col = col_idx;
+                self.sort_asc = true;
+            }
+            self.reapply_filter_and_sort();
+        }
+        if let Some(col_name) = toggle_col_vis {
+            self.toggle_column_visibility(&col_name);
+        }
+        if let Some(name) = select_requested {
+            self.selected_scenario = Some(name.clone());
+            if self.autoplay_active {
+                self.autoplay_current_scenario = Some(name.clone());
+                self.status_text = format!("Autoplay ON - waiting for score on: {name}");
+            }
+        }
+        if let Some(name) = copy_requested {
+            ui.ctx().copy_text(name);
+        }
+        if let Some(lid) = hide_requested {
+            self.toggle_hide_scenario(&lid);
+        }
+        if let Some(name) = play_requested {
+            self.selected_scenario = Some(name.clone());
+            self.play_scenario(&name);
+        }
+    }
+
+    fn render_status_and_logs(&mut self, ui: &mut egui::Ui) {
+        if self.cred_storage.should_show_notice(self.cred_warning) && !self.cred_message.is_empty()
+        {
+            ui.label(
+                RichText::new(&self.cred_message)
+                    .color(theme::ORANGE)
+                    .size(12.0),
+            );
+            ui.add_space(2.0);
+        }
+
+        ui.label(
+            RichText::new(&self.status_text)
+                .color(theme::TEXT_SECONDARY)
+                .size(12.0),
+        );
+        ui.add_space(2.0);
+
+        // Sleek 6px red progress bar.
+        let desired = Vec2::new(ui.available_width(), 6.0);
+        let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(3), theme::BORDER_COLOR);
+
+        if self.progress_indeterminate {
+            let t = ui.input(|i| i.time) as f32;
+            let phase = (t * 0.75) % 1.0;
+            let seg_w = rect.width() * 0.35;
+            let x0 = rect.left() + (rect.width() + seg_w) * phase - seg_w;
+            let bar_rect = egui::Rect::from_min_max(
+                egui::pos2(x0.max(rect.left()), rect.top()),
+                egui::pos2((x0 + seg_w).min(rect.right()), rect.bottom()),
+            );
+            if bar_rect.width() > 0.0 {
+                painter.rect_filled(bar_rect, CornerRadius::same(3), theme::PRIMARY_RED);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else if self.progress_total > 0.0 && self.progress_current > 0.0 {
+            let frac = (self.progress_current / self.progress_total).clamp(0.0, 1.0);
+            let bar_rect = egui::Rect::from_min_size(
+                rect.min,
+                Vec2::new(rect.width() * frac, rect.height()),
+            );
+            painter.rect_filled(bar_rect, CornerRadius::same(3), theme::PRIMARY_RED);
+        }
+
+        ui.add_space(6.0);
+
+        if self.log_open {
+            let rev = log_revision();
+            if rev != self.log_cached_rev {
+                let (new_rev, text) = get_logs_snapshot();
+                self.log_cached_rev = new_rev;
+                self.log_cached_text = text;
+            }
+
+            Frame::new()
+                .fill(theme::LOG_BG)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    egui::ScrollArea::vertical()
+                        .id_salt("log_drawer_scroll")
+                        .max_height(145.0)
+                        .min_scrolled_height(145.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            let mut text_view = self.log_cached_text.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text_view)
+                                    .font(egui::TextStyle::Monospace)
+                                    .text_color(theme::LOG_TEXT)
+                                    .desired_rows(1)
+                                    .frame(false)
+                                    .margin(Margin::ZERO)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                });
+            ui.add_space(6.0);
+        }
+
+        ui.horizontal(|ui| {
+            let log_icon = if self.log_open {
+                theme::ButtonIcon::ChevronDown
+            } else {
+                theme::ButtonIcon::ChevronRight
+            };
+            if theme::icon_button(
+                ui,
+                log_icon,
+                Some("Log"),
+                theme::ButtonStyle::subtle(),
+            )
+            .clicked()
+            {
+                self.log_open = !self.log_open;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::secondary_button(ui, "Clear", true).clicked() {
+                    clear_logs();
+                    self.log_cached_text.clear();
+                    self.log_cached_rev = log_revision();
+                }
+            });
+        });
+    }
+
+    fn render_login_modal(&mut self, ctx: &egui::Context) {
+        if !self.login_modal.open {
+            return;
+        }
+        theme::modal_backdrop(ctx, "login_modal_backdrop");
+
+        let mut submit_now = false;
+        let mut cancel_now = !self.login_modal.busy && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        const MODAL_INNER_W: f32 = 370.0;
+        let modal_frame = Frame::window(&ctx.style())
+            .fill(theme::SURFACE_COLOR)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(20));
+
+        egui::Window::new("KovaaK's Login")
+            .id(egui::Id::new("login_modal_window"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .auto_sized()
+            .frame(modal_frame)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(MODAL_INNER_W);
+                ui.set_max_width(MODAL_INNER_W);
+
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text("KovaaK's Login", 17.0, theme::TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::modal_close_button(ui, !self.login_modal.busy)
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            cancel_now = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                ui.add_enabled_ui(!self.login_modal.busy, |ui| {
+                    let content_w = ui.available_width();
+                    let full_input_w = (content_w - 16.0).max(120.0);
+                    let toggle_w = 56.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let pass_input_w = (content_w - toggle_w - spacing - 16.0).max(100.0);
+
+                    ui.label(RichText::new("Username").color(theme::TEXT_SECONDARY).size(12.0));
+                    ui.add_space(3.0);
+                    let user_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.login_modal.username)
+                            .desired_width(full_input_w)
+                            .margin(Margin::symmetric(8, 6)),
+                    );
+                    ui.add_space(10.0);
+
+                    ui.label(RichText::new("Password").color(theme::TEXT_SECONDARY).size(12.0));
+                    ui.add_space(3.0);
+                    let pass_resp = ui
+                        .horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.login_modal.password)
+                                    .password(!self.login_modal.show_password)
+                                    .desired_width(pass_input_w)
+                                    .margin(Margin::symmetric(8, 6)),
+                            );
+                            let eye = if self.login_modal.show_password {
+                                "Hide"
+                            } else {
+                                "Show"
+                            };
+                            if ui
+                                .add_sized(
+                                    Vec2::new(toggle_w, r.rect.height().max(28.0)),
+                                    egui::Button::new(
+                                        RichText::new(eye).color(theme::TEXT_PRIMARY).size(12.0),
+                                    )
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                                    .corner_radius(CornerRadius::same(4)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.login_modal.show_password = !self.login_modal.show_password;
+                            }
+                            r
+                        })
+                        .inner;
+
+                    if (user_resp.lost_focus() || pass_resp.lost_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        submit_now = true;
+                    }
+
+                    if !self.login_modal.message.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(&self.login_modal.message)
+                                .color(theme::TEXT_SECONDARY)
+                                .size(11.5),
+                        );
+                    }
+
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::action_button(
+                                ui,
+                                "Login & Fetch",
+                                theme::PRIMARY_RED,
+                                !self.login_modal.busy,
+                            )
+                            .clicked()
+                            {
+                                submit_now = true;
+                            }
+                            if theme::secondary_button(ui, "Cancel", !self.login_modal.busy)
+                                .clicked()
+                            {
+                                cancel_now = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if cancel_now {
+            self.login_modal.open = false;
+            self.login_modal.password.clear();
+            return;
+        }
+
+        if submit_now && !self.login_modal.busy {
+            let user = self.login_modal.username.trim().to_string();
+            let pass = self.login_modal.password.clone();
+            if user.is_empty() || pass.is_empty() {
+                self.login_modal.message = "Enter your username and password.".to_string();
+                return;
+            }
+            if self.fetch_in_progress {
+                self.login_modal.message =
+                    "Wait for the current fetch to finish before changing credentials.".to_string();
+                return;
+            }
+            self.login_modal.busy = true;
+            self.login_modal.message = "Saving password...".to_string();
+            self.credential_generation += 1;
+            self.jwt_token = None;
+            let mut next_cfg = self.config.clone();
+            let changed_account = user != next_cfg.username;
+            next_cfg.username = user;
+            spawn_save_credentials_and_settings(
+                next_cfg,
+                self.config_path.clone(),
+                pass,
+                changed_account,
+                self.credential_generation,
+                self.legacy_migration_pending,
+                true,
+                self.notifier.clone(),
+            );
+        }
+    }
+
+    fn render_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.settings_modal.open {
+            return;
+        }
+        theme::modal_backdrop(ctx, "settings_modal_backdrop");
+
+        let mut save_now = false;
+        let mut forget_now = false;
+        let mut cancel_now =
+            !self.settings_modal.busy && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        let same_user = self.settings_modal.username.trim() == self.config.username.trim();
+        let has_saved_pw = !self.password.is_empty();
+
+        const MODAL_INNER_W: f32 = 510.0;
+        let modal_frame = Frame::window(&ctx.style())
+            .fill(theme::SURFACE_COLOR)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(20, 16));
+
+        let max_scroll_h = (ctx.screen_rect().height() - 120.0).clamp(260.0, 560.0);
+
+        egui::Window::new("Settings")
+            .id(egui::Id::new("settings_modal_window"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .auto_sized()
+            .frame(modal_frame)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(MODAL_INNER_W);
+                ui.set_max_width(MODAL_INNER_W);
+
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text("Settings", 17.0, theme::TEXT_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::modal_close_button(ui, !self.settings_modal.busy)
+                            .on_hover_text("Close")
+                            .clicked()
+                        {
+                            cancel_now = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_modal_scroll")
+                    .max_height(max_scroll_h)
+                    .show(ui, |ui| {
+                        let content_w = ui.available_width();
+                        let full_input_w = (content_w - 16.0).max(160.0);
+                        let toggle_w = 56.0;
+                        let spacing = ui.spacing().item_spacing.x;
+                        let pass_input_w = (content_w - toggle_w - spacing - 16.0).max(120.0);
+
+                        ui.add_enabled_ui(!self.settings_modal.busy, |ui| {
+                            // Account section
+                            ui.label(theme::bold_text("ACCOUNT", 10.5, theme::TEXT_SECONDARY));
+                            ui.add_space(4.0);
+
+                            ui.label(
+                                RichText::new("KovaaKs Username")
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(12.0),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_modal.username)
+                                    .desired_width(full_input_w)
+                                    .margin(Margin::symmetric(8, 6)),
+                            );
+                            ui.add_space(8.0);
+
+                            ui.label(
+                                RichText::new("KovaaKs Password")
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(12.0),
+                            );
+                            ui.add_space(2.0);
+                            let placeholder = if has_saved_pw && same_user {
+                                "Leave blank to keep current password"
+                            } else {
+                                "Enter password"
+                            };
+                            ui.horizontal(|ui| {
+                                let pw_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.settings_modal.password)
+                                        .password(!self.settings_modal.show_password)
+                                        .hint_text(placeholder)
+                                        .desired_width(pass_input_w)
+                                        .margin(Margin::symmetric(8, 6)),
+                                );
+                                let eye = if self.settings_modal.show_password {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                };
+                                if ui
+                                    .add_sized(
+                                        Vec2::new(toggle_w, pw_resp.rect.height().max(28.0)),
+                                        egui::Button::new(
+                                            RichText::new(eye)
+                                                .color(theme::TEXT_PRIMARY)
+                                                .size(12.0),
+                                        )
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                                        .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.settings_modal.show_password =
+                                        !self.settings_modal.show_password;
+                                }
+                            });
+                            ui.add_space(6.0);
+
+                            let msg_color = if self
+                                .settings_modal
+                                .message
+                                .contains("saved securely")
+                            {
+                                theme::AUTOPLAY_GREEN
+                            } else if self.cred_warning {
+                                theme::ORANGE
+                            } else {
+                                theme::TEXT_SECONDARY
+                            };
+
+                            if self.settings_modal.message.len() <= 48 {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(content_w, 28.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        if !self.settings_modal.message.is_empty() {
+                                            ui.label(
+                                                RichText::new(&self.settings_modal.message)
+                                                    .color(msg_color)
+                                                    .size(11.5),
+                                            );
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let forget_btn = theme::secondary_button(
+                                                ui,
+                                                "Forget saved password",
+                                                same_user && !self.settings_modal.busy,
+                                            );
+                                            if !same_user {
+                                                forget_btn.clone().on_disabled_hover_text(
+                                                    "Save account changes before forgetting the password",
+                                                );
+                                            }
+                                            if forget_btn.clicked() {
+                                                forget_now = true;
+                                            }
+                                        });
+                                    },
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(&self.settings_modal.message)
+                                        .color(msg_color)
+                                        .size(11.5),
+                                );
+                                ui.add_space(4.0);
+                                let forget_btn = theme::secondary_button(
+                                    ui,
+                                    "Forget saved password",
+                                    same_user && !self.settings_modal.busy,
+                                );
+                                if !same_user {
+                                    forget_btn.clone().on_disabled_hover_text(
+                                        "Save account changes before forgetting the password",
+                                    );
+                                }
+                                if forget_btn.clicked() {
+                                    forget_now = true;
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // Data & Refresh section
+                            ui.label(theme::bold_text(
+                                "DATA & REFRESH",
+                                10.5,
+                                theme::TEXT_SECONDARY,
+                            ));
+                            ui.add_space(4.0);
+
+                            ui.label(
+                                RichText::new("Stats Folder")
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(12.0),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.settings_modal.stats_dir)
+                                    .desired_width(full_input_w)
+                                    .margin(Margin::symmetric(8, 6)),
+                            );
+                            ui.add_space(8.0);
+
+                            let col_gap = 12.0;
+                            let half_col_w = ((content_w - col_gap) * 0.5).max(120.0);
+                            let half_input_w = (half_col_w - 16.0).max(80.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                ui.vertical(|ui| {
+                                    ui.set_width(half_col_w);
+                                    ui.label(
+                                        RichText::new("Min Entries for Fetching")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings_modal.min_entries,
+                                        )
+                                        .desired_width(half_input_w)
+                                        .margin(Margin::symmetric(8, 6)),
+                                    );
+                                });
+                                ui.vertical(|ui| {
+                                    ui.set_width(half_col_w);
+                                    ui.label(
+                                        RichText::new("Refresh Interval (hours)")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings_modal.refresh_interval,
+                                        )
+                                        .desired_width(half_input_w)
+                                        .margin(Margin::symmetric(8, 6)),
+                                    );
+                                });
+                            });
+                            ui.add_space(8.0);
+
+                            theme::styled_checkbox(
+                                ui,
+                                &mut self.settings_modal.auto_refresh,
+                                "Auto Refresh",
+                            );
+                            ui.add_space(4.0);
+                            theme::styled_checkbox(
+                                ui,
+                                &mut self.settings_modal.auto_refresh_github_only,
+                                "Wait for scenario data update",
+                            );
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // Display section
+                            ui.label(theme::bold_text("DISPLAY", 10.5, theme::TEXT_SECONDARY));
+                            ui.add_space(4.0);
+
+                            theme::styled_checkbox(
+                                ui,
+                                &mut self.settings_modal.always_show_total_points,
+                                "Always display total points",
+                            );
+                            ui.add_space(4.0);
+                            theme::styled_checkbox(
+                                ui,
+                                &mut self.settings_modal.auto_fit_columns,
+                                "Auto fit columns to window (disables resizing)",
+                            );
+                        });
+                    });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::action_button(
+                            ui,
+                            "Save",
+                            theme::PRIMARY_RED,
+                            !self.settings_modal.busy,
+                        )
+                        .clicked()
+                        {
+                            save_now = true;
+                        }
+                        if theme::secondary_button(ui, "Cancel", !self.settings_modal.busy)
+                            .clicked()
+                        {
+                            cancel_now = true;
+                        }
+                    });
+                });
+            });
+
+        if cancel_now {
+            self.settings_modal.open = false;
+            self.settings_modal.password.clear();
+            return;
+        }
+
+        if forget_now && !self.settings_modal.busy {
+            if self.fetch_in_progress {
+                self.settings_modal.message =
+                    "Wait for the current fetch to finish before forgetting credentials."
+                        .to_string();
+                return;
+            }
+            self.settings_modal.busy = true;
+            self.settings_modal.message = "Removing password...".to_string();
+            self.credential_generation += 1;
+            self.jwt_token = None;
+            self.password.clear();
+            self.legacy_migration_pending = false;
+            self.sync_shared_auth();
+            spawn_forget_credentials(
+                self.config.clone(),
+                self.config_path.clone(),
+                self.config.username.trim().to_string(),
+                self.credential_generation,
+                self.notifier.clone(),
+            );
+            return;
+        }
+
+        if save_now && !self.settings_modal.busy {
+            let username = self.settings_modal.username.trim().to_string();
+            let password = self.settings_modal.password.clone();
+            let changed_account = username != self.config.username.trim();
+            if !password.is_empty() && username.is_empty() {
+                self.settings_modal.message =
+                    "Enter a username for this password.".to_string();
+                return;
+            }
+            if (changed_account || !password.is_empty()) && self.fetch_in_progress {
+                self.settings_modal.message =
+                    "Wait for the current fetch to finish before changing credentials.".to_string();
+                return;
+            }
+            if changed_account && self.legacy_migration_pending {
+                self.settings_modal.message =
+                    "Save or forget the current password before changing accounts.".to_string();
+                return;
+            }
+
+            let old_stats_dir = self.config.effective_stats_dir();
+            let min_entries = self
+                .settings_modal
+                .min_entries
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(self.config.min_entries);
+            let refresh_interval = self
+                .settings_modal
+                .refresh_interval
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(2)
+                .max(1);
+
+            let mut next_cfg = self.config.clone();
+            next_cfg.username = username;
+            next_cfg.stats_dir = self.settings_modal.stats_dir.trim().to_string();
+            next_cfg.min_entries = min_entries;
+            next_cfg.auto_refresh = self.settings_modal.auto_refresh;
+            next_cfg.auto_refresh_github_only = self.settings_modal.auto_refresh_github_only;
+            next_cfg.refresh_interval = refresh_interval;
+            next_cfg.always_show_total_points = self.settings_modal.always_show_total_points;
+            next_cfg.auto_fit_columns = self.settings_modal.auto_fit_columns;
+
+            let stats_dir_changed = next_cfg.effective_stats_dir() != old_stats_dir;
+            self.config = next_cfg.clone();
+
+            if stats_dir_changed {
+                let _ = self.db.clear_local_stats_cache();
+                self.local_stats.clear();
+                self.start_file_watcher();
+            }
+
+            if changed_account || !password.is_empty() {
+                self.credential_generation += 1;
+                self.jwt_token = None;
+            }
+            self.sync_shared_auth();
+
+            self.settings_modal.busy = true;
+            self.settings_modal.message = "Saving settings...".to_string();
+            spawn_save_credentials_and_settings(
+                next_cfg,
+                self.config_path.clone(),
+                password,
+                changed_account,
+                self.credential_generation,
+                self.legacy_migration_pending,
+                false,
+                self.notifier.clone(),
+            );
+        }
+    }
+}
+
+impl eframe::App for KovaaksApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+
+        // Top header bar (no stray panel separator line above the rounded card)
+        egui::TopBottomPanel::top("header_panel")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 10,
+                bottom: 6,
+            }))
+            .show(ctx, |ui| {
+                self.render_header(ui);
+            });
+
+        // Bottom status, progress bar, collapsible logs, and action buttons
+        egui::TopBottomPanel::bottom("footer_panel")
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 8,
+                bottom: 10,
+            }))
+            .show(ctx, |ui| {
+                self.render_status_and_logs(ui);
+            });
+
+        // Main surface card containing search/stats, filter bar, and virtualized table
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 0,
+                bottom: 0,
+            }))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::SURFACE_COLOR)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 10,
+                        top: 10,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        // Fill full CentralPanel height even when 0 rows or a few filtered rows show.
+                        ui.set_min_size(ui.available_size());
+                        self.render_top_and_filter_bars(ui);
+                        ui.add_space(8.0);
+                        self.render_table(ui);
+                        if self.filtered_indices.is_empty() && self.startup_done {
+                            ui.add_space(24.0);
+                            ui.vertical_centered(|ui| {
+                                let hint = if self.scenarios.is_empty() {
+                                    "No cached scenarios yet - click Refresh to download scenario data."
+                                } else {
+                                    "No scenarios match the current filter."
+                                };
+                                ui.label(
+                                    RichText::new(hint)
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(13.0),
+                                );
+                            });
+                        }
+                    });
+            });
+
+        self.render_login_modal(ctx);
+        self.render_settings_modal(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.fetch_cancel.store(true, Ordering::Relaxed);
+        self.watcher_stop.store(true, Ordering::Relaxed);
+        if self.pending_width_save_at.is_some() {
+            self.pending_width_save_at = None;
+            self.persist_config();
+        }
+    }
+}

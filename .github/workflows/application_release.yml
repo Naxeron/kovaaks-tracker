@@ -12,28 +12,53 @@ jobs:
   build:
     # The rolling scenario dataset has its own independent publishing workflow.
     if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name != 'scenario-data'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: kovaaks-tracker-linux-x86_64
+            binary_name: kovaaks-tracker
+            archive_name: kovaaks-tracker-linux-x86_64.tar.gz
+          - os: windows-latest
+            artifact_name: kovaaks-tracker-windows-x86_64
+            binary_name: kovaaks-tracker.exe
+            archive_name: kovaaks-tracker-windows-x86_64.zip
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.10'
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Install test dependencies
-        run: python -m pip install -r requirements/dev.txt
-      - name: Check JavaScript syntax
-        run: node --check kovaaks/web/script.js
-      - name: Run headless regression tests
-        run: python -m pytest -q
-      - name: Build runtime ZIP
-        run: python scripts/build_distribution.py
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y
+          libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev pkg-config
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test --locked
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist/kovaaks-tracker
+          cp target/release/kovaaks-tracker dist/kovaaks-tracker/
+          cp docs/INSTALL.md dist/kovaaks-tracker/README.md
+          cp LICENSE dist/kovaaks-tracker/LICENSE
+          tar -czf "dist/${{ matrix.archive_name }}" -C dist kovaaks-tracker
+      - name: Package Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/kovaaks-tracker | Out-Null
+          Copy-Item target/release/kovaaks-tracker.exe dist/kovaaks-tracker/
+          Copy-Item docs/INSTALL.md dist/kovaaks-tracker/README.md
+          Copy-Item LICENSE dist/kovaaks-tracker/LICENSE
+          Compress-Archive -Path dist/kovaaks-tracker -DestinationPath "dist/${{ matrix.archive_name }}" -Force
       - uses: actions/upload-artifact@v7
         with:
-          name: kovaaks-tracker
-          path: dist/kovaaks-tracker.zip
+          name: ${{ matrix.artifact_name }}
+          path: dist/${{ matrix.archive_name }}
           if-no-files-found: error
 
   publish:
@@ -45,10 +70,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: kovaaks-tracker
           path: dist
-      - name: Attach runtime ZIP to the application release
+          merge-multiple: true
+      - name: Attach release archives to GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/kovaaks-tracker.zip --repo "$GITHUB_REPOSITORY" --clobber
+        run: >-
+          gh release upload "$RELEASE_TAG"
+          dist/kovaaks-tracker-linux-x86_64.tar.gz
+          dist/kovaaks-tracker-windows-x86_64.zip
+          --repo "$GITHUB_REPOSITORY" --clobber
