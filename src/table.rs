@@ -174,12 +174,12 @@ pub fn build_table_rows_with_profile(
                 stats.projected_gain += gain;
                 stats.scenarios_expected_gains.push(gain);
                 stats.candidate_sum_entries += sc.entries;
-                stats.candidate_sum_current_pts += sc.entries - u.rank;
+                stats.candidate_sum_current_pts += (sc.entries - u.rank + 1).max(0);
             }
         } else if sc.entries > 0 {
-            stats.potential_points += sc.entries - 1;
+            stats.potential_points += sc.entries;
             if !breakdown.is_unsynced_played {
-                let gain = sc.entries - expected_rank;
+                let gain = sc.entries - expected_rank + 1;
                 if gain > 0 {
                     stats.projected_gain += gain;
                     stats.scenarios_expected_gains.push(gain);
@@ -366,10 +366,12 @@ pub fn compute_filtered_point_totals(
     for &idx in filtered_indices {
         let row = &all_rows[idx];
         if let Some(rank) = row.my_rank {
-            pts += row.entries - rank;
+            if row.entries >= 1 && rank >= 1 && rank <= row.entries {
+                pts += row.entries - rank + 1;
+            }
             pot += (rank - 1).max(0);
         } else if row.entries > 0 {
-            pot += row.entries - 1;
+            pot += row.entries;
         }
     }
     (pts, pot)

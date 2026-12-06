@@ -155,7 +155,8 @@ impl CacheDb {
 
             CREATE TABLE IF NOT EXISTS user_played_lids (
                 lid TEXT PRIMARY KEY,
-                last_score TEXT NOT NULL
+                last_score TEXT NOT NULL,
+                verified_score TEXT
             );
 
             CREATE TABLE IF NOT EXISTS history_timelines (
@@ -246,6 +247,25 @@ impl CacheDb {
             "#,
         )?;
         Self::ensure_local_stats_columns(&conn)?;
+        Self::ensure_user_played_columns(&conn)?;
+        Ok(())
+    }
+
+    fn ensure_user_played_columns(conn: &Connection) -> rusqlite::Result<()> {
+        let mut existing = HashSet::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(user_played_lids)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for r in rows {
+                existing.insert(r?);
+            }
+        }
+        if !existing.contains("verified_score") {
+            conn.execute(
+                "ALTER TABLE user_played_lids ADD COLUMN verified_score TEXT",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -311,7 +331,7 @@ impl CacheDb {
 
     pub fn compute_global_points_on_conn(conn: &Connection) -> rusqlite::Result<i64> {
         let sum: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(s.entries - sc.user_rank), 0)
+            "SELECT COALESCE(SUM(s.entries - sc.user_rank + 1), 0)
              FROM scenarios s
              JOIN scores sc ON s.lid = sc.lid
              WHERE sc.user_rank IS NOT NULL
@@ -524,10 +544,13 @@ impl CacheDb {
         Ok(out)
     }
 
-    /// Clear all `score_checks` rows (e.g. when forcing a clean resweep).
+    /// Clear all `score_checks` rows and verified `total-play` flags (e.g. for a clean resweep).
     pub fn clear_score_checks(&self) -> rusqlite::Result<()> {
-        let conn = self.connect()?;
-        conn.execute("DELETE FROM score_checks", [])?;
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM score_checks", [])?;
+        tx.execute("UPDATE user_played_lids SET verified_score = NULL", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -552,7 +575,37 @@ impl CacheDb {
         Ok((total, out))
     }
 
-    /// Atomically replace cached `/user/scenario/total-play` discovery results.
+    /// Load `/user/scenario/total-play` rows not yet verified against a live `/leaderboard/scores/friends` check.
+    ///
+    /// Rows whose `verified_score` already matches `last_score` (including wiped leaderboards where
+    /// `/friends` confirmed no active user score) are excluded so they neither loop in Tier 0 nor
+    /// stay permanently flagged as unsynced in Potential scoring.
+    pub fn load_unverified_user_played_lids(&self) -> rusqlite::Result<HashMap<String, String>> {
+        let conn = self.connect()?;
+        let mut stmt =
+            conn.prepare("SELECT lid, last_score, verified_score FROM user_played_lids")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (lid, last_score, verified_score) = r?;
+            let is_verified = verified_score
+                .as_deref()
+                .is_some_and(|v| scores_str_equivalent(v, &last_score));
+            if !is_verified {
+                out.insert(lid, last_score);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Atomically replace cached `/user/scenario/total-play` discovery results while preserving
+    /// `verified_score` for unchanged scores (preventing wiped leaderboards from re-triggering Tier 0).
     pub fn replace_user_played_lids(
         &self,
         total: Option<usize>,
@@ -560,13 +613,30 @@ impl CacheDb {
     ) -> rusqlite::Result<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
+        let mut prev_verified: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT lid, verified_score FROM user_played_lids WHERE verified_score IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (lid, v) = r?;
+                prev_verified.insert(lid, v);
+            }
+        }
         tx.execute("DELETE FROM user_played_lids", [])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT OR REPLACE INTO user_played_lids(lid, last_score) VALUES (?1, ?2)",
+                "INSERT OR REPLACE INTO user_played_lids(lid, last_score, verified_score)
+                 VALUES (?1, ?2, ?3)",
             )?;
             for (lid, score) in items {
-                stmt.execute(params![lid, score])?;
+                let verified = prev_verified
+                    .get(lid)
+                    .filter(|prev| scores_str_equivalent(prev, score))
+                    .map(|_| score.as_str());
+                stmt.execute(params![lid, score, verified])?;
             }
         }
         if let Some(t) = total {
@@ -637,6 +707,9 @@ impl CacheDb {
                     checked_entries = excluded.checked_entries,
                     has_scores = excluded.has_scores",
             )?;
+            let mut mark_tp_verified = tx.prepare(
+                "UPDATE user_played_lids SET verified_score = last_score WHERE lid = ?1",
+            )?;
             for (lid, entries, user, friends, checked_at) in batch {
                 if let Some(u) = user.as_ref()
                     && *entries >= 1
@@ -683,11 +756,11 @@ impl CacheDb {
                     if is_local_run || rank_or_score_changed || newly_played_after_empty {
                         let climb_points_delta = match old_rank {
                             Some(prev_r) => prev_r - u.rank,
-                            None => (*entries - u.rank).max(0),
+                            None => (*entries - u.rank + 1).max(0),
                         };
-                        let new_pts = (*entries - u.rank).max(0);
+                        let new_pts = (*entries - u.rank + 1).max(0);
                         let old_pts = match old_rank {
-                            Some(prev_r) => (old_entries.unwrap_or(*entries) - prev_r).max(0),
+                            Some(prev_r) => (old_entries.unwrap_or(*entries) - prev_r + 1).max(0),
                             None => 0,
                         };
                         let net_points_delta = new_pts - old_pts;
@@ -736,6 +809,7 @@ impl CacheDb {
                     entries,
                     i64::from(has_scores),
                 ])?;
+                mark_tp_verified.execute([lid])?;
             }
         }
         tx.commit()?;

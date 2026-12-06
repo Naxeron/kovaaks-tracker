@@ -74,6 +74,8 @@ directly into SQLite (`data/cache.sqlite`) without holding the full uncompressed
 
 The scheduled `.github/workflows/fetch_scenarios.yml` workflow refreshes those two assets in place every 2 hours using a 3-stage sharded pipeline (`discover` -> 8 parallel `count-shard` matrix runners -> `merge` + `publish`) so full 50k+ accurate count refreshes complete in ~1 hour well inside GitHub Actions' 6-hour job limit.
 
+For empirically verified details on KovaaK's cross-endpoint entry-count discrepancies, the Global Leaderboard points formula (`total - rank + 1`), batch snapshot lag, and `/user/scenario/total-play` quirks, see [docs/KOVAAKS_API_QUIRKS.md](KOVAAKS_API_QUIRKS.md).
+
 To generate datasets locally while preserving prior published history:
 
 ```bash

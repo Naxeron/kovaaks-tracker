@@ -166,8 +166,8 @@ pub fn refresh_local_stats_in_db(
 }
 
 fn load_user_played_lid_set(db: &CacheDb) -> HashSet<String> {
-    db.load_user_played_lids()
-        .map(|(_, map)| map.into_keys().collect())
+    db.load_unverified_user_played_lids()
+        .map(|map| map.into_keys().collect())
         .unwrap_or_default()
 }
 
@@ -820,6 +820,34 @@ fn acquire_jwt_token(
     Ok(Some(tok))
 }
 
+/// Parse an HTTP `Last-Modified` header (RFC 2822, e.g. `"Sun, 06 Dec 2026 19:32:31 GMT"`)
+/// into a naive UTC timestamp.
+pub fn parse_http_last_modified(raw: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::DateTime::parse_from_rfc2822(raw.trim())
+        .ok()
+        .map(|dt| dt.naive_utc())
+}
+
+/// Decide whether local `record_history_points` should run after dataset sync, and at which
+/// timestamp: `Some(None)` records at current UTC time (live API fallback), `Some(Some(dt))`
+/// records at `scenarios.json.gz`'s `Last-Modified` (if history did not update), and `None`
+/// skips local recording to avoid stamping fresh timestamps onto unchanged/stale counts (`304`)
+/// or duplicating already-merged GitHub history.
+pub fn decide_local_history_record_time(
+    scenarios_updated: bool,
+    history_updated: bool,
+    used_api_fallback: bool,
+    scenarios_last_modified: Option<&str>,
+) -> Option<Option<chrono::NaiveDateTime>> {
+    if used_api_fallback {
+        Some(None)
+    } else if scenarios_updated && !history_updated {
+        Some(scenarios_last_modified.and_then(parse_http_last_modified))
+    } else {
+        None
+    }
+}
+
 /// Full background refresh worker: GitHub scenarios + history (or API fallback), optional
 /// `auto_refresh_github_only` skip, coordinated login, fast `total-play` discovery pass,
 /// prioritized resumable score fetching, and dedicated persistent-connection SQLite writer.
@@ -880,6 +908,7 @@ pub fn spawn_fetch_all(
                 notifier.progress(0.01, 1.0, false);
                 let mut have_scenarios = false;
                 let mut scenarios_updated = false;
+                let mut scenarios_last_modified: Option<String> = None;
                 match download_scenarios_to_db(
                     client,
                     &db,
@@ -897,6 +926,7 @@ pub fn spawn_fetch_all(
                     }) => {
                         have_scenarios = count > 0;
                         scenarios_updated = true;
+                        scenarios_last_modified = last_modified.clone();
                         if let Some(ref e) = etag {
                             let _ = db.set_meta("etag:scenarios.json.gz", e);
                             updated_etags.insert("scenarios.json.gz".to_string(), e.clone());
@@ -977,6 +1007,7 @@ pub fn spawn_fetch_all(
                 }
 
                 // 3. API fallback if GitHub scenarios failed and cache is empty.
+                let mut used_api_fallback = false;
                 if !have_scenarios {
                     if is_cancelled(&cancel) {
                         return Err(ApiError::Cancelled);
@@ -1002,6 +1033,7 @@ pub fn spawn_fetch_all(
                         ));
                     }
                     db.replace_scenarios(&fallback)?;
+                    used_api_fallback = true;
                 }
 
                 let (username, has_password) = {
@@ -1018,12 +1050,21 @@ pub fn spawn_fetch_all(
                     log::info!("Account changed to '{username}'; cleared cached score checks.");
                 }
 
-                // 4. Record current hourly history points (skips recomputation if unchanged).
+                // 4. Record local hourly history points only when live API fallback ran or
+                // scenarios.json.gz updated without a companion history update (using Last-Modified).
+                // Never stamp wall-clock time onto stale 304 counts.
                 let (filtered, cached_scores) =
                     db.load_filtered_scenarios_and_scores(config.min_entries)?;
-                let history_inputs: Vec<(String, i64)> =
-                    filtered.iter().map(|s| (s.lid.clone(), s.entries)).collect();
-                let _ = db.record_history_points(&history_inputs, None);
+                if let Some(record_ts) = decide_local_history_record_time(
+                    scenarios_updated,
+                    history_updated,
+                    used_api_fallback,
+                    scenarios_last_modified.as_deref(),
+                ) {
+                    let history_inputs: Vec<(String, i64)> =
+                        filtered.iter().map(|s| (s.lid.clone(), s.entries)).collect();
+                    let _ = db.record_history_points(&history_inputs, record_ts);
+                }
                 let total_matching = filtered.len();
                 notifier.progress(0.18, 1.0, false);
 
@@ -1071,14 +1112,17 @@ pub fn spawn_fetch_all(
                 // 6. Lightweight `/user/scenario/total-play` discovery pass (for queue priority
                 // and PB change detection ONLY — authoritative ranks always come from
                 // `/leaderboard/scores/friends`).
-                let (cached_total_play, mut discovered_played) =
+                let (cached_total_play, all_discovered_played) =
                     db.load_user_played_lids().unwrap_or_default();
                 let live_total = kovaaks_get_user_played_total(client, &username, &cancel)?;
                 let need_discovery = match (live_total, cached_total_play) {
-                    (Some(live), Some(prev)) => live != prev || (live > 0 && discovered_played.is_empty()),
+                    (Some(live), Some(prev)) => {
+                        live != prev || (live > 0 && all_discovered_played.is_empty())
+                    }
                     (Some(live), None) => live > 0,
                     (None, _) => false,
                 };
+                drop(all_discovered_played);
                 if need_discovery {
                     notifier.status("Discovering played scenarios...");
                     if let Some((new_total, items)) =
@@ -1097,13 +1141,13 @@ pub fn spawn_fetch_all(
                     {
                         let save_total = (new_total > 0).then_some(new_total);
                         let _ = db.replace_user_played_lids(save_total, &items);
-                        discovered_played = items.into_iter().collect();
                         log::info!(
                             "Discovered {} played scenarios via total-play (total={new_total})",
-                            discovered_played.len()
+                            items.len()
                         );
                     }
                 }
+                let discovered_played = db.load_unverified_user_played_lids().unwrap_or_default();
                 notifier.progress(0.25, 1.0, false);
 
                 if is_cancelled(&cancel) {

@@ -877,6 +877,7 @@ impl KovaaksApp {
                     global_points,
                 } => {
                     for (lid, rec) in updates {
+                        self.user_played_lids.remove(&lid);
                         match rec {
                             Some(r) => {
                                 self.scores.insert(lid, r);

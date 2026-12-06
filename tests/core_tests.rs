@@ -47,8 +47,8 @@ use kovaaks_tracker::table::{
 };
 use kovaaks_tracker::worker::{
     EMPTY_UNCHANGED_TTL_SECS, FetchMode, PLAYED_UNCHANGED_TTL_SECS, UiNotifier, WorkerEvent,
-    fetch_tier_label, filter_startup_pending_stats_files, plan_score_fetch_queue,
-    scores_equivalent, spawn_profile_watcher,
+    decide_local_history_record_time, fetch_tier_label, filter_startup_pending_stats_files,
+    parse_http_last_modified, plan_score_fetch_queue, scores_equivalent, spawn_profile_watcher,
 };
 
 // ---------------------------------------------------------------------------
@@ -76,13 +76,14 @@ fn test_rank_percentile_and_global_points() {
     assert!((pct - 90.0).abs() < 1e-9);
 
     let pts = calculate_global_points([
-        ("1", 1000, Some(100)), // 900
+        ("1", 1000, Some(100)), // 1000 - 100 + 1 = 901
         ("1", 1000, Some(100)), // duplicate ignored
         ("2", 500, Some(501)),  // invalid rank ignored
         ("3", 500, None),       // unplayed ignored
-        ("4", 200, Some(1)),    // 199
+        ("4", 200, Some(1)),    // 200 - 1 + 1 = 200
+        ("5", 12166, Some(12166)), // last place = 1 point
     ]);
-    assert_eq!(pts, 1099);
+    assert_eq!(pts, 901 + 200 + 1);
 }
 
 #[test]
@@ -450,7 +451,10 @@ fn test_streaming_scenarios_and_history_into_sqlite() {
     .unwrap();
 
     // Global points must include lid 200 even though min_entries=1000 hides it from the table!
-    assert_eq!(db.compute_global_points().unwrap(), (50000 - 500) + (50 - 5));
+    assert_eq!(
+        db.compute_global_points().unwrap(),
+        (50000 - 500 + 1) + (50 - 5 + 1)
+    );
 
     let (filtered, scores) = db.load_filtered_scenarios_and_scores(1000).unwrap();
     assert_eq!(filtered.len(), 1);
@@ -607,8 +611,8 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
 
     // Filtered point totals & next rank breakdown.
     let (pts, pot) = compute_filtered_point_totals(&rows, &visible);
-    assert_eq!(pts, 9000);
-    assert_eq!(pot, 999 + 4999);
+    assert_eq!(pts, 9001);
+    assert_eq!(pot, 999 + 5000);
 
     let breakdown = compute_next_rank_breakdown(&stats, Some(10_500.0));
     assert_eq!(breakdown.live_gap, "+1,500");
@@ -925,7 +929,7 @@ fn test_score_checks_user_played_and_account_switch_reset() {
         ],
     )
     .unwrap();
-    assert_eq!(CacheDb::compute_global_points_on_conn(&conn).unwrap(), 900);
+    assert_eq!(CacheDb::compute_global_points_on_conn(&conn).unwrap(), 901);
     drop(conn);
 
     // Played scenario is in `scores` AND `score_checks`; empty scenario is deleted from `scores`
@@ -1659,12 +1663,12 @@ fn test_score_events_logging_for_local_runs_and_refresh_deltas() {
     let events = db.load_recent_score_events(10).unwrap();
     assert_eq!(events.len(), 2);
 
-    // Newest first: first score on "New Map"
+    // Newest first: first score on "New Map" (5,000 - 500 + 1 = 4,501)
     assert_eq!(events[0].lid, "20");
     assert_eq!(events[0].trigger, "refresh");
     assert_eq!(events[0].rank_before, None);
     assert_eq!(events[0].rank_after, 500);
-    assert_eq!(events[0].climb_points_delta, 4_500);
+    assert_eq!(events[0].climb_points_delta, 4_501);
 
     // Second newest: local_run on "beanTS" separates climb (+3,500) from net (+3,700 incl. 200 entry drift)
     assert_eq!(events[1].lid, "10");
@@ -1870,5 +1874,164 @@ fn test_column_picker_headless_rendering_and_interactions() {
     assert_eq!(
         click_picker(&vis, entry_count_pos),
         Some(ColumnMenuAction::Toggle("Entry Count".to_string()))
+    );
+}
+
+#[test]
+fn test_wiped_total_play_scenarios_verified_and_not_looping_tier0() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_tp.sqlite");
+
+    // Seed a legacy DB whose `user_played_lids` table predates `verified_score`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user_played_lids (
+                lid TEXT PRIMARY KEY,
+                last_score TEXT NOT NULL
+            );
+            INSERT INTO user_played_lids(lid, last_score) VALUES ('94344', '113');",
+        )
+        .unwrap();
+    }
+
+    let db = CacheDb::open_at(&db_path).unwrap();
+    db.replace_scenarios(&[
+        ("94344".to_string(), "cA y-axis flick".to_string(), 364, Some("Clicking".to_string())),
+        ("100".to_string(), "Unsynced New Map".to_string(), 5_000, Some("Clicking".to_string())),
+    ])
+    .unwrap();
+
+    // Before live /friends verification, legacy row is unverified -> enters Tier 0 and Potential guard.
+    let unverified_before = db.load_unverified_user_played_lids().unwrap();
+    assert_eq!(unverified_before.get("94344").map(String::as_str), Some("113"));
+
+    let (scenarios, scores_before) = db.load_filtered_scenarios_and_scores(0).unwrap();
+    let checks_before = db.load_score_checks().unwrap();
+    let (q_before, _) = plan_score_fetch_queue(
+        &scenarios,
+        &scores_before,
+        &checks_before,
+        &HashMap::new(),
+        &unverified_before,
+        FetchMode::Startup,
+        1_700_000_000,
+    );
+    let wiped_before = q_before.iter().find(|t| t.lid == "94344").unwrap();
+    assert_eq!(wiped_before.tier, 0);
+
+    let model = PotentialModel::fit(&scenarios, &scores_before, PotentialProfile::default());
+    let guard_before: HashSet<String> = unverified_before.keys().cloned().collect();
+    let bd_before = model.evaluate_scenario(&scenarios[1], None, None, &guard_before);
+    assert!(bd_before.is_unsynced_played);
+
+    // Live /friends check confirms user is absent (leaderboard wiped), while a friend is present.
+    db.upsert_scores_and_checks_batch(&[(
+        "94344".to_string(),
+        364,
+        None,
+        vec![FriendScore {
+            friend: "Rival".to_string(),
+            rank: 50,
+            score: "120".to_string(),
+            date: "2026-10-01".to_string(),
+        }],
+        1_700_000_010,
+    )])
+    .unwrap();
+
+    // Now 94344 is verified for score "113": excluded from unverified set, skipped on Startup, and
+    // no longer falsely frozen as "Played (rank not synced yet)".
+    let unverified_after = db.load_unverified_user_played_lids().unwrap();
+    assert!(!unverified_after.contains_key("94344"));
+
+    let (_, scores_after) = db.load_filtered_scenarios_and_scores(0).unwrap();
+    let checks_after = db.load_score_checks().unwrap();
+    let (q_after, skipped_after) = plan_score_fetch_queue(
+        &scenarios,
+        &scores_after,
+        &checks_after,
+        &HashMap::new(),
+        &unverified_after,
+        FetchMode::Startup,
+        1_700_000_100,
+    );
+    assert_eq!(skipped_after, 1);
+    assert!(!q_after.iter().any(|t| t.lid == "94344"));
+
+    let guard_after: HashSet<String> = unverified_after.keys().cloned().collect();
+    let bd_after = model.evaluate_scenario(
+        &scenarios[1],
+        scores_after.get("94344"),
+        None,
+        &guard_after,
+    );
+    assert!(!bd_after.is_unsynced_played);
+    assert!(bd_after.final_potential > 0);
+
+    // Subsequent total-play re-discovery with equivalent score ("113.0") preserves verified state,
+    // while a newly discovered scenario ("100") enters unverified.
+    db.replace_user_played_lids(
+        Some(2),
+        &[
+            ("94344".to_string(), "113.0".to_string()),
+            ("100".to_string(), "99".to_string()),
+        ],
+    )
+    .unwrap();
+    let unverified_redisc = db.load_unverified_user_played_lids().unwrap();
+    assert!(!unverified_redisc.contains_key("94344"));
+    assert_eq!(unverified_redisc.get("100").map(String::as_str), Some("99"));
+
+    // If the user later sets a higher score ("125") on the wiped scenario, it re-enters Tier 0.
+    db.replace_user_played_lids(Some(2), &[("94344".to_string(), "125".to_string())])
+        .unwrap();
+    let unverified_new_pb = db.load_unverified_user_played_lids().unwrap();
+    assert_eq!(unverified_new_pb.get("94344").map(String::as_str), Some("125"));
+
+    // Re-verify and confirm `clear_score_checks` resets verified_score too.
+    db.upsert_scores_and_checks_batch(&[("94344".to_string(), 364, None, vec![], 1_700_000_200)])
+        .unwrap();
+    assert!(db.load_unverified_user_played_lids().unwrap().is_empty());
+    db.clear_score_checks().unwrap();
+    assert!(db.load_unverified_user_played_lids().unwrap().contains_key("94344"));
+}
+
+#[test]
+fn test_decide_local_history_record_time_prevents_304_stale_stamping() {
+    let lm = "Sun, 06 Dec 2026 19:32:31 GMT";
+    let expected_dt =
+        NaiveDateTime::parse_from_str("2026-12-06T19:32:31", "%Y-%m-%dT%H:%M:%S").unwrap();
+    assert_eq!(parse_http_last_modified(lm), Some(expected_dt));
+    assert_eq!(parse_http_last_modified("not-a-date"), None);
+
+    // 304 Not Modified on both datasets -> skip local recording (never stamp now onto stale counts).
+    assert_eq!(
+        decide_local_history_record_time(false, false, false, Some(lm)),
+        None
+    );
+    // Both GitHub scenarios and history updated -> skip (history already merged exact server timestamp).
+    assert_eq!(
+        decide_local_history_record_time(true, true, false, Some(lm)),
+        None
+    );
+    // Only history updated -> skip.
+    assert_eq!(
+        decide_local_history_record_time(false, true, false, Some(lm)),
+        None
+    );
+    // Scenarios updated but history failed/unchanged -> record at dataset's Last-Modified timestamp.
+    assert_eq!(
+        decide_local_history_record_time(true, false, false, Some(lm)),
+        Some(Some(expected_dt))
+    );
+    assert_eq!(
+        decide_local_history_record_time(true, false, false, None),
+        Some(None)
+    );
+    // Live API fallback -> record at current UTC wall clock.
+    assert_eq!(
+        decide_local_history_record_time(false, false, true, None),
+        Some(None)
     );
 }

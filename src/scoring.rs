@@ -81,7 +81,7 @@ pub fn calculate_rank_percentile(rank: i64, entries: i64) -> Option<f64> {
     Some((1.0 - (rank as f64) / (entries as f64)) * 100.0)
 }
 
-/// Sum official global points (`entries - rank`) across unique cached played scenarios.
+/// Sum official global points (`entries - rank + 1`) across unique cached played scenarios.
 pub fn calculate_global_points<'a, I>(items: I) -> i64
 where
     I: IntoIterator<Item = (&'a str, i64, Option<i64>)>,
@@ -97,7 +97,7 @@ where
             && rank >= 1
             && rank <= entries
         {
-            total += entries - rank;
+            total += entries - rank + 1;
         }
     }
     total
