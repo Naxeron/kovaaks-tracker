@@ -536,24 +536,32 @@ pub fn paint_sort_arrow(ui: &mut egui::Ui, ascending: bool, color: Color32) {
         .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// Interactive vector play triangle (`▶`) that highlights red on hover.
-pub fn play_icon_button(ui: &mut egui::Ui, size: f32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+/// Interactive vector play triangle (`▶`) with a comfortable hit target and hover pill.
+pub fn play_icon_button(ui: &mut egui::Ui, hit_size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
     let hovered = resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let painter = ui.painter();
+    if hovered {
+        let hover_fill = if resp.is_pointer_button_down_on() {
+            Color32::from_rgba_unmultiplied(242, 66, 93, 64)
+        } else {
+            Color32::from_rgba_unmultiplied(242, 66, 93, 32)
+        };
+        painter.rect_filled(rect, CornerRadius::same(4), hover_fill);
+    }
     let color = if hovered { PRIMARY_RED } else { TEXT_SECONDARY };
     let c = rect.center();
-    let scale = if hovered { 1.15 } else { 1.0 };
-    let r = size * 0.30 * scale;
+    let scale = if hovered { 1.12 } else { 1.0 };
+    let r = (hit_size * 0.21).max(4.4) * scale;
     let pts = vec![
-        Pos2::new(c.x - r * 0.65, c.y - r),
+        Pos2::new(c.x - r * 0.60, c.y - r),
         Pos2::new(c.x + r * 1.05, c.y),
-        Pos2::new(c.x - r * 0.65, c.y + r),
+        Pos2::new(c.x - r * 0.60, c.y + r),
     ];
-    ui.painter()
-        .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
     resp
 }
 

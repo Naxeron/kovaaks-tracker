@@ -1070,6 +1070,9 @@ impl KovaaksApp {
                 // (`max_rect.expand2(0.5 * item_spacing)`) from bleeding 4px outside
                 // the left table border or into the right scrollbar gutter.
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
+                // Disable ScrollArea's default 3px clip_rect_margin so scrolled rows
+                // clip cleanly at the header divider and bottom border instead of creeping past.
+                ui.visuals_mut().clip_rect_margin = 0.0;
 
                 let table_top_left = ui.cursor().min;
                 let inner_w = ui.available_width();
@@ -1127,7 +1130,7 @@ impl KovaaksApp {
                     HashMap::new()
                 };
 
-                let mut scroll_info: Option<(egui::Id, f32, f32, f32, f32)> = None;
+                let mut scroll_info: Option<(egui::Id, f32, f32, f32, f32, f32)> = None;
 
                 let mut render_table_inner = |ui: &mut egui::Ui| {
                     // Keep native wheel scrolling & scroll_to_row, but hide egui 0.31's
@@ -1186,13 +1189,11 @@ impl KovaaksApp {
                     let sort_asc = self.sort_asc;
                     let selected_name = self.selected_scenario.as_deref();
                     let show_hidden = self.filters.hidden;
-                    let num_visible = visible_cols.len();
 
                     let scroll_out = builder
                         .header(HEADER_HEIGHT, |mut header| {
                             for (pos, &col_idx) in visible_cols.iter().enumerate() {
                                 let col_name = ALL_COLUMNS[col_idx];
-                                let is_last_data = pos + 1 == num_visible && auto_fit;
                                 header.col(|ui| {
                                     let cell_rect = ui.max_rect();
                                     let is_hovered = ui.rect_contains_pointer(cell_rect);
@@ -1204,9 +1205,16 @@ impl KovaaksApp {
                                         );
                                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                     }
-                                    if !is_last_data {
+                                    // Draw on the left edge (+0.5px inside cell_rect) for pos > 0
+                                    // so clip(true) with clip_rect_margin=0 and adjacent columns
+                                    // never clip or overpaint the divider.
+                                    if pos > 0 {
+                                        let x = cell_rect.left() + 0.5;
                                         ui.painter().line_segment(
-                                            [cell_rect.right_top(), cell_rect.right_bottom()],
+                                            [
+                                                egui::pos2(x, cell_rect.top()),
+                                                egui::pos2(x, cell_rect.bottom()),
+                                            ],
                                             Stroke::new(1.0_f32, theme::GRID_LINE),
                                         );
                                     }
@@ -1287,7 +1295,17 @@ impl KovaaksApp {
                                 });
                             }
                             if !auto_fit {
-                                header.col(|_ui| {});
+                                header.col(|ui| {
+                                    let cell_rect = ui.max_rect();
+                                    let x = cell_rect.left() + 0.5;
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(x, cell_rect.top()),
+                                            egui::pos2(x, cell_rect.bottom()),
+                                        ],
+                                        Stroke::new(1.0_f32, theme::GRID_LINE),
+                                    );
+                                });
                             }
                         })
                         .body(|body| {
@@ -1299,17 +1317,24 @@ impl KovaaksApp {
                                 row.set_selected(is_selected);
 
                                 for (pos, &col_idx) in visible_cols.iter().enumerate() {
-                                    let is_last_data = pos + 1 == num_visible && auto_fit;
                                     row.col(|ui| {
                                         let cell_rect = ui.max_rect();
                                         let grid_stroke = Stroke::new(1.0_f32, theme::GRID_LINE);
+                                        let bottom_y = cell_rect.bottom() - 0.5;
                                         ui.painter().line_segment(
-                                            [cell_rect.left_bottom(), cell_rect.right_bottom()],
+                                            [
+                                                egui::pos2(cell_rect.left(), bottom_y),
+                                                egui::pos2(cell_rect.right(), bottom_y),
+                                            ],
                                             grid_stroke,
                                         );
-                                        if !is_last_data {
+                                        if pos > 0 {
+                                            let x = cell_rect.left() + 0.5;
                                             ui.painter().line_segment(
-                                                [cell_rect.right_top(), cell_rect.right_bottom()],
+                                                [
+                                                    egui::pos2(x, cell_rect.top()),
+                                                    egui::pos2(x, cell_rect.bottom()),
+                                                ],
                                                 grid_stroke,
                                             );
                                         }
@@ -1321,10 +1346,10 @@ impl KovaaksApp {
                                             theme::TEXT_PRIMARY
                                         };
 
-                                        ui.add_space(10.0);
                                         if col_idx == 0 {
+                                            ui.add_space(4.0);
                                             ui.spacing_mut().item_spacing.x = 4.0;
-                                            let play_resp = theme::play_icon_button(ui, 14.0);
+                                            let play_resp = theme::play_icon_button(ui, 24.0);
                                             if play_resp.clicked() {
                                                 play_requested = Some(rec.scenario_name.clone());
                                             }
@@ -1366,6 +1391,7 @@ impl KovaaksApp {
                                                 }
                                             });
                                         } else {
+                                            ui.add_space(10.0);
                                             let mut rt = RichText::new(cell_text)
                                                 .color(text_color)
                                                 .size(12.5);
@@ -1409,9 +1435,22 @@ impl KovaaksApp {
                                 if !auto_fit {
                                     row.col(|ui| {
                                         let cell_rect = ui.max_rect();
+                                        let grid_stroke = Stroke::new(1.0_f32, theme::GRID_LINE);
+                                        let bottom_y = cell_rect.bottom() - 0.5;
                                         ui.painter().line_segment(
-                                            [cell_rect.left_bottom(), cell_rect.right_bottom()],
-                                            Stroke::new(1.0_f32, theme::GRID_LINE),
+                                            [
+                                                egui::pos2(cell_rect.left(), bottom_y),
+                                                egui::pos2(cell_rect.right(), bottom_y),
+                                            ],
+                                            grid_stroke,
+                                        );
+                                        let x = cell_rect.left() + 0.5;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(x, cell_rect.top()),
+                                                egui::pos2(x, cell_rect.bottom()),
+                                            ],
+                                            grid_stroke,
                                         );
                                     });
                                 }
@@ -1448,6 +1487,7 @@ impl KovaaksApp {
                         scroll_out.content_size.y,
                         scroll_out.inner_rect.height(),
                         scroll_out.state.offset.y,
+                        scroll_out.inner_rect.top(),
                         scroll_out.inner_rect.bottom(),
                     ));
                 };
@@ -1461,8 +1501,10 @@ impl KovaaksApp {
                     render_table_inner(ui);
                 }
 
-                // Paint the crisp header bottom divider ON TOP of row 0's gapless stripe fill.
-                let header_bottom_y = full_header_rect.bottom();
+                // Align the header bottom divider with the exact body ScrollArea clip edge.
+                let header_bottom_y = scroll_info
+                    .map(|(_, _, _, _, body_top, _)| body_top)
+                    .unwrap_or(full_header_rect.bottom());
                 ui.painter().line_segment(
                     [
                         egui::pos2(full_header_rect.left(), header_bottom_y),
@@ -1472,7 +1514,8 @@ impl KovaaksApp {
                 );
 
                 // Paint and drive the strictly-clamped vertical scrollbar in the reserved right gutter.
-                if let Some((scroll_id, content_h, viewport_h, offset_y, body_bottom)) = scroll_info
+                if let Some((scroll_id, content_h, viewport_h, offset_y, _body_top, body_bottom)) =
+                    scroll_info
                 {
                     let gutter_rect = egui::Rect::from_min_max(
                         egui::pos2(
@@ -1605,6 +1648,7 @@ impl KovaaksApp {
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
+                    ui.visuals_mut().clip_rect_margin = 0.0;
                     ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                     egui::ScrollArea::vertical()
                         .id_salt("log_drawer_scroll")

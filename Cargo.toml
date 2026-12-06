@@ -1,6 +1,6 @@
 [package]
 name = "kovaaks-tracker"
-version = "0.2.0"
+version = "3.0.0-nightly"
 edition = "2024"
 description = "Cross-platform native desktop tracker for KovaaK's scenarios, leaderboards, and practice priority"
 license = "Unlicense"

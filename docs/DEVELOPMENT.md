@@ -61,7 +61,10 @@ python -m pytest -q
 
 ## Releases
 
-The **Build Application** workflow (`.github/workflows/application_release.yml`) runs `cargo test --locked`, builds optimized `--release` binaries on both `ubuntu-latest` and `windows-latest`, and attaches `kovaaks-tracker-linux-x86_64.tar.gz` and `kovaaks-tracker-windows-x86_64.zip` to published application releases (excluding the rolling `scenario-data` prerelease).
+The **Build Application** workflow (`.github/workflows/application_release.yml`) runs `cargo test --locked` and builds optimized `--release` binaries on both `ubuntu-latest` and `windows-latest`:
+
+- **Rolling nightly preview (`nightly` prerelease):** Automatically updated in place on pushes to `main` touching application files (or via manual `workflow_dispatch`), keeping `Latest` pointed at the last stable release.
+- **Tagged releases (`v3.0.0`, etc.):** Publishing a GitHub release (other than `scenario-data` or `nightly`) automatically builds and attaches `kovaaks-tracker-linux-x86_64.tar.gz` and `kovaaks-tracker-windows-x86_64.zip`.
 
 ## Scenario data
 
