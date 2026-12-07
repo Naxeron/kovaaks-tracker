@@ -2164,3 +2164,399 @@ fn test_coalescing_notifier_caps_backlog_and_preserves_causal_order() {
         WorkerEvent::LocalScoreDetected { scenario_name } if scenario_name == "1w6ts reload v2"
     ));
 }
+
+#[test]
+fn test_wall_clock_duration_overrides_fight_time_handles_pauses_and_midnight() {
+    use kovaaks_tracker::stats::{compute_wall_clock_duration, parse_hms_seconds};
+
+    let start = parse_hms_seconds("23:59:30.000").unwrap();
+    let end_midnight =
+        NaiveDateTime::parse_from_str("2026-12-07T00:00:30", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let dur_midnight = compute_wall_clock_duration(start, end_midnight, Some(0.0)).unwrap();
+    assert!((dur_midnight - 60.0).abs() < 1e-6);
+
+    // Paused 60s run: 72s wall elapsed - 12s pause = 60s active.
+    let start_p = parse_hms_seconds("14:10:00.000").unwrap();
+    let end_p =
+        NaiveDateTime::parse_from_str("2026-12-07T14:11:12", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let dur_paused = compute_wall_clock_duration(start_p, end_p, Some(12.0)).unwrap();
+    assert!((dur_paused - 60.0).abs() < 1e-6);
+
+    // Implausible >30 min skew returns None so parser falls back cleanly.
+    let end_skew =
+        NaiveDateTime::parse_from_str("2026-12-07T16:10:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    assert_eq!(compute_wall_clock_duration(start_p, end_skew, None), None);
+
+    // Real CSV fixture: 60s clicking scenario whose `Fight Time` is only 18.0s.
+    let dir = TempDir::new().unwrap();
+    let click_file = "VT domiClick Intermediate S5 - Challenge - 2026.12.07-14.11.00 Stats.csv";
+    fs::write(
+        dir.path().join(click_file),
+        "Kills:,55\nFight Time:,18.003\nTime Remaining:,0.0\nChallenge Start:,14:10:00.200\n\
+         Pause Count:,0\nPause Duration:,0.0\nScore:,1420.0\n",
+    )
+    .unwrap();
+    let parsed = read_run_metrics_from_csv(&dir.path().join(click_file)).unwrap();
+    assert!((parsed.fight_time_secs.unwrap() - 18.003).abs() < 1e-6);
+    assert!(
+        (parsed.duration_secs.unwrap() - 59.8).abs() < 0.05,
+        "expected ~59.8s wall-clock duration instead of 18s Fight Time, got {:?}",
+        parsed.duration_secs
+    );
+
+    // Legitimate 5-second scenario (~4.8s wall-clock, 0s remaining) is kept and not aborted.
+    let short_file = "Jumbo Tile Frenzy (5 Seconds) - Challenge - 2026.12.07-14.15.05 Stats.csv";
+    fs::write(
+        dir.path().join(short_file),
+        "Kills:,12\nFight Time:,4.5\nTime Remaining:,0.0\nChallenge Start:,14:15:00.200\n\
+         Pause Count:,0\nPause Duration:,0.0\nScore:,24.0\n",
+    )
+    .unwrap();
+    let mut cached = HashMap::new();
+    let mut known = HashSet::new();
+    let now = NaiveDateTime::parse_from_str("2026-12-07T14:20:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let upd = parse_local_stats_incremental(dir.path(), &mut cached, &mut known, Some(now));
+    let short_st = &upd.stats["Jumbo Tile Frenzy (5 Seconds)"];
+    assert_eq!(short_st.count, 1);
+    assert_eq!(short_st.aborted_count, 0);
+    assert!(
+        short_st
+            .median_duration_secs
+            .is_some_and(|d| (d - 4.8).abs() < 0.05)
+    );
+}
+
+#[test]
+fn test_load_scenario_history_local_run_filter_and_session_duration() {
+    let dir = TempDir::new().unwrap();
+    let db = CacheDb::open_at(dir.path().join("cache.sqlite")).unwrap();
+    db.replace_scenarios(&[
+        ("10".to_string(), "beanTS".to_string(), 100_000, Some("Target Switching".to_string())),
+        ("20".to_string(), "DriftMap".to_string(), 5_000, Some("Clicking".to_string())),
+    ])
+    .unwrap();
+
+    // Record 3 hourly history points and verify load_scenario_history returns chronological order.
+    let t0 = NaiveDateTime::parse_from_str("2026-12-05T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let t1 = NaiveDateTime::parse_from_str("2026-12-06T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let t2 = NaiveDateTime::parse_from_str("2026-12-07T10:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    db.record_history_points(&[("10".to_string(), 99_500)], Some(t0))
+        .unwrap();
+    db.record_history_points(&[("10".to_string(), 99_800)], Some(t1))
+        .unwrap();
+    db.record_history_points(&[("10".to_string(), 100_000)], Some(t2))
+        .unwrap();
+
+    let hist = db.load_scenario_history("10").unwrap();
+    assert_eq!(hist.len(), 3);
+    assert_eq!(hist[0].1, 99_500);
+    assert_eq!(hist[2].1, 100_000);
+    assert!(db.load_scenario_history("missing").unwrap().is_empty());
+
+    // Seed initial scores, then trigger one passive refresh drift and one local_run climb.
+    db.upsert_scores_and_checks_batch(&[
+        (
+            "10".to_string(),
+            100_000,
+            Some(UserScore {
+                rank: 10_000,
+                score: "130".to_string(),
+                date: "2026-12-06".to_string(),
+            }),
+            vec![],
+            1_700_000_000,
+        ),
+        (
+            "20".to_string(),
+            5_000,
+            Some(UserScore {
+                rank: 500,
+                score: "90".to_string(),
+                date: "2026-12-06".to_string(),
+            }),
+            vec![],
+            1_700_000_000,
+        ),
+    ])
+    .unwrap();
+
+    // Refresh passive drift on "20" (rank 500 -> 503).
+    db.upsert_scores_and_checks_batch(&[(
+        "20".to_string(),
+        5_010,
+        Some(UserScore {
+            rank: 503,
+            score: "90".to_string(),
+            date: "2026-12-07".to_string(),
+        }),
+        vec![],
+        1_700_000_200,
+    )])
+    .unwrap();
+
+    // Local run climb on "10" (rank 10,000 -> 9,400).
+    let mut ctx = HashMap::new();
+    ctx.insert(
+        "10".to_string(),
+        ScoreEventContext {
+            potential_before: Some(7_000),
+            expected_pct_before: Some(97.0),
+            recent_runs_count: 1,
+            recent_duration_secs: Some(60.0),
+        },
+    );
+    let returned = db
+        .upsert_scores_and_checks_batch_logged(
+            &[(
+                "10".to_string(),
+                100_000,
+                Some(UserScore {
+                    rank: 9_400,
+                    score: "135".to_string(),
+                    date: "2026-12-07".to_string(),
+                }),
+                vec![],
+                1_700_000_300,
+            )],
+            "local_run",
+            Some(&ctx),
+        )
+        .unwrap();
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].climb_points_delta, 600);
+
+    // `load_local_run_score_events` excludes passive refresh drift events.
+    let all_ev = db.load_recent_score_events(20).unwrap();
+    assert_eq!(all_ev.len(), 2);
+    let local_ev = db.load_local_run_score_events(20).unwrap();
+    assert_eq!(local_ev.len(), 1);
+    assert_eq!(local_ev[0].lid, "10");
+
+    // `summarize_session_run_time` excludes aborted runs and sums clean durations cleanly.
+    let stats_dir = dir.path().join("stats");
+    fs::create_dir_all(&stats_dir).unwrap();
+    fs::write(
+        stats_dir.join("beanTS - Challenge - 2026.12.07-12.01.00 Stats.csv"),
+        "Kills:,30\nChallenge Start:,12:00:00.000\nTime Remaining:,0.0\nScore:,130.0\n",
+    )
+    .unwrap();
+    fs::write(
+        stats_dir.join("beanTS - Challenge - 2026.12.07-12.01.10 Stats.csv"),
+        "Kills:,0\nChallenge Start:,12:01:08.000\nTime Remaining:,58.0\nScore:,5.0\n",
+    )
+    .unwrap();
+    fs::write(
+        stats_dir.join("beanTS - Challenge - 2026.12.07-12.02.30 Stats.csv"),
+        "Kills:,35\nChallenge Start:,12:01:30.000\nTime Remaining:,0.0\nScore:,135.0\n",
+    )
+    .unwrap();
+    let mut cached = HashMap::new();
+    let mut known = HashSet::new();
+    let now = NaiveDateTime::parse_from_str("2026-12-07T12:10:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let upd = parse_local_stats_incremental(&stats_dir, &mut cached, &mut known, Some(now));
+    db.save_local_stats_delta_with_runs(
+        &upd.updated_records,
+        &upd.newly_parsed_files,
+        &upd.new_run_rows,
+    )
+    .unwrap();
+    let (clean_runs, active_secs) = db.summarize_session_run_time("2026-12-07T00:00:00").unwrap();
+    assert_eq!(clean_runs, 2);
+    assert!((active_secs - 120.0).abs() < 0.1);
+}
+
+#[test]
+fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
+    use kovaaks_tracker::db::ScoreEventRecord;
+    use kovaaks_tracker::ui::analytics::{
+        OpportunityFilter, compute_calibration_metrics, format_run_feedback_banner,
+        paint_popularity_sparkline, render_analytics_view,
+    };
+    use kovaaks_tracker::ui::theme;
+    use kovaaks_tracker::worker::{AnalyticsSnapshot, UiNotifier, WorkerEvent};
+    use std::sync::Arc;
+
+    let now_unix = 1_750_000_000i64;
+    let ev_unpl = ScoreEventRecord {
+        recorded_at: now_unix - 120,
+        lid: "1".to_string(),
+        scenario_name: "VT AvasiveTS Novice S5".to_string(),
+        trigger: "local_run".to_string(),
+        entries_before: None,
+        entries_after: 8_000,
+        rank_before: None,
+        rank_after: 1_000,
+        score_before: None,
+        score_after: "120".to_string(),
+        climb_points_delta: 7_001,
+        net_points_delta: 7_001,
+        potential_before: Some(7_500),
+        expected_pct_before: Some(95.0),
+        recent_runs_count: 1,
+        recent_duration_secs: Some(60.0),
+    };
+    let ev_pb = ScoreEventRecord {
+        recorded_at: now_unix - 60,
+        lid: "2".to_string(),
+        scenario_name: "beanTS".to_string(),
+        trigger: "local_run".to_string(),
+        entries_before: Some(100_000),
+        entries_after: 100_000,
+        rank_before: Some(10_000),
+        rank_after: 9_400,
+        score_before: Some("130".to_string()),
+        score_after: "135".to_string(),
+        climb_points_delta: 600,
+        net_points_delta: 600,
+        potential_before: Some(7_000),
+        expected_pct_before: Some(97.0),
+        recent_runs_count: 2,
+        recent_duration_secs: Some(120.0),
+    };
+    let ev_flat = ScoreEventRecord {
+        recorded_at: now_unix - 30,
+        lid: "2".to_string(),
+        scenario_name: "beanTS".to_string(),
+        trigger: "local_run".to_string(),
+        entries_before: Some(100_000),
+        entries_after: 100_000,
+        rank_before: Some(9_400),
+        rank_after: 9_400,
+        score_before: Some("135".to_string()),
+        score_after: "135".to_string(),
+        climb_points_delta: 0,
+        net_points_delta: 0,
+        potential_before: Some(6_400),
+        expected_pct_before: Some(97.0),
+        recent_runs_count: 3,
+        recent_duration_secs: Some(180.0),
+    };
+
+    let snap = AnalyticsSnapshot {
+        local_run_events: vec![ev_flat.clone(), ev_pb.clone(), ev_unpl.clone()],
+        session_runs_24h: 4,
+        session_duration_secs_24h: 240.0, // 4 minutes -> 15x/hr
+    };
+    let m = compute_calibration_metrics(&snap, now_unix);
+    assert_eq!(m.climb_24h, 7_601);
+    assert_eq!(m.synced_runs_24h, 3);
+    assert!((m.pts_per_hour_24h.unwrap() - 114_015.0).abs() < 1.0);
+    assert!((m.played_hit_rate_pct.unwrap() - 50.0).abs() < 1e-6);
+    assert!((m.unplayed_realization_pct.unwrap() - (7001.0 / 7500.0 * 100.0)).abs() < 0.01);
+
+    let (msg_unpl, col_unpl) = format_run_feedback_banner(&ev_unpl);
+    assert!(msg_unpl.contains("first rank #1,000"));
+    assert_eq!(col_unpl, theme::AUTOPLAY_GREEN);
+    let (msg_pb, _) = format_run_feedback_banner(&ev_pb);
+    assert!(msg_pb.contains("+600 climb pts"));
+    let (msg_flat, col_flat) = format_run_feedback_banner(&ev_flat);
+    assert!(msg_flat.contains("no PB yet"));
+    assert_eq!(col_flat, theme::TEXT_SECONDARY);
+
+    // Coalescing queue retains only latest AnalyticsUpdated, ScenarioHistoryLoaded, and RunSyncedFeedback.
+    let (notifier, rx) = UiNotifier::coalescing(Arc::new(|| {}));
+    notifier.send(WorkerEvent::AnalyticsUpdated(AnalyticsSnapshot::default()));
+    notifier.send(WorkerEvent::AnalyticsUpdated(snap.clone()));
+    notifier.send(WorkerEvent::ScenarioHistoryLoaded {
+        lid: "1".to_string(),
+        points: vec![("2026-12-06T00:00:00".to_string(), 100)],
+    });
+    notifier.send(WorkerEvent::ScenarioHistoryLoaded {
+        lid: "2".to_string(),
+        points: vec![
+            ("2026-12-06T00:00:00".to_string(), 1000),
+            ("2026-12-07T00:00:00".to_string(), 1100),
+        ],
+    });
+    notifier.send(WorkerEvent::RunSyncedFeedback {
+        event: ev_pb.clone(),
+        analytics: snap.clone(),
+    });
+    let drained = rx.drain();
+    assert_eq!(drained.len(), 2, "RunSyncedFeedback supersedes AnalyticsUpdated; history coalesces");
+    assert!(matches!(
+        &drained[0],
+        WorkerEvent::ScenarioHistoryLoaded { lid, .. } if lid == "2"
+    ));
+    assert!(matches!(&drained[1], WorkerEvent::RunSyncedFeedback { .. }));
+
+    // Headless render of Opportunity Map, Calibration Chart, Recent Gains, and 7-day Popularity Sparkline.
+    let scenarios = vec![
+        ScenarioRecord {
+            lid: "1".to_string(),
+            name: "VT AvasiveTS Novice S5".to_string(),
+            entries: 8_000,
+            aim_type: Some("Target Switching".to_string()),
+            popularity_trend: 25.0,
+            new_entries_24h: 30,
+        },
+        ScenarioRecord {
+            lid: "2".to_string(),
+            name: "beanTS".to_string(),
+            entries: 100_000,
+            aim_type: Some("Target Switching".to_string()),
+            popularity_trend: 120.0,
+            new_entries_24h: 150,
+        },
+    ];
+    let mut scores = HashMap::new();
+    scores.insert(
+        "2".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 9_400,
+                score: "135".to_string(),
+                date: "2026-12-07".to_string(),
+            }),
+            friends: vec![],
+        },
+    );
+    let (rows, stats) = build_table_rows(
+        &scenarios,
+        &scores,
+        &HashMap::new(),
+        &HashSet::new(),
+        &HashSet::new(),
+        false,
+        90_601,
+    );
+
+    let ctx = egui::Context::default();
+    theme::apply_theme(&ctx);
+    let hist_pts = vec![
+        ("2026-12-05T00:00:00".to_string(), 99_700),
+        ("2026-12-06T00:00:00".to_string(), 99_850),
+        ("2026-12-07T00:00:00".to_string(), 100_000),
+    ];
+    for screen_w in [1400.0_f32, 480.0_f32] {
+        for mut logit_x in [false, true] {
+            for mut filter in [
+                OpportunityFilter::All,
+                OpportunityFilter::Played,
+                OpportunityFilter::Unplayed,
+            ] {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(screen_w, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = render_analytics_view(
+                            ui,
+                            &rows,
+                            &stats.fitted_curve,
+                            &snap,
+                            Some("beanTS"),
+                            &mut filter,
+                            &mut logit_x,
+                        );
+                        paint_popularity_sparkline(ui, &hist_pts, 150, 120.0);
+                    });
+                });
+            }
+        }
+    }
+}

@@ -809,7 +809,7 @@ impl PotentialModel {
             // Duration normalization (pts per reference minute).
             if self.profile.duration_normalize
                 && let Some(dur) = ls.median_duration_secs
-                && dur >= 5.0
+                && dur >= 3.0
                 && dur.is_finite()
             {
                 bd.duration_factor = (self.profile.reference_duration_secs / dur).clamp(0.35, 2.5);

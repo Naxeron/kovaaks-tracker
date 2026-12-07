@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use chrono::{Duration, Local, NaiveDateTime};
+use chrono::{Duration, Local, NaiveDateTime, Timelike};
 use serde::{Deserialize, Serialize};
 
 use crate::scoring::PotentialStatsInput;
@@ -15,7 +15,10 @@ use crate::scoring::PotentialStatsInput;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CsvRunMetrics {
     pub score: f64,
+    /// Active wall-clock scenario duration in seconds (`filename_end - Challenge Start - Pause Duration`,
+    /// falling back to `Fight Time` only when `Challenge Start` is unavailable).
     pub duration_secs: Option<f64>,
+    pub fight_time_secs: Option<f64>,
     pub time_remaining_secs: Option<f64>,
     pub kills: Option<u32>,
     pub shots: Option<u32>,
@@ -280,6 +283,46 @@ fn parse_first_u32(rest: &str) -> Option<u32> {
     (f.is_finite() && f >= 0.0).then_some(f.round() as u32)
 }
 
+/// Parse `HH:MM:SS` or `HH:MM:SS.fff` time-of-day into seconds since midnight.
+pub fn parse_hms_seconds(raw: &str) -> Option<f64> {
+    let token = raw.split(',').next()?.trim();
+    let mut parts = token.split(':');
+    let h: f64 = parts.next()?.trim().parse().ok()?;
+    let m: f64 = parts.next()?.trim().parse().ok()?;
+    let s: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some()
+        || !h.is_finite()
+        || !m.is_finite()
+        || !s.is_finite()
+        || !(0.0..24.0).contains(&h)
+        || !(0.0..60.0).contains(&m)
+        || !(0.0..60.5).contains(&s)
+    {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+/// Compute active wall-clock duration from `Challenge Start` and the CSV filename's end timestamp,
+/// handling midnight rollover and subtracting `Pause Duration`.
+pub fn compute_wall_clock_duration(
+    challenge_start_secs: f64,
+    end_dt: NaiveDateTime,
+    pause_duration_secs: Option<f64>,
+) -> Option<f64> {
+    let end_tod = (end_dt.hour() * 3600 + end_dt.minute() * 60 + end_dt.second()) as f64;
+    let mut elapsed = end_tod - challenge_start_secs;
+    if elapsed < -10.0 {
+        elapsed += 86_400.0;
+    } else if elapsed < 0.0 {
+        elapsed = 0.0;
+    }
+    let pause = pause_duration_secs.unwrap_or(0.0).max(0.0);
+    let active = (elapsed - pause).max(0.0);
+    // Reject implausible spans (> 30 min) that could indicate clock/timezone skew.
+    (active.is_finite() && active <= 1800.0).then_some(active)
+}
+
 /// Read full run metrics from a KovaaK's `* Stats.csv` file in a single streaming pass.
 /// Returns `None` if the file is unreadable or has no finite `Score:,<value>` line yet.
 pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
@@ -287,8 +330,15 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
     let mut reader = BufReader::new(file);
     let mut buf = Vec::with_capacity(256);
 
+    let file_end_dt = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_stats_filename)
+        .map(|(_, _, dt)| dt);
+
     let mut score: Option<f64> = None;
-    let mut duration_secs: Option<f64> = None;
+    let mut fight_time_secs: Option<f64> = None;
+    let mut challenge_start_secs: Option<f64> = None;
     let mut time_remaining_secs: Option<f64> = None;
     let mut kills: Option<u32> = None;
     let mut pause_count: Option<u32> = None;
@@ -358,8 +408,10 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
 
         if let Some(rest) = line.strip_prefix("Score:,") {
             score = parse_first_f64(rest);
+        } else if let Some(rest) = line.strip_prefix("Challenge Start:,") {
+            challenge_start_secs = parse_hms_seconds(rest);
         } else if let Some(rest) = line.strip_prefix("Fight Time:,") {
-            duration_secs = parse_first_f64(rest).filter(|&v| v >= 0.0);
+            fight_time_secs = parse_first_f64(rest).filter(|&v| v >= 0.0);
         } else if let Some(rest) = line.strip_prefix("Time Remaining:,") {
             time_remaining_secs = parse_first_f64(rest).filter(|&v| v >= 0.0);
         } else if let Some(rest) = line.strip_prefix("Kills:,") {
@@ -380,6 +432,16 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
     let score = score?;
     let shots = has_weapon_rows.then_some(total_shots);
     let hits = has_weapon_rows.then_some(total_hits);
+
+    // Prefer true wall-clock challenge length over `Fight Time` (which KovaaK's logs as
+    // cumulative active bot-engagement time, under-reporting clicking and over-reporting multi-bot maps).
+    let wall_duration = match (challenge_start_secs, file_end_dt) {
+        (Some(start_s), Some(end_dt)) => {
+            compute_wall_clock_duration(start_s, end_dt, pause_duration_secs)
+        }
+        _ => None,
+    };
+    let duration_secs = wall_duration.or(fight_time_secs);
 
     let accuracy = if total_shots > 0 {
         Some((total_hits as f64 / total_shots as f64).clamp(0.0, 1.0))
@@ -404,6 +466,7 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
     Some(CsvRunMetrics {
         score,
         duration_secs,
+        fight_time_secs,
         time_remaining_secs,
         kills,
         shots,
@@ -536,7 +599,7 @@ pub fn parse_local_stats_incremental(
             }
 
             if let Some(dur) = metrics.duration_secs
-                && dur >= 5.0
+                && dur >= 3.0
                 && dur.is_finite()
             {
                 entry.recent_durations.push(dur);

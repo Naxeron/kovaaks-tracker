@@ -24,7 +24,7 @@ use crate::constants::API_FETCH_WORKERS;
 use crate::credentials::{CredentialStorage, CredentialStore, NativeCredentialStore};
 use crate::db::{
     CacheDb, CachedNextRank, ScenarioRecord, ScoreCheck, ScoreCheckBatchItem, ScoreEventContext,
-    ScoreRecord,
+    ScoreEventRecord, ScoreRecord,
 };
 use crate::logging::{log_memory, release_unused_memory};
 use crate::paths::expand_user_path;
@@ -38,6 +38,14 @@ use crate::stats::{
 /// Shared O(1) snapshot of `(potential_before, expected_pct_before)` per `lid` for passive
 /// ground-truth logging when local runs trigger score updates.
 pub type SharedPotentialSnapshot = Arc<RwLock<HashMap<String, (i64, f64)>>>;
+
+/// Background-loaded snapshot of local-run telemetry for the Analytics & Calibration tab.
+#[derive(Debug, Clone, Default)]
+pub struct AnalyticsSnapshot {
+    pub local_run_events: Vec<ScoreEventRecord>,
+    pub session_runs_24h: u32,
+    pub session_duration_secs_24h: f64,
+}
 
 #[derive(Debug)]
 pub enum WorkerEvent {
@@ -67,6 +75,15 @@ pub enum WorkerEvent {
     PotentialProfileReloaded {
         profile: PotentialProfile,
         message: String,
+    },
+    AnalyticsUpdated(AnalyticsSnapshot),
+    ScenarioHistoryLoaded {
+        lid: String,
+        points: Vec<(String, u32)>,
+    },
+    RunSyncedFeedback {
+        event: ScoreEventRecord,
+        analytics: AnalyticsSnapshot,
     },
     ScoresBatchUpdated {
         updates: Vec<(String, Option<ScoreRecord>)>,
@@ -209,6 +226,40 @@ impl CoalescedQueueState {
                 });
                 self.events.push_back(QueuedEvent::Single(Box::new(event)));
             }
+            WorkerEvent::AnalyticsUpdated(_) => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::AnalyticsUpdated(_))
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::ScenarioHistoryLoaded { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::ScenarioHistoryLoaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::RunSyncedFeedback { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(
+                                ev.as_ref(),
+                                WorkerEvent::RunSyncedFeedback { .. }
+                                    | WorkerEvent::AnalyticsUpdated(_)
+                            )
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
             other => {
                 self.events.push_back(QueuedEvent::Single(Box::new(other)));
             }
@@ -338,6 +389,33 @@ fn load_user_played_lid_set(db: &CacheDb) -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// Load local-run `score_events` and non-overlapping 24h session duration off the GUI thread.
+pub fn load_analytics_snapshot(db: &CacheDb) -> AnalyticsSnapshot {
+    let since_24h = (Local::now().naive_local() - chrono::Duration::hours(24))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string();
+    let local_run_events = db.load_local_run_score_events(300).unwrap_or_default();
+    let (session_runs_24h, session_duration_secs_24h) = db
+        .summarize_session_run_time(&since_24h)
+        .unwrap_or((0, 0.0));
+    AnalyticsSnapshot {
+        local_run_events,
+        session_runs_24h,
+        session_duration_secs_24h,
+    }
+}
+
+/// Load 7-day popularity history points for a single selected scenario off the GUI thread.
+pub fn spawn_load_scenario_history(db: CacheDb, lid: String, notifier: UiNotifier) {
+    std::thread::Builder::new()
+        .name("kovaaks-scen-history".to_string())
+        .spawn(move || {
+            let points = db.load_scenario_history(&lid).unwrap_or_default();
+            notifier.send(WorkerEvent::ScenarioHistoryLoaded { lid, points });
+        })
+        .ok();
+}
+
 /// Load SQLite cache, refresh local stats, and unlock OS credentials off the GUI thread.
 pub fn spawn_startup_load(
     db: CacheDb,
@@ -415,6 +493,7 @@ pub fn spawn_startup_load(
                 scenarios.len()
             );
 
+            let analytics = load_analytics_snapshot(&db);
             notifier.send(WorkerEvent::StartupComplete {
                 scenarios,
                 scores,
@@ -430,6 +509,7 @@ pub fn spawn_startup_load(
                 legacy_migration_pending,
                 status_msg,
             });
+            notifier.send(WorkerEvent::AnalyticsUpdated(analytics));
         })
         .ok();
 }
@@ -446,6 +526,7 @@ pub fn spawn_reload_data(db: CacheDb, min_entries: u32, stats_dir: PathBuf, noti
             let zombies = db.load_zombies().unwrap_or_default();
             let user_played_lids = load_user_played_lid_set(&db);
             let global_points = db.compute_global_points().unwrap_or(0);
+            let analytics = load_analytics_snapshot(&db);
             notifier.send(WorkerEvent::DataReloaded {
                 scenarios,
                 scores,
@@ -454,6 +535,7 @@ pub fn spawn_reload_data(db: CacheDb, min_entries: u32, stats_dir: PathBuf, noti
                 user_played_lids,
                 global_points,
             });
+            notifier.send(WorkerEvent::AnalyticsUpdated(analytics));
         })
         .ok();
 }
@@ -2244,22 +2326,26 @@ fn spawn_handle_new_stats_files(
                                         recent_duration_secs: burst_dur,
                                     },
                                 );
-                                if db
-                                    .upsert_scores_and_checks_batch_logged(
-                                        &[(
-                                            lid.clone(),
-                                            entries,
-                                            user,
-                                            friends,
-                                            now_unix_secs_i64(),
-                                        )],
-                                        "local_run",
-                                        Some(&ctx_map),
-                                    )
-                                    .is_ok()
-                                {
+                                if let Ok(recorded) = db.upsert_scores_and_checks_batch_logged(
+                                    &[(
+                                        lid.clone(),
+                                        entries,
+                                        user,
+                                        friends,
+                                        now_unix_secs_i64(),
+                                    )],
+                                    "local_run",
+                                    Some(&ctx_map),
+                                ) {
                                     updated = true;
                                     log::info!("Auto-updated score for {sname}");
+                                    if let Some(ev) = recorded.into_iter().last() {
+                                        let analytics = load_analytics_snapshot(&db);
+                                        notifier.send(WorkerEvent::RunSyncedFeedback {
+                                            event: ev,
+                                            analytics,
+                                        });
+                                    }
                                 }
                                 break;
                             }

@@ -21,13 +21,16 @@ leave-one-out friend anchors when available. Above-baseline scores retain a
 10% stretch target, while exact-score tie walls and dense nearby friend gaps
 boost high-leverage scenarios.
 
-Local `* Stats.csv` runs are parsed for duration (`Fight Time`), accuracy,
-and aborted/restarted runs are filtered out before computing PB readiness,
-OLS trend, plateau decay, and points-per-minute scaling. Click any row to
-open its **Potential Inspector** breakdown, or edit
-`data/potential_profile.json` while the app is running to live-reload weights
-and rankings. The **Potential Points** header total remains the maximum
-available points; it is separate from this practice priority.
+Local `* Stats.csv` runs are parsed for wall-clock challenge duration
+(`Challenge Start` minus pauses), accuracy, and aborted/restarted runs are
+filtered out before computing PB readiness, OLS trend, plateau decay, and
+points-per-minute scaling. Click any row to open its **Potential Inspector**
+breakdown (including local run & 7-day popularity sparklines), switch to the
+**Analytics** tab for the interactive Opportunity Map and Predicted-vs-Actual
+Calibration chart, or edit `data/potential_profile.json` while the app is
+running to live-reload weights and rankings. The **Potential Points** header
+total remains the maximum available points; it is separate from this practice
+priority.
 
 ## Download and run
 

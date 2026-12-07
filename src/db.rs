@@ -657,21 +657,24 @@ impl CacheDb {
         conn: &mut Connection,
         batch: &[ScoreCheckBatchItem],
     ) -> rusqlite::Result<()> {
-        Self::upsert_scores_and_checks_on_conn_logged(conn, batch, "refresh", None)
+        let _ = Self::upsert_scores_and_checks_on_conn_logged(conn, batch, "refresh", None)?;
+        Ok(())
     }
 
     /// Upsert scores, record check timestamps/entries, and passively append any meaningful
     /// before/after rank or score delta into `score_events` for ground-truth Potential calibration.
+    /// Returns all newly recorded `ScoreEventRecord` entries.
     pub fn upsert_scores_and_checks_on_conn_logged(
         conn: &mut Connection,
         batch: &[ScoreCheckBatchItem],
         trigger: &str,
         contexts: Option<&HashMap<String, ScoreEventContext>>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Vec<ScoreEventRecord>> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let is_local_run = trigger == "local_run";
+        let mut recorded_events = Vec::new();
         let tx = conn.transaction()?;
         {
             let mut select_prev = tx.prepare(
@@ -765,6 +768,10 @@ impl CacheDb {
                         };
                         let net_points_delta = new_pts - old_pts;
                         let ctx = contexts.and_then(|m| m.get(lid));
+                        let recent_runs_count = ctx.map(|c| c.recent_runs_count).unwrap_or(0);
+                        let recent_duration_secs = ctx.and_then(|c| c.recent_duration_secs);
+                        let potential_before = ctx.and_then(|c| c.potential_before);
+                        let expected_pct_before = ctx.and_then(|c| c.expected_pct_before);
                         insert_event.execute(params![
                             checked_at,
                             lid,
@@ -778,11 +785,31 @@ impl CacheDb {
                             u.score,
                             climb_points_delta,
                             net_points_delta,
-                            ctx.and_then(|c| c.potential_before),
-                            ctx.and_then(|c| c.expected_pct_before),
-                            ctx.map(|c| c.recent_runs_count as i64).unwrap_or(0),
-                            ctx.and_then(|c| c.recent_duration_secs),
+                            potential_before,
+                            expected_pct_before,
+                            recent_runs_count as i64,
+                            recent_duration_secs,
                         ])?;
+                        if is_local_run {
+                            recorded_events.push(ScoreEventRecord {
+                                recorded_at: *checked_at,
+                                lid: lid.clone(),
+                                scenario_name,
+                                trigger: trigger.to_string(),
+                                entries_before: old_entries,
+                                entries_after: *entries,
+                                rank_before: old_rank,
+                                rank_after: u.rank,
+                                score_before: old_score,
+                                score_after: u.score.clone(),
+                                climb_points_delta,
+                                net_points_delta,
+                                potential_before,
+                                expected_pct_before,
+                                recent_runs_count,
+                                recent_duration_secs,
+                            });
+                        }
                     }
                 }
 
@@ -813,7 +840,7 @@ impl CacheDb {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(recorded_events)
     }
 
     /// Upsert scores AND record check timestamps/entries in a single SQLite transaction.
@@ -829,14 +856,15 @@ impl CacheDb {
     }
 
     /// Upsert scores, checks, and logged `score_events` with explicit trigger and optional pre-play context.
+    /// Returns any newly recorded `local_run` events for immediate UI feedback.
     pub fn upsert_scores_and_checks_batch_logged(
         &self,
         batch: &[ScoreCheckBatchItem],
         trigger: &str,
         contexts: Option<&HashMap<String, ScoreEventContext>>,
-    ) -> rusqlite::Result<()> {
+    ) -> rusqlite::Result<Vec<ScoreEventRecord>> {
         if batch.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut conn = self.connect()?;
         Self::upsert_scores_and_checks_on_conn_logged(&mut conn, batch, trigger, contexts)
@@ -854,27 +882,64 @@ impl CacheDb {
              ORDER BY id DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map([limit as i64], |r| {
-            Ok(ScoreEventRecord {
-                recorded_at: r.get(0)?,
-                lid: r.get(1)?,
-                scenario_name: r.get(2)?,
-                trigger: r.get(3)?,
-                entries_before: r.get(4)?,
-                entries_after: r.get(5)?,
-                rank_before: r.get(6)?,
-                rank_after: r.get(7)?,
-                score_before: r.get(8)?,
-                score_after: r.get(9)?,
-                climb_points_delta: r.get(10)?,
-                net_points_delta: r.get(11)?,
-                potential_before: r.get(12)?,
-                expected_pct_before: r.get(13)?,
-                recent_runs_count: r.get::<_, i64>(14)?.max(0) as u32,
-                recent_duration_secs: r.get(15)?,
-            })
-        })?;
+        let rows = stmt.query_map([limit as i64], map_score_event_row)?;
         rows.collect()
+    }
+
+    /// Load recent `local_run` score events (newest first) for Calibration & Live Gains Feed.
+    pub fn load_local_run_score_events(
+        &self,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ScoreEventRecord>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT recorded_at, lid, scenario_name, trigger,
+                    entries_before, entries_after, rank_before, rank_after,
+                    score_before, score_after, climb_points_delta, net_points_delta,
+                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs
+             FROM score_events
+             WHERE trigger = 'local_run'
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], map_score_event_row)?;
+        rows.collect()
+    }
+
+    /// Summarize total clean runs and non-overlapping active duration from `run_history` since `since_iso`.
+    pub fn summarize_session_run_time(&self, since_iso: &str) -> rusqlite::Result<(u32, f64)> {
+        let conn = self.connect()?;
+        let (cnt, dur_sum): (i64, Option<f64>) = conn.query_row(
+            "SELECT COUNT(*), SUM(COALESCE(duration_secs, 60.0))
+             FROM run_history
+             WHERE played_at >= ?1 AND is_aborted = 0",
+            [since_iso],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((cnt.max(0) as u32, dur_sum.unwrap_or(0.0).max(0.0)))
+    }
+
+    /// Load chronological 7-day popularity `(timestamp_iso, entries)` points for a single scenario `lid`.
+    pub fn load_scenario_history(&self, lid: &str) -> rusqlite::Result<Vec<(String, u32)>> {
+        let conn = self.connect()?;
+        let row: Option<(String, Vec<u8>)> = conn
+            .query_row(
+                "SELECT ht.timestamps_json, hs.counts_u32
+                 FROM history_series hs
+                 JOIN history_timelines ht ON ht.tid = hs.tid
+                 WHERE hs.lid = ?1",
+                [lid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((ts_json, blob)) = row else {
+            return Ok(Vec::new());
+        };
+        let timestamps: Vec<String> = serde_json::from_str(&ts_json).unwrap_or_default();
+        let counts = unpack_u32_counts(&blob);
+        let mut pairs: Vec<(String, u32)> = timestamps.into_iter().zip(counts).collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(pairs)
     }
 
     /// Load recent `run_history` rows for a scenario (newest first).
@@ -1544,6 +1609,27 @@ fn prune_pairs_in_place(pairs: &mut Vec<(String, u32)>, cutoff: NaiveDateTime, l
         idx += 1;
         ok
     });
+}
+
+fn map_score_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScoreEventRecord> {
+    Ok(ScoreEventRecord {
+        recorded_at: r.get(0)?,
+        lid: r.get(1)?,
+        scenario_name: r.get(2)?,
+        trigger: r.get(3)?,
+        entries_before: r.get(4)?,
+        entries_after: r.get(5)?,
+        rank_before: r.get(6)?,
+        rank_after: r.get(7)?,
+        score_before: r.get(8)?,
+        score_after: r.get(9)?,
+        climb_points_delta: r.get(10)?,
+        net_points_delta: r.get(11)?,
+        potential_before: r.get(12)?,
+        expected_pct_before: r.get(13)?,
+        recent_runs_count: r.get::<_, i64>(14)?.max(0) as u32,
+        recent_duration_secs: r.get(15)?,
+    })
 }
 
 fn scores_str_equivalent(a: &str, b: &str) -> bool {
