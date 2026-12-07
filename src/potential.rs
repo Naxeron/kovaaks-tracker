@@ -49,13 +49,13 @@ fn default_ref_duration() -> f64 {
     60.0
 }
 fn default_plateau_start() -> u32 {
-    10
+    3
 }
 fn default_plateau_decay() -> f64 {
-    15.0
+    6.0
 }
 fn default_plateau_max_penalty() -> f64 {
-    0.30
+    0.65
 }
 fn default_readiness_weight() -> f64 {
     0.15
@@ -126,11 +126,11 @@ pub struct PotentialProfile {
     #[serde(default = "default_plateau_decay")]
     pub plateau_decay_runs: f64,
 
-    /// Maximum fractional plateau penalty (0.0..=0.8).
+    /// Maximum fractional plateau penalty (0.0..=0.85).
     #[serde(default = "default_plateau_max_penalty")]
     pub plateau_max_penalty: f64,
 
-    /// Weight (0.0..=0.5) for PB readiness (`clean_recent_median / best_score`).
+    /// Weight (0.0..=0.5) for PB readiness (`clean_recent_median / true_pb`).
     #[serde(default = "default_readiness_weight")]
     pub readiness_weight: f64,
 
@@ -187,8 +187,8 @@ impl PotentialProfile {
         self.leverage_weight = clean_clamp(self.leverage_weight, 0.0, 1.0, 0.25);
         self.reference_duration_secs = clean_clamp(self.reference_duration_secs, 10.0, 300.0, 60.0);
         self.plateau_start_runs = self.plateau_start_runs.clamp(1, 200);
-        self.plateau_decay_runs = clean_clamp(self.plateau_decay_runs, 1.0, 200.0, 15.0);
-        self.plateau_max_penalty = clean_clamp(self.plateau_max_penalty, 0.0, 0.8, 0.30);
+        self.plateau_decay_runs = clean_clamp(self.plateau_decay_runs, 1.0, 200.0, 6.0);
+        self.plateau_max_penalty = clean_clamp(self.plateau_max_penalty, 0.0, 0.85, 0.65);
         self.readiness_weight = clean_clamp(self.readiness_weight, 0.0, 0.5, 0.15);
         self.trend_weight = clean_clamp(self.trend_weight, 0.0, 0.3, 0.10);
         self
@@ -309,6 +309,7 @@ pub struct PotentialBreakdown {
     pub plateau_factor: f64,
     pub runs_since_pb: u32,
     pub clean_runs: u32,
+    pub true_pb_score: Option<f64>,
     pub matched_subtags: Vec<&'static str>,
 }
 
@@ -766,26 +767,49 @@ impl PotentialModel {
         }
 
         // 7. Clean local stats modifiers (plateau, PB readiness, trend, duration pts/min).
+        let api_pb_score = valid_user
+            .and_then(|u| parse_score_number(&u.score))
+            .filter(|&v| v > 0.0 && v.is_finite());
         if let Some(ls) = lstats {
             bd.clean_runs = ls.pb_observations;
-            bd.runs_since_pb = ls.runs_since_pb;
             bd.duration_secs = ls.median_duration_secs;
 
+            let local_best = ls.best_score.filter(|&v| v > 0.0 && v.is_finite());
+            let true_pb = match (local_best, api_pb_score) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            bd.true_pb_score = true_pb;
+
+            // If your leaderboard PB is higher than every local CSV run (e.g., set before
+            // local tracking or on another install), every clean local attempt counts as a
+            // run without beating your real PB.
+            let local_never_reached_api_pb = match (local_best, api_pb_score) {
+                (Some(lb), Some(ap)) => ap > lb + 1e-4,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let effective_runs_since_pb = if !unplayed && local_never_reached_api_pb {
+                ls.pb_observations
+            } else {
+                ls.runs_since_pb
+                    .min(ls.pb_observations.saturating_sub(1))
+            };
+            bd.runs_since_pb = effective_runs_since_pb;
+
             if !unplayed {
-                // Plateau penalty beyond `plateau_start_runs` clean attempts without a PB.
-                let observations = ls.pb_observations as f64;
-                let pb_ago = (ls.runs_since_pb as f64)
-                    .min((observations - 1.0).max(0.0))
-                    .max(0.0);
+                // Plateau penalty beyond `plateau_start_runs` clean attempts without beating true PB.
+                let pb_ago = effective_runs_since_pb as f64;
                 let start = self.profile.plateau_start_runs as f64;
                 if pb_ago > start && self.profile.plateau_max_penalty > 0.0 {
                     let decay = 1.0 - (-(pb_ago - start) / self.profile.plateau_decay_runs).exp();
-                    bd.plateau_factor = (1.0 - self.profile.plateau_max_penalty * decay).clamp(0.2, 1.0);
+                    bd.plateau_factor =
+                        (1.0 - self.profile.plateau_max_penalty * decay).clamp(0.15, 1.0);
                 }
 
-                // PB Readiness: clean recent median / best score (centered at 0.91).
+                // PB Readiness: clean recent median / true PB (centered at 0.91).
                 if ls.recent_sample_count >= 3
-                    && let (Some(med), Some(best)) = (ls.recent_median_score, ls.best_score)
+                    && let (Some(med), Some(best)) = (ls.recent_median_score, true_pb)
                     && best > 0.0
                     && med.is_finite()
                 {
@@ -801,7 +825,8 @@ impl PotentialModel {
                 if self.profile.trend_weight > 0.0 && ls.trend.is_finite() {
                     let samples = ls.recent_sample_count as f64;
                     let confidence = ((samples - 4.0) / 6.0).clamp(0.0, 1.0);
-                    let clamped_delta = (ls.trend - 1.0).clamp(-self.profile.trend_weight, self.profile.trend_weight);
+                    let clamped_delta = (ls.trend - 1.0)
+                        .clamp(-self.profile.trend_weight, self.profile.trend_weight);
                     bd.trend_factor = 1.0 + confidence * clamped_delta;
                 }
             }
@@ -814,6 +839,8 @@ impl PotentialModel {
             {
                 bd.duration_factor = (self.profile.reference_duration_secs / dur).clamp(0.35, 2.5);
             }
+        } else {
+            bd.true_pb_score = api_pb_score;
         }
 
         // 8. Final priority score.

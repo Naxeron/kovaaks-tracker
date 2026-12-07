@@ -1441,6 +1441,153 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
 }
 
 #[test]
+fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
+    use chrono::NaiveDateTime;
+    use kovaaks_tracker::potential::PotentialModel;
+
+    // Fit a clean baseline model across played scenarios.
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    let mut played_lids = HashSet::new();
+
+    for i in 0..12 {
+        let lid = format!("base_{i}");
+        let entries = 1_000 + i as i64 * 10_000;
+        let rank = ((entries as f64) * 0.05).round().max(1.0) as i64;
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("1w6ts base {i}"),
+            entries,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+        });
+        scores.insert(
+            lid.clone(),
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank,
+                    score: "140".to_string(),
+                    date: "2026-05-01".to_string(),
+                }),
+                friends: vec![],
+            },
+        );
+        played_lids.insert(lid);
+    }
+
+    // Target scenario reproducing `1w6ts reload v2`: leaderboard PB is 120 (from an older install),
+    // while local CSVs only have 6 clean runs peaking at 111 with recent median 106.
+    let target_sc = ScenarioRecord {
+        lid: "666".to_string(),
+        name: "1w6ts reload v2".to_string(),
+        entries: 78_661,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    };
+    scenarios.push(target_sc.clone());
+    scores.insert(
+        "666".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 10_217,
+                score: "120".to_string(),
+                date: "2026-05-11".to_string(),
+            }),
+            friends: vec![],
+        },
+    );
+    played_lids.insert("666".to_string());
+
+    let profile = PotentialProfile::default();
+    assert_eq!(profile.plateau_start_runs, 3);
+    assert!((profile.plateau_decay_runs - 6.0).abs() < 1e-9);
+    assert!((profile.plateau_max_penalty - 0.65).abs() < 1e-9);
+
+    let model = PotentialModel::fit(&scenarios, &scores, profile);
+
+    // Baseline with no local stats yet.
+    let bd_no_local = model.evaluate_scenario(&target_sc, scores.get("666"), None, &played_lids);
+    assert_eq!(bd_no_local.true_pb_score, Some(120.0));
+    assert!((bd_no_local.plateau_factor - 1.0).abs() < 1e-9);
+    assert!((bd_no_local.readiness_factor - 1.0).abs() < 1e-9);
+
+    // After 6 clean runs [103, 111, 108, 103, 105, 107] (none reaching leaderboard PB 120):
+    // local `runs_since_pb` was 4 (reset by local 111), but true runs since PB must be all 6,
+    // and readiness must compare median 106 against true PB 120 (88.3% -> penalty, not 95.5% boost).
+    let now_dt = NaiveDateTime::parse_from_str("2026-12-07T14:46:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let stuck_ls = LocalScenarioStats {
+        count: 6,
+        last_played: now_dt,
+        trend: 1.0,
+        runs_since_recent_pb: 4,
+        best_score: Some(111.0),
+        runs_since_pb: 4,
+        pb_observations: 6,
+        recent_sample_count: 6,
+        runs_today: 6,
+        median_duration_secs: Some(60.0),
+        recent_median_score: Some(106.0),
+        clean_recent_scores: vec![103.0, 111.0, 108.0, 103.0, 105.0, 107.0],
+        aborted_count: 0,
+    };
+    let bd_stuck = model.evaluate_scenario(
+        &target_sc,
+        scores.get("666"),
+        Some(&stuck_ls),
+        &played_lids,
+    );
+    assert_eq!(bd_stuck.true_pb_score, Some(120.0));
+    assert_eq!(
+        bd_stuck.runs_since_pb, 6,
+        "all 6 local attempts failed to beat leaderboard PB 120"
+    );
+    let ratio = bd_stuck.readiness_ratio.expect("readiness ratio");
+    assert!(
+        (ratio - (106.0 / 120.0)).abs() < 1e-6,
+        "readiness must divide by true leaderboard PB 120, got {ratio}"
+    );
+    assert!(
+        bd_stuck.readiness_factor < 1.0,
+        "88.3% of true PB should penalize readiness, got {}",
+        bd_stuck.readiness_factor
+    );
+    assert!(
+        bd_stuck.plateau_factor < 0.80,
+        "6 failed runs beyond start=3 must actively decay plateau, got {}",
+        bd_stuck.plateau_factor
+    );
+    assert!(
+        bd_stuck.final_potential < bd_no_local.final_potential,
+        "plateau + low readiness must lower Potential ({} vs {})",
+        bd_stuck.final_potential,
+        bd_no_local.final_potential
+    );
+
+    // Once a local run finally beats the 120 leaderboard PB (e.g., 122), plateau resets immediately.
+    let broke_pb_ls = LocalScenarioStats {
+        best_score: Some(122.0),
+        runs_since_pb: 0,
+        pb_observations: 7,
+        recent_sample_count: 7,
+        recent_median_score: Some(115.0),
+        clean_recent_scores: vec![103.0, 111.0, 108.0, 103.0, 105.0, 107.0, 122.0],
+        ..stuck_ls
+    };
+    let bd_broke = model.evaluate_scenario(
+        &target_sc,
+        scores.get("666"),
+        Some(&broke_pb_ls),
+        &played_lids,
+    );
+    assert_eq!(bd_broke.true_pb_score, Some(122.0));
+    assert_eq!(bd_broke.runs_since_pb, 0);
+    assert!((bd_broke.plateau_factor - 1.0).abs() < 1e-9);
+    assert!(bd_broke.readiness_factor > 1.0);
+}
+
+#[test]
 fn test_potential_profile_atomic_persistence_and_sanitization() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("potential_profile.json");

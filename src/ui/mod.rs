@@ -3247,18 +3247,25 @@ impl KovaaksApp {
                                         theme::TEXT_SECONDARY,
                                     ));
                                     ui.add_space(3.0);
+                                    let pb_ref = bd.true_pb_score.or(ls.best_score);
                                     paint_runs_sparkline(
                                         ui,
                                         &ls.clean_recent_scores,
-                                        ls.best_score,
+                                        pb_ref,
                                     );
                                     ui.add_space(2.0);
                                     let mut caption = format!(
                                         "{} clean runs",
                                         ls.clean_recent_scores.len()
                                     );
-                                    if let Some(best) = ls.best_score {
+                                    if let Some(best) = pb_ref {
                                         caption.push_str(&format!(" · PB {best:.1}"));
+                                    }
+                                    if let (Some(api_pb), Some(loc_best)) =
+                                        (bd.true_pb_score, ls.best_score)
+                                        && api_pb > loc_best + 0.05
+                                    {
+                                        caption.push_str(&format!(" (local {loc_best:.1})"));
                                     }
                                     if let Some(med) = ls.recent_median_score {
                                         caption.push_str(&format!(" · Med {med:.1}"));
