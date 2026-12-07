@@ -172,6 +172,19 @@ fn test_popularity_metrics_and_iso_parsing() {
     assert!((trend - 200.0).abs() < 1e-6);
     assert_eq!(new_24h, 150);
     assert!(competition_multiplier(trend) > 1.0);
+
+    // Multi-week gap before the latest snapshot normalizes `new_24h` to a per-day rate
+    // rather than reporting 30 days of accumulated growth as "+24h".
+    let gap_ts = vec![
+        "2026-09-01T00:00:00".to_string(),
+        "2026-10-01T00:00:00".to_string(),
+        "2026-10-01T12:00:00".to_string(),
+    ];
+    let (_gap_trend, gap_24h) = parse_popularity_metrics(&gap_ts, &[1000, 4000, 4050]);
+    assert!(
+        (95..=110).contains(&gap_24h),
+        "expected ~100/day across 30.5d gap, got {gap_24h}"
+    );
 }
 
 #[test]
@@ -1409,7 +1422,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
     assert!(bd_unsynced.is_unsynced_played);
     assert_eq!(bd_unsynced.final_potential, 0);
 
-    // 5. Duration normalization scales 30s scenarios ~2x relative to 60s baseline.
+    // 5. Overhead-aware duration normalization scales 30s scenarios by `(60+15)/(30+15) = 1.667x`.
     let now_dt = NaiveDateTime::parse_from_str("2026-10-01T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
     let short_ls = LocalScenarioStats {
         count: 6,
@@ -1432,7 +1445,11 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         Some(&short_ls),
         &played_lids,
     );
-    assert!((bd_short.duration_factor - 2.0).abs() < 1e-6);
+    assert!(
+        (bd_short.duration_factor - (75.0 / 45.0)).abs() < 1e-6,
+        "expected 75/45=1.667x with 15s overhead, got {}",
+        bd_short.duration_factor
+    );
     assert!(bd_short.readiness_factor > 1.05);
     assert!(bd_short.final_potential > bd_big.final_potential);
 
@@ -3256,7 +3273,11 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
     assert!(bd_old.final_potential > bd_fresh.final_potential);
     assert!(bd_30s.duration_inferred);
     assert_eq!(bd_30s.duration_secs, Some(30.0));
-    assert!((bd_30s.duration_factor - 2.0).abs() < 1e-6);
+    assert!(
+        (bd_30s.duration_factor - (75.0 / 45.0)).abs() < 1e-6,
+        "expected overhead-aware 75/45=1.667x, got {}",
+        bd_30s.duration_factor
+    );
     assert!(bd_30s.matched_subtags.iter().any(|t| t == "my_custom"));
 
     // Sandboxed custom formula script overrides final potential cleanly.
@@ -3594,4 +3615,252 @@ fn test_smart_autoplay_hot_policy_and_exploration_slot() {
         }
         other => panic!("expected Explore rotation, got {other:?}"),
     }
+}
+
+#[test]
+fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_replay() {
+    use chrono::{NaiveDate, NaiveDateTime};
+    use kovaaks_tracker::db::ScoreEventRecord;
+    use kovaaks_tracker::eval::{EvalDataset, diff_models, evaluate_model};
+    use kovaaks_tracker::formula_expr::CompiledFormula;
+    use kovaaks_tracker::potential::PotentialModel;
+    use std::sync::Arc;
+
+    let ref_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+
+    // Build 44 played scenarios across two clear token archetypes:
+    // - "Novice Entry" scenarios where user averages ~92%
+    // - "Advanced Elite" scenarios where user averages ~60%
+    // Plus two friends:
+    // - "SignalFriend": closely correlated with user across scenarios
+    // - "NoisyFriend": uncorrelated erratic ranks (slope ~ 0 -> should be shrunk!)
+    for i in 0..44 {
+        let lid = format!("s_{i}");
+        let is_easy = i % 2 == 0;
+        let entries = 2_000 + (i as i64 % 11) * 1_500;
+        // Alternate slight spread so LOO variance is realistic.
+        let user_pct = if is_easy {
+            0.90 + (i % 5) as f64 * 0.012
+        } else {
+            0.55 + (i % 5) as f64 * 0.025
+        };
+        let u_rank = ((1.0 - user_pct) * entries as f64).round().clamp(1.0, entries as f64) as i64;
+        let sig_pct = (user_pct - 0.03).clamp(0.10, 0.99);
+        let sig_rank = ((1.0 - sig_pct) * entries as f64).round().clamp(1.0, entries as f64) as i64;
+        // Noisy friend is inverted/random relative to user!
+        let noisy_pct = if i % 3 == 0 { 0.92 } else { 0.35 };
+        let noisy_rank =
+            ((1.0 - noisy_pct) * entries as f64).round().clamp(1.0, entries as f64) as i64;
+
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: if is_easy {
+                format!("VT Novice Entry Map {i}")
+            } else {
+                format!("VT Advanced Elite Map {i}")
+            },
+            entries,
+            aim_type: Some("Tracking".to_string()),
+            popularity_trend: 2.0,
+            new_entries_24h: 2,
+            plays: entries * 4,
+        });
+        scores.insert(
+            lid,
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: u_rank,
+                    score: "500".to_string(),
+                    date: "2026-12-01".to_string(),
+                }),
+                friends: vec![
+                    FriendScore {
+                        friend: "SignalFriend".to_string(),
+                        rank: sig_rank,
+                        score: "480".to_string(),
+                        date: "2026-12-01".to_string(),
+                    },
+                    FriendScore {
+                        friend: "NoisyFriend".to_string(),
+                        rank: noisy_rank,
+                        score: "400".to_string(),
+                        date: "2026-12-01".to_string(),
+                    },
+                ],
+            },
+        );
+    }
+
+    // Two equal-entry unplayed scenarios with different expected_pct:
+    // even with `unplayed_multiplier = 1.35`, they MUST stay differentiated (not clamped flat to E-1!).
+    let u_easy = ScenarioRecord {
+        lid: "u_easy".to_string(),
+        name: "VT Novice Entry Unplayed".to_string(),
+        entries: 5_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 50.0,
+        new_entries_24h: 50,
+        plays: 10_000,
+    };
+    let u_hard = ScenarioRecord {
+        lid: "u_hard".to_string(),
+        name: "VT Advanced Elite Unplayed".to_string(),
+        entries: 5_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 50.0,
+        new_entries_24h: 50,
+        plays: 10_000,
+    };
+    scenarios.push(u_easy.clone());
+    scenarios.push(u_hard.clone());
+
+    let high_mult_prof = PotentialProfile {
+        unplayed_multiplier: 1.35,
+        unplayed_capture_rate: 0.80,
+        ..PotentialProfile::default()
+    };
+    let model = PotentialModel::fit(&scenarios, &scores, high_mult_prof).with_reference_date(ref_date);
+
+    let bd_easy = model.evaluate_scenario(&u_easy, None, None, &HashSet::new());
+    let bd_hard = model.evaluate_scenario(&u_hard, None, None, &HashSet::new());
+    assert!(
+        bd_easy.expected_pct > bd_hard.expected_pct + 15.0,
+        "joint token ridge must separate Novice Entry ({:.1}%) vs Advanced Elite ({:.1}%)",
+        bd_easy.expected_pct,
+        bd_hard.expected_pct
+    );
+    assert!(
+        bd_easy.final_potential > bd_hard.final_potential + 500,
+        "unplayed_multiplier=1.35 must not clamp both maps flat at E-1 ({} vs {})",
+        bd_easy.final_potential,
+        bd_hard.final_potential
+    );
+    assert!(bd_easy.pred_logit_std > 0.1 && bd_easy.pred_logit_std.is_finite());
+
+    // Jensen expectation lowers expected_pct compared to jensen_correction_weight=0.0 on positive logits.
+    let no_jensen_model = PotentialModel::fit(
+        &scenarios,
+        &scores,
+        PotentialProfile {
+            jensen_correction_weight: 0.0,
+            ..PotentialProfile::default()
+        },
+    )
+    .with_reference_date(ref_date);
+    let bd_easy_no_jensen = no_jensen_model.evaluate_scenario(&u_easy, None, None, &HashSet::new());
+    assert!(
+        bd_easy.expected_pct < bd_easy_no_jensen.expected_pct,
+        "Jensen correction should reduce concave sigmoid overestimation ({:.2}% vs {:.2}%)",
+        bd_easy.expected_pct,
+        bd_easy_no_jensen.expected_pct
+    );
+
+    // Overhead parameter cleanly switches 30s scaling: 0s -> 2.0x, 20s -> 1.60x.
+    let sc_30s = ScenarioRecord {
+        lid: "u_30s_ovh".to_string(),
+        name: "VT Novice Entry 30s".to_string(),
+        entries: 3_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 0,
+    };
+    let m_ovh0 = PotentialModel::fit(
+        &scenarios,
+        &scores,
+        PotentialProfile {
+            duration_overhead_secs: 0.0,
+            ..PotentialProfile::default()
+        },
+    );
+    let m_ovh20 = PotentialModel::fit(
+        &scenarios,
+        &scores,
+        PotentialProfile {
+            duration_overhead_secs: 20.0,
+            ..PotentialProfile::default()
+        },
+    );
+    assert!((m_ovh0.evaluate_scenario(&sc_30s, None, None, &HashSet::new()).duration_factor - 2.0).abs() < 1e-6);
+    assert!((m_ovh20.evaluate_scenario(&sc_30s, None, None, &HashSet::new()).duration_factor - 1.6).abs() < 1e-6);
+
+    // Prior-effort factor boosts 1-run cold follow-up and penalizes freshly grinded 15-run PB.
+    let now_dt = NaiveDateTime::parse_from_str("2026-12-07T15:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let ls_1run = LocalScenarioStats {
+        count: 1,
+        last_played: now_dt,
+        trend: 1.0,
+        runs_since_recent_pb: 0,
+        best_score: Some(500.0),
+        runs_since_pb: 0,
+        pb_observations: 1,
+        recent_sample_count: 1,
+        runs_today: 1,
+        median_duration_secs: Some(60.0),
+        recent_median_score: Some(500.0),
+        clean_recent_scores: vec![500.0],
+        aborted_count: 0,
+    };
+    let ls_15runs = LocalScenarioStats {
+        count: 15,
+        pb_observations: 15,
+        recent_sample_count: 10,
+        ..ls_1run.clone()
+    };
+    let bd_1run = model.evaluate_scenario(&scenarios[0], scores.get("s_0"), Some(&ls_1run), &HashSet::new());
+    let bd_15runs = model.evaluate_scenario(&scenarios[0], scores.get("s_0"), Some(&ls_15runs), &HashSet::new());
+    assert!(bd_1run.effort_factor > 1.08, "1-run cold follow-up boost: {}", bd_1run.effort_factor);
+    assert!(bd_15runs.effort_factor < 0.95, "15-run fresh grind decay: {}", bd_15runs.effort_factor);
+
+    // Verify eval.rs historical replay actually evaluates custom `.expr` formulas!
+    let mut events = Vec::new();
+    for (i, sc) in scenarios.iter().enumerate().take(8) {
+        let lid = format!("s_{i}");
+        events.push(ScoreEventRecord {
+            recorded_at: 1_700_000_000 + i as i64 * 90,
+            lid: lid.clone(),
+            scenario_name: sc.name.clone(),
+            trigger: "local_run".to_string(),
+            entries_before: Some(sc.entries),
+            entries_after: sc.entries,
+            rank_before: if i % 2 == 0 { None } else { Some(sc.entries / 2) },
+            rank_after: sc.entries / 5,
+            score_before: None,
+            score_after: "500".to_string(),
+            climb_points_delta: if i % 2 == 0 { 2_500 } else { 400 },
+            net_points_delta: if i % 2 == 0 { 2_500 } else { 400 },
+            potential_before: Some(2_000),
+            expected_pct_before: Some(85.0),
+            run_duration_secs: Some(60.0),
+            overhead_secs: Some(15.0),
+            ..Default::default()
+        });
+    }
+    let ds = EvalDataset {
+        scenarios,
+        scores,
+        local_stats: HashMap::new(),
+        zombies: HashSet::new(),
+        user_played_lids: HashSet::new(),
+        hidden_lids: HashSet::new(),
+        local_run_events: events,
+        profile_snapshots: Vec::new(),
+        recent_user_actions: Vec::new(),
+        reference_date: ref_date,
+    };
+    let prof = PotentialProfile::default();
+    let base_rep = evaluate_model(&ds, &prof, None, None, 10);
+    let custom_expr = Arc::new(
+        CompiledFormula::compile("if is_unplayed > 0.5 { default_potential * 2.0 } else { default_potential * 0.25 }")
+            .unwrap(),
+    );
+    let diff = diff_models(&ds, &prof, None, None, &prof, Some(custom_expr), None, 10);
+    assert!(
+        diff.delta_replay_mae.unwrap().abs() > 10.0,
+        "custom .expr formula must affect historical replay metrics (delta_mae={:?})",
+        diff.delta_replay_mae
+    );
+    assert!(base_rep.loo.r2_logit > 0.50, "strict LOO R^2 should be strong, got {}", base_rep.loo.r2_logit);
 }

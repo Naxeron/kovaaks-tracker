@@ -44,6 +44,7 @@ pub fn clean_aim_type(raw_type: Option<&str>, scenario_name: &str) -> &'static s
         || name_lower.contains("popcorn")
         || name_lower.contains("pokeball")
         || name_lower.contains("1wall")
+        || name_lower.contains("wide wall")
         || name_lower.contains("tile frenzy")
         || name_lower.contains("microshot")
         || name_lower.contains("pasu")
@@ -52,9 +53,10 @@ pub fn clean_aim_type(raw_type: Option<&str>, scenario_name: &str) -> &'static s
         return "Clicking";
     }
     if name_lower.contains("switching")
-        || name_lower.contains(" ts")
         || name_lower.contains("target switch")
-        || name_lower.contains("ts ")
+        || name_lower.contains(" ts")
+        || name_lower.starts_with("ts ")
+        || has_camel_ts_token(scenario_name)
     {
         return "Target Switching";
     }
@@ -63,6 +65,49 @@ pub fn clean_aim_type(raw_type: Option<&str>, scenario_name: &str) -> &'static s
         return "Other";
     }
     "Other / Unknown"
+}
+
+/// Detect genuine KovaaK's camelCase TS compound tokens like `kinTS`, `voxTS`, `beanTS`, `patTS`,
+/// while avoiding false positives on English plurals (`targets`, `robots`, `dots`, `shots`)
+/// and static clicking names (`1w6ts`, `ww3ts`).
+pub(crate) fn has_camel_ts_token(scenario_name: &str) -> bool {
+    for raw_tok in scenario_name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if raw_tok.len() < 3 {
+            continue;
+        }
+        let lower = raw_tok.to_ascii_lowercase();
+        let is_static_wall = (lower.starts_with("1w") || lower.starts_with("ww"))
+            && lower.as_bytes().get(2).is_some_and(u8::is_ascii_digit);
+        if is_static_wall {
+            continue;
+        }
+        if raw_tok.ends_with("TS")
+            || matches!(
+                lower.as_str(),
+                "kints"
+                    | "voxts"
+                    | "devts"
+                    | "patts"
+                    | "psalmts"
+                    | "dotts"
+                    | "evats"
+                    | "pokets"
+                    | "edts"
+                    | "beants"
+                    | "skyts"
+                    | "airts"
+                    | "floatts"
+                    | "waldots"
+                    | "avasivets"
+                    | "garfmicrots"
+                    | "pattargetswitch"
+                    | "targetswitch"
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Normalize scenario name for zombie matching: lowercase ASCII alphanumeric only.
@@ -145,6 +190,7 @@ pub struct TimelineMetricsPlan {
     pub day_idx: usize,
     pub last_idx: usize,
     pub seconds_diff: f64,
+    pub day_seconds_diff: f64,
 }
 
 impl TimelineMetricsPlan {
@@ -167,19 +213,23 @@ impl TimelineMetricsPlan {
         }
         let target_24h = newest - Duration::days(1);
         let mut day_idx = first_idx;
+        let mut day_dt = oldest;
         for &idx in order.iter().rev() {
             if let Some(dt) = parse_iso_dt(&timestamps[idx])
                 && dt <= target_24h
             {
                 day_idx = idx;
+                day_dt = dt;
                 break;
             }
         }
+        let day_seconds_diff = (newest - day_dt).num_milliseconds() as f64 / 1000.0;
         Some(Self {
             first_idx,
             day_idx,
             last_idx,
             seconds_diff,
+            day_seconds_diff,
         })
     }
 
@@ -195,7 +245,14 @@ impl TimelineMetricsPlan {
         let day = counts[self.day_idx] as i64;
         let last = counts[self.last_idx] as i64;
         let trend = (last - first) as f64 / (self.seconds_diff / 86400.0);
-        let new_24h = last - day;
+        let raw_day_delta = last - day;
+        // When a multi-day history gap prevented a snapshot near 24h ago, normalize to a
+        // 24-hour rate instead of reporting weeks of accumulated growth as "+24h".
+        let new_24h = if self.day_seconds_diff > 86_400.0 * 1.25 {
+            ((raw_day_delta as f64) / (self.day_seconds_diff / 86_400.0)).round() as i64
+        } else {
+            raw_day_delta
+        };
         (trend, new_24h)
     }
 }

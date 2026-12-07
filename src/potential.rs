@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{FriendScore, ScenarioRecord, ScoreEventRecord, ScoreRecord};
 use crate::formula_expr::{CompiledFormula, FormulaFeatures, normal_cdf, var_idx};
-use crate::scoring::{calculate_rank_percentile, clean_aim_type};
+use crate::scoring::{calculate_rank_percentile, clean_aim_type, has_camel_ts_token};
 use crate::stats::LocalScenarioStats;
 
 pub const POTENTIAL_PROFILE_FILENAME: &str = "potential_profile.json";
@@ -41,7 +41,7 @@ fn default_min_friend_overlap() -> usize {
     10
 }
 fn default_friend_prior_precision() -> f64 {
-    0.8
+    0.25
 }
 fn default_stretch_floor() -> f64 {
     0.10
@@ -125,7 +125,7 @@ fn default_friend_overlap_prior() -> f64 {
     20.0
 }
 fn default_friend_var_floor() -> f64 {
-    0.15
+    0.08
 }
 fn default_pb_age_weight() -> f64 {
     0.10
@@ -140,6 +140,18 @@ fn default_popularity_growth_weight() -> f64 {
     0.08
 }
 fn default_abort_friction_weight() -> f64 {
+    0.15
+}
+fn default_duration_overhead_secs() -> f64 {
+    15.0
+}
+fn default_token_ridge_lambda() -> f64 {
+    12.0
+}
+fn default_friend_corr_damping() -> f64 {
+    0.02
+}
+fn default_prior_effort_weight() -> f64 {
     0.15
 }
 fn default_stay_potential_ratio() -> f64 {
@@ -356,9 +368,9 @@ impl ClimbPreset {
             ClimbPreset::Balanced => PotentialProfile::default(),
             ClimbPreset::MaxVelocity => PotentialProfile {
                 name: self.profile_name().to_string(),
-                unplayed_multiplier: 1.35,
+                unplayed_multiplier: 1.15,
                 played_capture_weight: 1.0,
-                unplayed_capture_rate: 0.80,
+                unplayed_capture_rate: 0.75,
                 capture_logit_center: 1.90,
                 tie_wall_weight: 0.80,
                 leverage_weight: 0.30,
@@ -560,6 +572,39 @@ pub struct PotentialProfile {
     #[serde(default = "default_true")]
     pub infer_unplayed_duration: bool,
 
+    /// Per-run launch/load/transition overhead in seconds added to duration normalization
+    /// `(ref + overhead) / (dur + overhead)` so 30s/15s maps aren't over-valued vs 60s maps.
+    #[serde(default = "default_duration_overhead_secs")]
+    pub duration_overhead_secs: f64,
+
+    /// Blend weight (0.0..=1.0) for auto-learned joint ridge regression over scenario name tokens,
+    /// aim types, sub-tags, and log-entries curvature (active when `n_played >= 30`).
+    #[serde(default = "default_one")]
+    pub token_ridge_weight: f64,
+
+    /// L2 ridge regularization penalty `lambda` for auto-learned token/aim/subtag features.
+    #[serde(default = "default_token_ridge_lambda")]
+    pub token_ridge_lambda: f64,
+
+    /// Blend (0.0..=1.0) between empirical-Bayes per-friend residual slope (`1.0`) and legacy
+    /// fixed slope=1.0 friend offset (`0.0`).
+    #[serde(default = "default_one")]
+    pub friend_slope_shrinkage: f64,
+
+    /// Sublinear pooling damping (`0.0..=0.5`) across multiple correlated friends on one scenario.
+    #[serde(default = "default_friend_corr_damping")]
+    pub friend_corr_damping: f64,
+
+    /// Probit-logit Jensen expectation correction (`0.0..=1.0`) converting conditional logit mean
+    /// and empirical LOO variance into unbiased `E[sigmoid(Z)]`.
+    #[serde(default = "default_one")]
+    pub jensen_correction_weight: f64,
+
+    /// Prior-effort adjustment weight (`0.0..=0.5`): boosts cold 1–2 run played follow-ups and
+    /// applies freshness-weighted order-statistics decay to heavily grinded PBs.
+    #[serde(default = "default_prior_effort_weight")]
+    pub prior_effort_weight: f64,
+
     // --- Hot-reloadable Smart Autoplay policy & inline rule overrides ---
     #[serde(default)]
     pub autoplay: AutoplayPolicy,
@@ -621,6 +666,13 @@ impl Default for PotentialProfile {
             abort_friction_weight: default_abort_friction_weight(),
             friend_dispersion_weight: 0.0,
             infer_unplayed_duration: default_true(),
+            duration_overhead_secs: default_duration_overhead_secs(),
+            token_ridge_weight: default_one(),
+            token_ridge_lambda: default_token_ridge_lambda(),
+            friend_slope_shrinkage: default_one(),
+            friend_corr_damping: default_friend_corr_damping(),
+            jensen_correction_weight: default_one(),
+            prior_effort_weight: default_prior_effort_weight(),
             autoplay: AutoplayPolicy::default(),
             custom_subtags: Vec::new(),
             scenario_overrides: HashMap::new(),
@@ -643,7 +695,7 @@ impl PotentialProfile {
         self.subtag_prior = clean_clamp(self.subtag_prior, 1.0, 200.0, 15.0);
         self.friend_anchor_weight = clean_clamp(self.friend_anchor_weight, 0.0, 2.0, 1.0);
         self.min_friend_overlap = self.min_friend_overlap.clamp(2, 200);
-        self.friend_prior_precision = clean_clamp(self.friend_prior_precision, 0.05, 20.0, 0.8);
+        self.friend_prior_precision = clean_clamp(self.friend_prior_precision, 0.05, 20.0, 0.25);
         self.unplayed_multiplier = clean_clamp(self.unplayed_multiplier, 0.0, 2.0, 1.0);
         self.stretch_floor = clean_clamp(self.stretch_floor, 0.0, 0.5, 0.10);
         self.tie_wall_weight = clean_clamp(self.tie_wall_weight, 0.0, 2.0, 0.6);
@@ -684,7 +736,7 @@ impl PotentialProfile {
         self.duration_max_factor = clean_clamp(self.duration_max_factor, 1.0, 5.0, 2.5);
         self.aim_resid_prior = clean_clamp(self.aim_resid_prior, 1.0, 100.0, 8.0);
         self.friend_overlap_prior = clean_clamp(self.friend_overlap_prior, 1.0, 200.0, 20.0);
-        self.friend_var_floor = clean_clamp(self.friend_var_floor, 0.01, 2.0, 0.15);
+        self.friend_var_floor = clean_clamp(self.friend_var_floor, 0.01, 2.0, 0.08);
 
         self.pb_age_weight = clean_clamp(self.pb_age_weight, 0.0, 1.0, 0.10);
         self.pb_age_half_life_days = clean_clamp(self.pb_age_half_life_days, 7.0, 730.0, 90.0);
@@ -692,6 +744,13 @@ impl PotentialProfile {
         self.popularity_growth_weight = clean_clamp(self.popularity_growth_weight, 0.0, 1.0, 0.08);
         self.abort_friction_weight = clean_clamp(self.abort_friction_weight, 0.0, 1.0, 0.15);
         self.friend_dispersion_weight = clean_clamp(self.friend_dispersion_weight, -0.5, 0.5, 0.0);
+        self.duration_overhead_secs = clean_clamp(self.duration_overhead_secs, 0.0, 60.0, 15.0);
+        self.token_ridge_weight = clean_clamp(self.token_ridge_weight, 0.0, 1.0, 1.0);
+        self.token_ridge_lambda = clean_clamp(self.token_ridge_lambda, 2.0, 200.0, 12.0);
+        self.friend_slope_shrinkage = clean_clamp(self.friend_slope_shrinkage, 0.0, 1.0, 1.0);
+        self.friend_corr_damping = clean_clamp(self.friend_corr_damping, 0.0, 0.5, 0.02);
+        self.jensen_correction_weight = clean_clamp(self.jensen_correction_weight, 0.0, 1.0, 1.0);
+        self.prior_effort_weight = clean_clamp(self.prior_effort_weight, 0.0, 0.5, 0.15);
 
         self.autoplay = self.autoplay.sanitized();
         self.custom_subtags = self
@@ -1036,6 +1095,10 @@ pub struct PotentialBreakdown {
     pub friend_anchor_count: u16,
     #[serde(default)]
     pub friend_dispersion: Option<f64>,
+    #[serde(default)]
+    pub expected_logit: f64,
+    #[serde(default)]
+    pub pred_logit_std: f64,
     pub expected_pct: f64,
     pub target_rank: i64,
     pub base_gain_pts: i64,
@@ -1054,6 +1117,8 @@ pub struct PotentialBreakdown {
     pub readiness_factor: f64,
     pub trend_factor: f64,
     pub plateau_factor: f64,
+    #[serde(default = "default_one")]
+    pub effort_factor: f64,
     #[serde(default)]
     pub pb_age_days: Option<f64>,
     #[serde(default = "default_one")]
@@ -1120,14 +1185,53 @@ impl PotentialBreakdown {
     }
 }
 
+const MAX_RIDGE_TOKENS: usize = 384;
+const MIN_RIDGE_TOKEN_COUNT: usize = 10;
+const MIN_RIDGE_PLAYED_SCENARIOS: usize = 30;
+const FRIEND_SLOPE_PRIOR_MEAN: f64 = 0.45;
+const FRIEND_SLOPE_PRIOR_STRENGTH: f64 = 15.0;
+
+#[derive(Debug, Clone)]
+struct TokenRidgeModel {
+    mean_log_entries: f64,
+    vocab: HashMap<String, usize>,
+    weights: Vec<f64>, // [intercept, d_log_e, d_log_e^2, token_0, ..., token_{V-1}]
+}
+
+impl TokenRidgeModel {
+    fn predict_unplayed(&self, log_e: f64, features: &[String]) -> f64 {
+        let dl = log_e - self.mean_log_entries;
+        let mut pred = self.weights[0] + self.weights[1] * dl + self.weights[2] * dl * dl;
+        for feat in features {
+            if let Some(&col) = self.vocab.get(feat) {
+                pred += self.weights[col];
+            }
+        }
+        pred
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct FriendStats {
     count: usize,
     sum_diff_logit: f64,
-    var_logit: f64,
+    var_diff_logit: f64,
+    sum_x: f64,
+    sum_y: f64,
+    sum_xx: f64,
+    sum_xy: f64,
+    resid_var: f64,
 }
 
-/// Fitted per-user Potential v2 model across the loaded scenario catalog.
+#[derive(Debug, Clone, Copy)]
+struct PlayedEntry {
+    actual_pct: f64,
+    actual_logit: f64,
+    pop_loo: f64,
+    base_loo: f64,
+}
+
+/// Fitted per-user Potential v3 model across the loaded scenario catalog.
 #[derive(Debug, Clone)]
 pub struct PotentialModel {
     pub profile: PotentialProfile,
@@ -1143,8 +1247,11 @@ pub struct PotentialModel {
     aim_resid_cnt: HashMap<&'static str, usize>,
     tag_resid_sum: HashMap<String, f64>,
     tag_resid_cnt: HashMap<String, usize>,
+    token_ridge: Option<TokenRidgeModel>,
     friend_stats: HashMap<String, FriendStats>,
-    played_logits: HashMap<String, (f64, f64, f64)>, // lid -> (actual_pct, actual_logit, pop_base_logit)
+    played_entries: HashMap<String, PlayedEntry>,
+    loo_var_with_friends: f64,
+    loo_var_no_friends: f64,
 }
 
 impl PotentialModel {
@@ -1173,6 +1280,8 @@ impl PotentialModel {
             lid: &'a str,
             aim: &'static str,
             tags: Vec<String>,
+            ridge_feats: Vec<String>,
+            custom_logit_bias: f64,
             log_e: f64,
             pct: f64,
             logit_p: f64,
@@ -1191,8 +1300,9 @@ impl PotentialModel {
                 && let Some(pct) = calculate_rank_percentile(user.rank, sc.entries)
             {
                 let aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
-                let (tags, _, _) =
+                let (tags, custom_logit_bias, _) =
                     extract_all_subtags(&sc.name, sc.aim_type.as_deref(), &all_custom_rules);
+                let ridge_feats = extract_ridge_features(&sc.name, aim, &tags);
                 let log_e = (sc.entries.max(1) as f64).log10();
                 let logit_p = logit(pct / 100.0);
                 global_pct_sum += pct;
@@ -1202,6 +1312,8 @@ impl PotentialModel {
                     lid: sc.lid.as_str(),
                     aim,
                     tags,
+                    ridge_feats,
+                    custom_logit_bias,
                     log_e,
                     pct,
                     logit_p,
@@ -1233,17 +1345,14 @@ impl PotentialModel {
             (3.0, 2.0, 0.0, 0.0)
         };
 
-        // Pass 2: Aim residuals, sub-tag residuals, and friend offsets in logit space.
+        // Pass 2a: Strict LOO population curve + aim-type residuals.
+        let mut pop_loos: Vec<f64> = Vec::with_capacity(n_played);
+        let mut pop_resids: Vec<f64> = Vec::with_capacity(n_played);
         let mut aim_resid_sum: HashMap<&'static str, f64> = HashMap::new();
         let mut aim_resid_cnt: HashMap<&'static str, usize> = HashMap::new();
-        let mut tag_resid_sum: HashMap<String, f64> = HashMap::new();
-        let mut tag_resid_cnt: HashMap<String, usize> = HashMap::new();
-        let mut friend_acc: HashMap<String, (usize, f64, f64)> = HashMap::new(); // (n, sum, sum_sq)
-        let mut played_logits: HashMap<String, (f64, f64, f64)> = HashMap::with_capacity(n_played);
 
         for o in &obs {
             let zhat = intercept + slope * o.log_e;
-            // Strict LOO prediction for population curve via OLS leverage hat value.
             let h_ii = if n_played >= 3 {
                 (1.0 / n_played as f64 + (o.log_e - mean_log_entries).powi(2) / sxx_reg)
                     .clamp(0.0, 0.85)
@@ -1256,43 +1365,223 @@ impl PotentialModel {
                 zhat
             };
             let resid = o.logit_p - pop_loo;
+            pop_loos.push(pop_loo);
+            pop_resids.push(resid);
             *aim_resid_sum.entry(o.aim).or_insert(0.0) += resid;
             *aim_resid_cnt.entry(o.aim).or_insert(0) += 1;
+        }
+
+        // Pass 2b: Sequential post-aim sub-tag residuals (eliminates aim + subtag double-counting!).
+        let mut tag_resid_sum: HashMap<String, f64> = HashMap::new();
+        let mut tag_resid_cnt: HashMap<String, usize> = HashMap::new();
+        let mut aim_loos: Vec<f64> = Vec::with_capacity(n_played);
+        let mut post_aim_resids: Vec<f64> = Vec::with_capacity(n_played);
+
+        for (idx, o) in obs.iter().enumerate() {
+            let own_r = pop_resids[idx];
+            let aim_adj = if n_played >= 3 {
+                let ac = aim_resid_cnt
+                    .get(o.aim)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+                let asum = aim_resid_sum.get(o.aim).copied().unwrap_or(0.0) - own_r;
+                asum / (ac as f64 + profile.aim_resid_prior)
+            } else {
+                0.0
+            };
+            let post_aim = own_r - aim_adj;
+            aim_loos.push(aim_adj);
+            post_aim_resids.push(post_aim);
             for tag in &o.tags {
-                *tag_resid_sum.entry(tag.clone()).or_insert(0.0) += resid;
+                *tag_resid_sum.entry(tag.clone()).or_insert(0.0) += post_aim;
                 *tag_resid_cnt.entry(tag.clone()).or_insert(0) += 1;
             }
-            played_logits.insert(o.lid.to_string(), (o.pct, o.logit_p, pop_loo));
+        }
 
+        // Pass 2c: Optional joint auto-token ridge regression over `[1, d_logE, d_logE^2, aim, tags, tokens]`
+        // with exact Cholesky LOO hat leverage (zero leakage!).
+        let (token_ridge, ridge_loos) = if profile.token_ridge_weight > 0.0
+            && n_played >= MIN_RIDGE_PLAYED_SCENARIOS
+        {
+            let log_es: Vec<f64> = obs.iter().map(|o| o.log_e).collect();
+            let feat_refs: Vec<&[String]> = obs.iter().map(|o| o.ridge_feats.as_slice()).collect();
+            match fit_token_ridge_loo(
+                &log_es,
+                mean_log_entries,
+                &feat_refs,
+                &pop_resids,
+                profile.token_ridge_lambda,
+            ) {
+                Some((model, loos)) => (Some(model), Some(loos)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        // Pass 2d: Compute exact LOO `base_loo` for every played scenario & build `played_entries`.
+        let pop_w = profile.population_curve_weight;
+        let rw = if token_ridge.is_some() {
+            profile.token_ridge_weight
+        } else {
+            0.0
+        };
+        let mut played_entries: HashMap<String, PlayedEntry> = HashMap::with_capacity(n_played);
+        let mut base_loos: Vec<f64> = Vec::with_capacity(n_played);
+
+        for (idx, o) in obs.iter().enumerate() {
+            let peer_cnt = n_played.saturating_sub(1);
+            let flat_prior = if peer_cnt > 0 {
+                (global_pct_sum - o.pct) / peer_cnt as f64
+            } else {
+                50.0
+            };
+            let cat_cnt = aim_pct_cnt
+                .get(o.aim)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(1);
+            let cat_sum = aim_pct_sum.get(o.aim).copied().unwrap_or(0.0) - o.pct;
+            let flat_cat_pct =
+                ((cat_sum + 5.0 * flat_prior) / (cat_cnt as f64 + 5.0)).clamp(0.1, 99.9);
+
+            let pop_loo = if n_played >= 2 {
+                pop_loos[idx]
+            } else {
+                logit(flat_cat_pct / 100.0)
+            };
+            let pop_base = if pop_w >= 0.999 {
+                pop_loo
+            } else if pop_w <= 0.001 {
+                logit(flat_cat_pct / 100.0)
+            } else {
+                pop_w * pop_loo + (1.0 - pop_w) * logit(flat_cat_pct / 100.0)
+            };
+
+            let seq_tag_adj = if profile.subtag_weight > 0.0 && !o.tags.is_empty() && n_played >= 5
+            {
+                let mut sum_tag = 0.0;
+                for tag in &o.tags {
+                    let tc = tag_resid_cnt
+                        .get(tag)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(1);
+                    let tsum = tag_resid_sum.get(tag).copied().unwrap_or(0.0)
+                        - post_aim_resids[idx];
+                    sum_tag += tsum / (tc as f64 + profile.subtag_prior);
+                }
+                profile.subtag_weight * (sum_tag / o.tags.len() as f64)
+            } else {
+                0.0
+            };
+            let seq_adj = if pop_w > 0.001 && n_played >= 3 {
+                pop_w * aim_loos[idx] + seq_tag_adj
+            } else {
+                seq_tag_adj
+            };
+
+            let r_loo = ridge_loos.as_ref().map(|v| v[idx]);
+            let resid_adj = if let Some(rl) = r_loo {
+                (1.0 - rw) * seq_adj + rw * (pop_w * rl)
+            } else {
+                seq_adj
+            };
+            let base_loo = pop_base + resid_adj + o.custom_logit_bias;
+            base_loos.push(base_loo);
+            played_entries.insert(
+                o.lid.to_string(),
+                PlayedEntry {
+                    actual_pct: o.pct,
+                    actual_logit: o.logit_p,
+                    pop_loo,
+                    base_loo,
+                },
+            );
+        }
+
+        // Pass 3: Friend sufficient statistics for both legacy diff and empirical-Bayes residual slope.
+        struct FriendAcc {
+            count: usize,
+            sum_diff: f64,
+            sum_diff_sq: f64,
+            sum_x: f64,
+            sum_y: f64,
+            sum_xx: f64,
+            sum_xy: f64,
+            sum_yy: f64,
+        }
+        let mut friend_acc: HashMap<String, FriendAcc> = HashMap::new();
+
+        for (idx, o) in obs.iter().enumerate() {
+            let base_i = base_loos[idx];
+            let y_i = o.logit_p - base_i;
             for f in o.friends {
                 if let Some(fpct) = calculate_rank_percentile(f.rank, o.entries) {
-                    let diff = o.logit_p - logit(fpct / 100.0);
-                    let e = friend_acc.entry(f.friend.clone()).or_insert((0, 0.0, 0.0));
-                    e.0 += 1;
-                    e.1 += diff;
-                    e.2 += diff * diff;
+                    let fl = logit(fpct / 100.0);
+                    let diff = o.logit_p - fl;
+                    let x_i = fl - base_i;
+                    let e = friend_acc.entry(f.friend.clone()).or_insert(FriendAcc {
+                        count: 0,
+                        sum_diff: 0.0,
+                        sum_diff_sq: 0.0,
+                        sum_x: 0.0,
+                        sum_y: 0.0,
+                        sum_xx: 0.0,
+                        sum_xy: 0.0,
+                        sum_yy: 0.0,
+                    });
+                    e.count += 1;
+                    e.sum_diff += diff;
+                    e.sum_diff_sq += diff * diff;
+                    e.sum_x += x_i;
+                    e.sum_y += y_i;
+                    e.sum_xx += x_i * x_i;
+                    e.sum_xy += x_i * y_i;
+                    e.sum_yy += y_i * y_i;
                 }
             }
         }
 
         let mut friend_stats = HashMap::with_capacity(friend_acc.len());
         let mut qualified_friends = 0usize;
-        for (fname, (cnt, sum, sum_sq)) in friend_acc {
-            let var = if cnt > 1 {
-                let mean = sum / cnt as f64;
-                ((sum_sq - cnt as f64 * mean * mean) / (cnt - 1) as f64).max(0.05)
+        for (fname, a) in friend_acc {
+            let cnt_f = a.count as f64;
+            let var_diff = if a.count > 1 {
+                let mean = a.sum_diff / cnt_f;
+                ((a.sum_diff_sq - cnt_f * mean * mean) / (a.count - 1) as f64).max(0.05)
             } else {
                 2.0
             };
-            if cnt >= profile.min_friend_overlap {
+            let resid_var = if a.count >= 3 {
+                let mx = a.sum_x / cnt_f;
+                let my = a.sum_y / cnt_f;
+                let sxx = (a.sum_xx - cnt_f * mx * mx).max(0.0);
+                let sxy = a.sum_xy - cnt_f * mx * my;
+                let syy = (a.sum_yy - cnt_f * my * my).max(0.0);
+                let beta = ((sxy + FRIEND_SLOPE_PRIOR_STRENGTH * FRIEND_SLOPE_PRIOR_MEAN)
+                    / (sxx + FRIEND_SLOPE_PRIOR_STRENGTH))
+                    .clamp(0.0, 1.15);
+                let sse = (syy - 2.0 * beta * sxy + beta * beta * sxx).max(0.0);
+                (sse / (a.count - 2) as f64).max(0.05)
+            } else {
+                var_diff
+            };
+            if a.count >= profile.min_friend_overlap {
                 qualified_friends += 1;
             }
             friend_stats.insert(
                 fname,
                 FriendStats {
-                    count: cnt,
-                    sum_diff_logit: sum,
-                    var_logit: var,
+                    count: a.count,
+                    sum_diff_logit: a.sum_diff,
+                    var_diff_logit: var_diff,
+                    sum_x: a.sum_x,
+                    sum_y: a.sum_y,
+                    sum_xx: a.sum_xx,
+                    sum_xy: a.sum_xy,
+                    resid_var,
                 },
             );
         }
@@ -1307,7 +1596,7 @@ impl PotentialModel {
             pct_at_100k: sigmoid(intercept + slope * 5.0) * 100.0,
         };
 
-        Self {
+        let mut model = Self {
             profile,
             curve,
             formula,
@@ -1321,8 +1610,136 @@ impl PotentialModel {
             aim_resid_cnt,
             tag_resid_sum,
             tag_resid_cnt,
+            token_ridge,
             friend_stats,
-            played_logits,
+            played_entries,
+            loo_var_with_friends: 0.90,
+            loo_var_no_friends: 1.15,
+        };
+
+        // Pass 4: Measure strict LOO residual variance (with vs without friend anchors)
+        // for calibrated Jensen expectation `E[sigmoid(Z)]`.
+        if n_played >= 10 {
+            let mut sse_f = 0.0;
+            let mut cnt_f = 0usize;
+            let mut sse_0 = 0.0;
+            let mut cnt_0 = 0usize;
+            for (idx, o) in obs.iter().enumerate() {
+                let pe = model.played_entries.get(o.lid).copied();
+                let (pred_l, anchor_cnt, _, _) =
+                    model.eval_friend_consensus(o.friends, o.entries, base_loos[idx], pe);
+                let err = pred_l - o.logit_p;
+                if anchor_cnt > 0 {
+                    sse_f += err * err;
+                    cnt_f += 1;
+                } else {
+                    sse_0 += err * err;
+                    cnt_0 += 1;
+                }
+            }
+            model.loo_var_with_friends =
+                ((sse_f + 10.0 * 0.90) / (cnt_f as f64 + 10.0)).clamp(0.04, 2.5);
+            model.loo_var_no_friends =
+                ((sse_0 + 10.0 * 1.15) / (cnt_0 as f64 + 10.0)).clamp(0.04, 2.5);
+        }
+
+        model
+    }
+
+    fn eval_friend_consensus(
+        &self,
+        friends: &[FriendScore],
+        entries: i64,
+        base_logit: f64,
+        own_entry: Option<PlayedEntry>,
+    ) -> (f64, u16, Option<f64>, Option<f64>) {
+        let own_cnt = usize::from(own_entry.is_some());
+        let ss = self.profile.friend_slope_shrinkage;
+        let mut nw = 0.0;
+        let mut dw = 0.0;
+        let mut nw_sq = 0.0;
+        let mut anchor_cnt = 0u16;
+
+        if self.profile.friend_anchor_weight > 0.0 && !friends.is_empty() {
+            for f in friends {
+                let Some(fpct) = calculate_rank_percentile(f.rank, entries) else {
+                    continue;
+                };
+                let Some(st) = self.friend_stats.get(&f.friend) else {
+                    continue;
+                };
+                let n_other = st.count.saturating_sub(own_cnt);
+                if n_other < self.profile.min_friend_overlap {
+                    continue;
+                }
+                let fl = logit(fpct / 100.0);
+                let n_f = n_other as f64;
+
+                // Legacy fixed-slope (1.0) LOO estimate:
+                let sum_diff_other = match own_entry {
+                    Some(pe) => st.sum_diff_logit - (pe.actual_logit - fl),
+                    None => st.sum_diff_logit,
+                };
+                let est_legacy = fl + sum_diff_other / n_f;
+
+                // Empirical-Bayes shrunk residual-slope LOO estimate:
+                let est_slope = if ss > 1e-6 && n_other >= 3 {
+                    let (sx_loo, sy_loo, sxx_loo_raw, sxy_loo_raw) = match own_entry {
+                        Some(pe) => {
+                            let x_own = fl - pe.base_loo;
+                            let y_own = pe.actual_logit - pe.base_loo;
+                            (
+                                st.sum_x - x_own,
+                                st.sum_y - y_own,
+                                st.sum_xx - x_own * x_own,
+                                st.sum_xy - x_own * y_own,
+                            )
+                        }
+                        None => (st.sum_x, st.sum_y, st.sum_xx, st.sum_xy),
+                    };
+                    let mx_loo = sx_loo / n_f;
+                    let my_loo = sy_loo / n_f;
+                    let sxx_loo = (sxx_loo_raw - n_f * mx_loo * mx_loo).max(0.0);
+                    let sxy_loo = sxy_loo_raw - n_f * mx_loo * my_loo;
+                    let beta_loo = ((sxy_loo
+                        + FRIEND_SLOPE_PRIOR_STRENGTH * FRIEND_SLOPE_PRIOR_MEAN)
+                        / (sxx_loo + FRIEND_SLOPE_PRIOR_STRENGTH))
+                        .clamp(0.0, 1.15);
+                    let x_cur = fl - base_logit;
+                    base_logit + my_loo + beta_loo * (x_cur - mx_loo)
+                } else {
+                    est_legacy
+                };
+
+                let est_l = (1.0 - ss) * est_legacy + ss * est_slope;
+                let eff_var = (1.0 - ss) * st.var_diff_logit + ss * st.resid_var;
+                let w = (n_f / (n_f + self.profile.friend_overlap_prior))
+                    / (eff_var + self.profile.friend_var_floor);
+                nw += w * est_l;
+                nw_sq += w * est_l * est_l;
+                dw += w;
+                anchor_cnt = anchor_cnt.saturating_add(1);
+            }
+        }
+
+        if dw > 0.0 {
+            let mean_l = nw / dw;
+            let anchor_pct = Some(sigmoid(mean_l) * 100.0);
+            let disp = if anchor_cnt >= 2 {
+                let var_l = (nw_sq / dw - mean_l * mean_l).max(0.0);
+                Some(var_l.sqrt())
+            } else {
+                None
+            };
+            let damp = 1.0
+                + self.profile.friend_corr_damping * (anchor_cnt.saturating_sub(1) as f64);
+            let eff_dw = dw / damp;
+            let fw = self.profile.friend_anchor_weight;
+            let final_logit = (fw * eff_dw * mean_l + self.profile.friend_prior_precision * base_logit)
+                / (fw * eff_dw + self.profile.friend_prior_precision);
+            (final_logit, anchor_cnt, anchor_pct, disp)
+        } else {
+            (base_logit, 0, None, None)
         }
     }
 
@@ -1347,6 +1764,7 @@ impl PotentialModel {
             readiness_factor: 1.0,
             trend_factor: 1.0,
             plateau_factor: 1.0,
+            effort_factor: 1.0,
             pb_age_factor: 1.0,
             abort_factor: 1.0,
             popularity_factor: 1.0,
@@ -1371,10 +1789,13 @@ impl PotentialModel {
 
         let population = sc.entries as f64;
         let position = check_rank as f64;
-        let headroom = position - 1.0;
+        // Exact KovaaK's points formula (`entries - rank + 1`):
+        // unplayed max points = `entries` (rank #1), played max gain = `rank - 1`.
+        let headroom = if unplayed { population } else { position - 1.0 };
         bd.current_pct = valid_user.and_then(|u| calculate_rank_percentile(u.rank, sc.entries));
         if headroom <= 0.0 {
             bd.expected_pct = 100.0;
+            bd.expected_logit = logit(1.0);
             bd.target_rank = 1;
             return bd;
         }
@@ -1386,9 +1807,9 @@ impl PotentialModel {
         bd.matched_subtags = tags.clone();
 
         // 1. Flat category Bayesian average (used when population_curve_weight < 1.0 or N < 2).
-        let own_info = self.played_logits.get(&sc.lid).copied();
+        let own_info = self.played_entries.get(&sc.lid).copied();
         let own_cnt = usize::from(own_info.is_some());
-        let own_pct = own_info.map(|(p, _, _)| p).unwrap_or(0.0);
+        let own_pct = own_info.map(|pe| pe.actual_pct).unwrap_or(0.0);
         let peer_cnt = self.n_played.saturating_sub(own_cnt);
         let flat_prior = if peer_cnt > 0 {
             (self.global_pct_sum - own_pct) / peer_cnt as f64
@@ -1408,7 +1829,7 @@ impl PotentialModel {
         let log_e = (sc.entries.max(1) as f64).log10();
         let pop_logit = if self.n_played >= 2 {
             own_info
-                .map(|(_, _, pop_loo)| pop_loo)
+                .map(|pe| pe.pop_loo)
                 .unwrap_or_else(|| self.curve.intercept + self.curve.slope * log_e)
         } else {
             logit(flat_cat_pct / 100.0)
@@ -1418,7 +1839,7 @@ impl PotentialModel {
 
         // Blend population curve with flat category baseline per profile weight.
         let pop_w = self.profile.population_curve_weight;
-        let mut base_logit = if pop_w >= 0.999 {
+        let pop_base_logit = if pop_w >= 0.999 {
             pop_logit
         } else if pop_w <= 0.001 {
             logit(flat_cat_pct / 100.0)
@@ -1426,96 +1847,81 @@ impl PotentialModel {
             pop_w * pop_logit + (1.0 - pop_w) * logit(flat_cat_pct / 100.0)
         };
 
-        // 3. Aim-type + sub-tag residual adjustments in logit space (strict LOO).
-        let own_resid = own_info.map(|(_, actual_l, pop_l)| actual_l - pop_l).unwrap_or(0.0);
-        if pop_w > 0.001 && self.n_played >= 3 {
-            let ac = self
-                .aim_resid_cnt
-                .get(aim)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(own_cnt);
-            let asum = self.aim_resid_sum.get(aim).copied().unwrap_or(0.0) - own_resid;
-            let aim_adj = asum / (ac as f64 + self.profile.aim_resid_prior);
-            base_logit += pop_w * aim_adj;
-        }
+        // 3. Joint auto-token ridge + sequential post-aim sub-tag residuals (strict LOO, zero double-counting).
+        let base_logit = if let Some(pe) = own_info {
+            pe.base_loo
+        } else {
+            let aim_adj = if pop_w > 0.001 && self.n_played >= 3 {
+                let ac = self.aim_resid_cnt.get(aim).copied().unwrap_or(0);
+                let asum = self.aim_resid_sum.get(aim).copied().unwrap_or(0.0);
+                pop_w * (asum / (ac as f64 + self.profile.aim_resid_prior))
+            } else {
+                0.0
+            };
+            let tag_adj = if self.profile.subtag_weight > 0.0 && !tags.is_empty() && self.n_played >= 5
+            {
+                let mut sum_tag_adj = 0.0;
+                for tag in &tags {
+                    let tc = self.tag_resid_cnt.get(tag).copied().unwrap_or(0);
+                    let tsum = self.tag_resid_sum.get(tag).copied().unwrap_or(0.0);
+                    sum_tag_adj += tsum / (tc as f64 + self.profile.subtag_prior);
+                }
+                self.profile.subtag_weight * (sum_tag_adj / tags.len() as f64)
+            } else {
+                0.0
+            };
+            let seq_adj = aim_adj + tag_adj;
 
-        if self.profile.subtag_weight > 0.0 && !tags.is_empty() && self.n_played >= 5 {
-            let mut sum_tag_adj = 0.0;
-            for tag in &tags {
-                let tc = self
-                    .tag_resid_cnt
-                    .get(tag)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_sub(own_cnt);
-                let tsum = self.tag_resid_sum.get(tag).copied().unwrap_or(0.0) - own_resid;
-                sum_tag_adj += tsum / (tc as f64 + self.profile.subtag_prior);
-            }
-            base_logit += self.profile.subtag_weight * (sum_tag_adj / tags.len() as f64);
-        }
-        base_logit += custom_logit_bias;
+            let resid_adj = if let Some(ref ridge) = self.token_ridge {
+                let rw = self.profile.token_ridge_weight;
+                let feats = extract_ridge_features(&sc.name, aim, &tags);
+                let r_pred = pop_w * ridge.predict_unplayed(log_e, &feats);
+                (1.0 - rw) * seq_adj + rw * r_pred
+            } else {
+                seq_adj
+            };
+            pop_base_logit + resid_adj + custom_logit_bias
+        };
         bd.aim_subtag_pct = sigmoid(base_logit) * 100.0;
 
         // 4. Friend-anchored collaborative filtering in logit space (strict LOO) + dispersion.
-        let mut nw = 0.0;
-        let mut dw = 0.0;
-        let mut nw_sq = 0.0;
-        let mut anchor_cnt = 0u16;
-        if self.profile.friend_anchor_weight > 0.0 && !friends.is_empty() {
-            for f in friends {
-                let Some(fpct) = calculate_rank_percentile(f.rank, sc.entries) else {
-                    continue;
-                };
-                let Some(st) = self.friend_stats.get(&f.friend) else {
-                    continue;
-                };
-                let n_other = st.count.saturating_sub(own_cnt);
-                if n_other < self.profile.min_friend_overlap {
-                    continue;
-                }
-                let fl = logit(fpct / 100.0);
-                let sum_other = match own_info {
-                    Some((_, actual_l, _)) => st.sum_diff_logit - (actual_l - fl),
-                    None => st.sum_diff_logit,
-                };
-                let loo_offset = sum_other / n_other as f64;
-                let est_l = fl + loo_offset;
-                let w = (n_other as f64 / (n_other as f64 + self.profile.friend_overlap_prior))
-                    / (st.var_logit + self.profile.friend_var_floor);
-                nw += w * est_l;
-                nw_sq += w * est_l * est_l;
-                dw += w;
-                anchor_cnt = anchor_cnt.saturating_add(1);
-            }
-        }
+        let (final_logit, anchor_cnt, friend_anchor_pct, friend_dispersion) =
+            self.eval_friend_consensus(friends, sc.entries, base_logit, own_info);
         bd.friend_anchor_count = anchor_cnt;
-        let final_logit = if dw > 0.0 {
-            let mean_l = nw / dw;
-            bd.friend_anchor_pct = Some(sigmoid(mean_l) * 100.0);
-            if anchor_cnt >= 2 {
-                let var_l = (nw_sq / dw - mean_l * mean_l).max(0.0);
-                bd.friend_dispersion = Some(var_l.sqrt());
-            }
-            let fw = self.profile.friend_anchor_weight;
-            (fw * nw + self.profile.friend_prior_precision * base_logit)
-                / (fw * dw + self.profile.friend_prior_precision)
-        } else {
-            base_logit
-        };
+        bd.friend_anchor_pct = friend_anchor_pct;
+        bd.friend_dispersion = friend_dispersion;
+        bd.expected_logit = final_logit;
 
-        let target_pct = (sigmoid(final_logit) * 100.0).clamp(0.0, 100.0);
+        // 4b. Calibrated Jensen expectation `E[sigmoid(Z)]` via empirical LOO variance.
+        let pred_var = if anchor_cnt > 0 {
+            self.loo_var_with_friends
+        } else {
+            self.loo_var_no_friends
+        };
+        bd.pred_logit_std = pred_var.sqrt();
+        let jensen_ramp = if self.n_played >= 20 {
+            ((self.n_played as f64 - 19.0) / 20.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let jw = self.profile.jensen_correction_weight * jensen_ramp;
+        let jensen_denom = (1.0 + std::f64::consts::FRAC_PI_8 * jw * pred_var).sqrt();
+        let target_pct = (sigmoid(final_logit / jensen_denom) * 100.0).clamp(0.0, 100.0);
         bd.expected_pct = target_pct;
 
-        // 5. Base rank-point opportunity.
+        // 5. Base rank-point opportunity (keeping unplayed priority multiplier separate from headroom cap!).
         let target_rank = (population * ((100.0 - target_pct) / 100.0) - 1e-9)
             .ceil()
             .max(1.0);
         bd.target_rank = target_rank as i64;
 
-        let raw_gap = (position - target_rank).max(0.0);
+        let raw_gap = if unplayed {
+            (population + 1.0 - target_rank).clamp(0.0, population)
+        } else {
+            (position - target_rank).max(0.0)
+        };
         let mut base_potential = if unplayed {
-            raw_gap * self.profile.unplayed_multiplier
+            raw_gap
         } else {
             let stretch = headroom * self.profile.stretch_floor;
             if stretch > raw_gap {
@@ -1662,17 +2068,23 @@ impl PotentialModel {
             }
         }
 
-        // 6c. Popularity growth signal (growing scenarios yield passive compounding points).
+        // 6c. Popularity growth signal (log-scaled daily entries + relative daily growth rate).
         if self.profile.popularity_growth_weight > 0.0
             && (sc.popularity_trend > 0.0 || sc.new_entries_24h > 0)
         {
-            let trend_signal = (sc.popularity_trend.max(0.0) / 1.5).clamp(0.0, 1.0);
-            let daily_signal = if sc.entries > 0 {
-                ((sc.new_entries_24h.max(0) as f64 / sc.entries as f64) * 50.0).clamp(0.0, 1.0)
+            let pop_daily = sc.popularity_trend.max(0.0);
+            // Protect against stale multi-week `new_entries_24h` snapshots by bounding against pop_trend
+            // whenever pop_trend is already substantial (>2 entries/day).
+            let daily_24h = if pop_daily > 2.0 {
+                (sc.new_entries_24h.max(0) as f64).min(pop_daily * 3.0)
             } else {
-                0.0
+                sc.new_entries_24h.max(0) as f64
             };
-            let growth = (0.65 * trend_signal + 0.35 * daily_signal).clamp(0.0, 1.0);
+            let eff_daily = pop_daily.max(daily_24h);
+            let abs_signal = ((eff_daily + 1.0).log10() / 3.0).clamp(0.0, 1.0);
+            let rel_rate = eff_daily / (sc.entries.max(100) as f64);
+            let rel_signal = ((rel_rate * 200.0).ln_1p() / 2.5).clamp(0.0, 1.0);
+            let growth = (0.55 * abs_signal + 0.45 * rel_signal).clamp(0.0, 1.0);
             bd.popularity_factor = 1.0 + self.profile.popularity_growth_weight * growth;
         }
 
@@ -1686,7 +2098,7 @@ impl PotentialModel {
             base_potential *= disp_mult;
         }
 
-        // 7. Clean local stats modifiers (plateau, PB readiness, trend, abort friction, duration pts/min).
+        // 7. Clean local stats modifiers (plateau, prior effort, PB readiness, trend, abort friction, duration).
         if let Some(ls) = lstats {
             bd.clean_runs = ls.pb_observations;
             bd.duration_secs = ls.median_duration_secs;
@@ -1727,6 +2139,25 @@ impl PotentialModel {
                         (1.0 - self.profile.plateau_max_penalty * decay).clamp(0.15, 1.0);
                 }
 
+                // Prior-effort modifier: cold 1–2 run played maps get a follow-up boost (Run 2 beats
+                // Run 1 ~90% of the time), while freshly grinded PBs (`>= 5` runs) decay via order statistics.
+                if self.profile.prior_effort_weight > 0.0 && ls.pb_observations > 0 {
+                    let pe_w = self.profile.prior_effort_weight;
+                    bd.effort_factor = match ls.pb_observations {
+                        1 => (1.0 + pe_w * 0.80).clamp(1.0, 1.40),
+                        2 => (1.0 + pe_w * 0.30).clamp(1.0, 1.20),
+                        3..=4 => 1.0,
+                        runs => {
+                            let freshness = bd
+                                .pb_age_days
+                                .map(|d| (-d / 180.0).exp())
+                                .unwrap_or(1.0);
+                            let log_excess = ((runs as f64 / 4.0).ln() / 2.0).clamp(0.0, 1.5);
+                            (1.0 - pe_w * freshness * log_excess).clamp(0.65, 1.0)
+                        }
+                    };
+                }
+
                 // PB Readiness: clean recent median / true PB.
                 if ls.recent_sample_count >= 3
                     && let (Some(med), Some(best)) = (ls.recent_median_score, true_pb)
@@ -1763,33 +2194,49 @@ impl PotentialModel {
             bd.duration_inferred = true;
         }
 
-        // Duration normalization (pts per reference minute).
+        // Wall-clock overhead-aware duration normalization:
+        // `(ref_secs + overhead) / (dur + overhead)` reflects true pts/wall-minute.
         if self.profile.duration_normalize
             && let Some(dur) = bd.duration_secs
             && dur >= 3.0
             && dur.is_finite()
         {
-            bd.duration_factor = (self.profile.reference_duration_secs / dur)
+            let ovh = self.profile.duration_overhead_secs.max(0.0);
+            bd.duration_factor = ((self.profile.reference_duration_secs + ovh) / (dur + ovh))
                 .clamp(self.profile.duration_min_factor, self.profile.duration_max_factor);
         }
 
-        // 8. Final priority score (with optional declarative override / custom formula script).
+        // 8. Final priority score (with strategic unplayed_multiplier applied AFTER physical headroom cap
+        //    so `unplayed_multiplier > 1.0` scales priority instead of saturating scenarios flat at `E`).
+        let unplayed_prio = if unplayed {
+            self.profile.unplayed_multiplier
+        } else {
+            1.0
+        };
         let override_mult = lookup_scenario_override(&self.profile, self.rules.as_deref(), sc)
             * custom_tag_mult;
         let adjusted_pts = (base_potential
             * bd.leverage_factor
             * bd.plateau_factor
+            * bd.effort_factor
             * bd.readiness_factor
             * bd.trend_factor
             * bd.pb_age_factor
             * bd.popularity_factor
             * bd.abort_factor)
             .min(headroom);
-        let default_final_val = adjusted_pts * bd.duration_factor * override_mult;
+        let default_final_val = adjusted_pts * bd.duration_factor * unplayed_prio * override_mult;
 
         let effective_val = if let Some(ref formula) = self.formula {
-            let features =
-                build_formula_features(sc, &bd, check_rank, headroom, raw_gap, default_final_val);
+            let features = build_formula_features(
+                sc,
+                &bd,
+                check_rank,
+                headroom,
+                raw_gap,
+                default_final_val,
+                self.profile.duration_overhead_secs,
+            );
             match formula.eval(&features) {
                 Ok(v) if v.is_finite() => {
                     bd.used_custom_formula = true;
@@ -1802,8 +2249,11 @@ impl PotentialModel {
         };
 
         bd.final_potential = if effective_val > 0.0 {
-            let max_cap = (headroom * bd.duration_factor.max(1.0) * override_mult.max(1.0))
-                .ceil() as i64;
+            let max_cap = (headroom
+                * bd.duration_factor.max(1.0)
+                * unplayed_prio.max(1.0)
+                * override_mult.max(1.0))
+            .ceil() as i64;
             (effective_val.round_ties_even() as i64).clamp(1, max_cap.max(1))
         } else {
             0
@@ -1813,13 +2263,14 @@ impl PotentialModel {
     }
 }
 
-fn build_formula_features(
+pub(crate) fn build_formula_features(
     sc: &ScenarioRecord,
     bd: &PotentialBreakdown,
     rank: i64,
     headroom: f64,
     raw_gap: f64,
     default_potential: f64,
+    duration_overhead_secs: f64,
 ) -> FormulaFeatures {
     let mut f = FormulaFeatures::default();
     let entries_f = sc.entries.max(0) as f64;
@@ -1909,8 +2360,219 @@ fn build_formula_features(
     f.set(var_idx::ABORT_RATE, bd.abort_rate.unwrap_or(0.0));
     f.set(var_idx::ABORT_FACTOR, bd.abort_factor);
     f.set(var_idx::DEFAULT_POTENTIAL, default_potential);
+    f.set(var_idx::PRED_LOGIT_STD, bd.pred_logit_std);
+    f.set(var_idx::EFFORT_FACTOR, bd.effort_factor);
+    f.set(var_idx::DURATION_OVERHEAD_SECS, duration_overhead_secs);
     f.tags = bd.matched_subtags.clone();
     f
+}
+
+/// Extract deduplicated sparse indicator features for joint token/aim/subtag ridge regression.
+fn extract_ridge_features(name: &str, aim: &'static str, tags: &[String]) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(12);
+    let aim_feat = format!("__aim_{}", aim.to_ascii_lowercase().replace([' ', '/'], "_"));
+    seen.insert(aim_feat);
+    for tag in tags {
+        seen.insert(format!("__tag_{tag}"));
+    }
+    for tok in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.len() >= 2 {
+            seen.insert(tok.to_ascii_lowercase());
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Fit exact joint ridge regression `(X^T X + Lambda) w = X^T y` via Cholesky factorization
+/// and return `(model, exact_loo_predictions)` in ~5–12 ms on 7k+ scenarios with zero dependencies.
+fn fit_token_ridge_loo(
+    log_es: &[f64],
+    mean_log_e: f64,
+    feat_rows: &[&[String]],
+    y: &[f64],
+    lambda: f64,
+) -> Option<(TokenRidgeModel, Vec<f64>)> {
+    let n = y.len();
+    if n < MIN_RIDGE_PLAYED_SCENARIOS || log_es.len() != n || feat_rows.len() != n {
+        return None;
+    }
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for row in feat_rows {
+        for f in *row {
+            *counts.entry(f.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut kept: Vec<(&str, usize)> = counts
+        .into_iter()
+        .filter(|&(_, c)| c >= MIN_RIDGE_TOKEN_COUNT && c < n)
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    kept.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    kept.truncate(MAX_RIDGE_TOKENS);
+
+    let mut vocab: HashMap<String, usize> = HashMap::with_capacity(kept.len());
+    for (idx, (tok, _)) in kept.iter().enumerate() {
+        vocab.insert((*tok).to_string(), idx + 3);
+    }
+    let d = kept.len() + 3;
+
+    // Encode each row's active column indices once.
+    let mut row_cols: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for row in feat_rows {
+        let mut cols = Vec::with_capacity(row.len());
+        for f in *row {
+            if let Some(&col) = vocab.get(f.as_str()) {
+                cols.push(col);
+            }
+        }
+        cols.sort_unstable();
+        cols.dedup();
+        row_cols.push(cols);
+    }
+
+    // Build symmetric normal matrix A = X^T X + Lambda and RHS b = X^T y.
+    let mut a = vec![0.0f64; d * d];
+    let mut b = vec![0.0f64; d];
+    let mut active: Vec<(usize, f64)> = Vec::with_capacity(24);
+    for i in 0..n {
+        let dl = log_es[i] - mean_log_e;
+        let yi = y[i];
+        active.clear();
+        active.push((0, 1.0));
+        active.push((1, dl));
+        active.push((2, dl * dl));
+        for &col in &row_cols[i] {
+            active.push((col, 1.0));
+        }
+        for p in 0..active.len() {
+            let (cp, vp) = active[p];
+            b[cp] += vp * yi;
+            let row_off = cp * d;
+            for &(cq, vq) in &active[..=p] {
+                a[row_off + cq] += vp * vq;
+            }
+        }
+    }
+    // Diagonal ridge penalties.
+    a[0] += 0.01;
+    a[d + 1] += 2.0;
+    a[2 * d + 2] += 5.0;
+    for j in 3..d {
+        a[j * d + j] += lambda;
+    }
+
+    // Cholesky factorization: A = L * L^T (lower triangle).
+    let mut l = vec![0.0f64; d * d];
+    for j in 0..d {
+        let mut sum = a[j * d + j];
+        let j_off = j * d;
+        for k in 0..j {
+            let ljk = l[j_off + k];
+            sum -= ljk * ljk;
+        }
+        if sum <= 1e-12 || !sum.is_finite() {
+            return None;
+        }
+        let diag = sum.sqrt();
+        l[j_off + j] = diag;
+        let inv_diag = 1.0 / diag;
+        for i in (j + 1)..d {
+            let i_off = i * d;
+            let mut s = a[i_off + j];
+            for k in 0..j {
+                s -= l[i_off + k] * l[j_off + k];
+            }
+            l[i_off + j] = s * inv_diag;
+        }
+    }
+
+    // Solve L u = b, then L^T w = u.
+    let mut u = vec![0.0f64; d];
+    for i in 0..d {
+        let mut s = b[i];
+        let i_off = i * d;
+        for k in 0..i {
+            s -= l[i_off + k] * u[k];
+        }
+        u[i] = s / l[i_off + i];
+    }
+    let mut w = vec![0.0f64; d];
+    for i in (0..d).rev() {
+        let mut s = u[i];
+        for k in (i + 1)..d {
+            s -= l[k * d + i] * w[k];
+        }
+        w[i] = s / l[i * d + i];
+    }
+
+    // Invert lower-triangular L into transposed layout `linv_t[j * d + k] = (L^-1)_{k, j}`
+    // so `A^-1[i, j] = dot(linv_t[i][i..d], linv_t[j][i..d])` streams contiguously!
+    let mut linv_t = vec![0.0f64; d * d];
+    for j in 0..d {
+        let j_row = j * d;
+        linv_t[j_row + j] = 1.0 / l[j * d + j];
+        for i in (j + 1)..d {
+            let i_off = i * d;
+            let mut s = 0.0;
+            for k in j..i {
+                s += l[i_off + k] * linv_t[j_row + k];
+            }
+            linv_t[j_row + i] = -s / l[i_off + i];
+        }
+    }
+
+    let mut ainv = vec![0.0f64; d * d];
+    for i in 0..d {
+        let ri = &linv_t[i * d..i * d + d];
+        for j in 0..=i {
+            let rj = &linv_t[j * d..j * d + d];
+            let mut s = 0.0;
+            for k in i..d {
+                s += ri[k] * rj[k];
+            }
+            ainv[i * d + j] = s;
+            ainv[j * d + i] = s;
+        }
+    }
+
+    // Exact LOO predictions via Hat matrix diagonal h_ii = x_i^T A^-1 x_i.
+    let mut loo_preds = Vec::with_capacity(n);
+    for i in 0..n {
+        let dl = log_es[i] - mean_log_e;
+        active.clear();
+        active.push((0, 1.0));
+        active.push((1, dl));
+        active.push((2, dl * dl));
+        for &col in &row_cols[i] {
+            active.push((col, 1.0));
+        }
+        let mut yhat = 0.0;
+        let mut h_ii = 0.0;
+        for p in 0..active.len() {
+            let (cp, vp) = active[p];
+            yhat += vp * w[cp];
+            let row_off = cp * d;
+            h_ii += vp * vp * ainv[row_off + cp];
+            for &(cq, vq) in &active[..p] {
+                h_ii += 2.0 * vp * vq * ainv[row_off + cq];
+            }
+        }
+        let h_clamped = h_ii.clamp(0.0, 0.90);
+        let loo = y[i] - (y[i] - yhat) / (1.0 - h_clamped);
+        loo_preds.push(if loo.is_finite() { loo } else { yhat });
+    }
+
+    Some((
+        TokenRidgeModel {
+            mean_log_entries: mean_log_e,
+            vocab,
+            weights: w,
+        },
+        loo_preds,
+    ))
 }
 
 fn collect_custom_rules<'a>(
@@ -1967,6 +2629,8 @@ pub fn parse_pb_age_days(date_str: &str, ref_date: NaiveDate) -> Option<f64> {
 }
 
 /// Compute `(mean, sample_std, zscore_to_pb, empirical_pb_prob)` from >= 3 clean recent scores.
+/// Detects strong upward learning ramps (`n >= 4`, linear `R^2 > 0.65`, positive slope) so an
+/// improving sequence like `[70, 85, 95, 100]` projects forward instead of assuming stationarity.
 pub fn compute_score_distribution(
     clean_scores: &[f64],
     true_pb: f64,
@@ -1989,14 +2653,41 @@ pub fn compute_score_distribution(
     if std <= 1e-6 || !std.is_finite() {
         return None;
     }
-    let z = ((true_pb - mean) / std).clamp(-4.0, 6.0);
+
+    // Trend-aware next-run center when >= 4 clean runs show a clear monotonic learning curve.
+    let mut next_center = mean;
+    if vals.len() >= 4 {
+        let mx = (n - 1.0) * 0.5;
+        let mut sxx = 0.0;
+        let mut sxy = 0.0;
+        let mut syy = 0.0;
+        for (i, &y) in vals.iter().enumerate() {
+            let dx = i as f64 - mx;
+            let dy = y - mean;
+            sxx += dx * dx;
+            sxy += dx * dy;
+            syy += dy * dy;
+        }
+        if sxx > 1e-12 && syy > 1e-12 {
+            let slope = sxy / sxx;
+            let r2 = (sxy * sxy) / (sxx * syy);
+            if slope > 0.0 && r2 > 0.65 {
+                let ramp_weight = ((r2 - 0.65) / 0.30).clamp(0.0, 1.0) * (n / (n + 3.0));
+                let projected = mean + slope * (n - mx);
+                let lift = (projected - mean).clamp(0.0, std * 1.25);
+                next_center = mean + ramp_weight * lift;
+            }
+        }
+    }
+
+    let z = ((true_pb - next_center) / std).clamp(-4.0, 6.0);
     let prob = (1.0 - normal_cdf(z)).clamp(0.01, 0.95);
     Some((mean, std, z, prob))
 }
 
 /// Infer scenario duration in seconds from explicit duration tokens in its name
 /// (e.g., `"30s"`, `"15sec"`, `"2 min"`, `"3m"`, `"endurance"`), avoiding false positives
-/// like `"1w6ts"`, `"S5"`, `"50cm"`, `"180"`, or `"360"`.
+/// like `"1w6ts"`, `"S5"`, `"50cm"`, `"5m"`/`"10m"` (distance in meters), `"180"`, or `"360"`.
 pub fn infer_duration_secs_from_name(name: &str) -> Option<f64> {
     let lower = name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -2030,7 +2721,8 @@ pub fn infer_duration_secs_from_name(name: &str) -> Option<f64> {
                     "sec" | "secs" | "second" | "seconds" if (5.0..=600.0).contains(&val) => {
                         Some(val)
                     }
-                    "m" if !had_space && (1.0..=10.0).contains(&val) => Some(val * 60.0),
+                    // Restrict bare `m` to 1..=3 so distance-in-meters drills (`5m`, `10m`) aren't misread as 300s/600s.
+                    "m" if !had_space && (1.0..=3.0).contains(&val) => Some(val * 60.0),
                     "min" | "mins" | "minute" | "minutes" if (1.0..=15.0).contains(&val) => {
                         Some(val * 60.0)
                     }
@@ -2135,6 +2827,7 @@ pub fn extract_subtags(scenario_name: &str, raw_aim_type: Option<&str>) -> Vec<&
 
     if has_word("static")
         || has_word("1wall")
+        || combo.contains("1wall")
         || has_word("wws")
         || combo.contains("wide wall")
         || has_word("6t")
@@ -2165,6 +2858,7 @@ pub fn extract_subtags(scenario_name: &str, raw_aim_type: Option<&str>) -> Vec<&
         out.push("bounce");
     }
     if has_word("smooth")
+        || has_word("smoothness")
         || has_word("smoothbot")
         || has_word("centering")
         || has_word("centered")
@@ -2185,6 +2879,9 @@ pub fn extract_subtags(scenario_name: &str, raw_aim_type: Option<&str>) -> Vec<&
         || combo.contains("cata ic")
     {
         out.push("reactive");
+    }
+    if has_word("dodge") {
+        out.push("dodge");
     }
     if has_word("lg")
         || has_word("lgc3")
@@ -2207,16 +2904,7 @@ pub fn extract_subtags(scenario_name: &str, raw_aim_type: Option<&str>) -> Vec<&
         || has_word("switch")
         || combo.contains("switching")
         || has_word("kin")
-        || has_word("voxts")
-        || has_word("devts")
-        || has_word("patts")
-        || has_word("psalmts")
-        || has_word("dotts")
-        || has_word("evats")
-        || has_word("pokets")
-        || has_word("edts")
-        || combo.contains("ts ")
-        || combo.ends_with("ts")
+        || has_camel_ts_token(scenario_name)
     {
         out.push("ts_switch");
     }
@@ -2228,6 +2916,32 @@ pub fn extract_subtags(scenario_name: &str, raw_aim_type: Option<&str>) -> Vec<&
         || has_word("aimlabs")
     {
         out.push("vt_bench");
+    }
+    if has_word("entry")
+        || has_word("initiate")
+        || has_word("novice")
+        || has_word("beginner")
+        || has_word("bronze")
+        || has_word("iron")
+    {
+        out.push("tier_entry");
+    }
+    if has_word("intermediate")
+        || has_word("adept")
+        || has_word("platinum")
+        || has_word("diamond")
+    {
+        out.push("tier_inter");
+    }
+    if has_word("advanced")
+        || has_word("master")
+        || has_word("grandmaster")
+        || has_word("nova")
+        || has_word("astra")
+        || has_word("celestial")
+        || has_word("elite")
+    {
+        out.push("tier_adv");
     }
     if combo.contains("extra small")
         || has_word("xs")
@@ -2317,6 +3031,42 @@ mod tests {
         assert_eq!(infer_duration_secs_from_name("VT Air Angelic Novice S5"), None);
         assert_eq!(infer_duration_secs_from_name("Flower Easier 50cm"), None);
         assert_eq!(infer_duration_secs_from_name("Centering I 180"), None);
+        // Distance-in-meters drills must not be misread as 300s/600s minutes.
+        assert_eq!(
+            infer_duration_secs_from_name("Valorant Strafe Guardian 10m - AD spam MBS (boON's)"),
+            None
+        );
+        assert_eq!(infer_duration_secs_from_name("Val Track Short Strafes - 5m"), None);
+    }
+
+    #[test]
+    fn subtags_avoid_ts_false_positives_and_detect_benchmark_tiers() {
+        let t1 = extract_subtags("1wall 6targets small", Some("Clicking"));
+        assert!(t1.contains(&"static_1w"));
+        assert!(!t1.contains(&"ts_switch"), "targets must not trigger ts_switch: {t1:?}");
+
+        let t2 = extract_subtags("1wall6targets TE", Some("Clicking"));
+        assert!(t2.contains(&"static_1w"));
+        assert!(!t2.contains(&"ts_switch"));
+
+        let t3 = extract_subtags("Close Fast Colosseum Robots", None);
+        assert!(!t3.contains(&"ts_switch"), "robots must not trigger ts_switch: {t3:?}");
+
+        let t4 = extract_subtags("1w6ts reload v2", Some("Clicking"));
+        assert!(t4.contains(&"static_1w"));
+        assert!(!t4.contains(&"ts_switch"), "1w6ts is static clicking, not ts_switch");
+
+        let t5 = extract_subtags("Amare beanTS Smooth 30s", Some("Target Switching"));
+        assert!(t5.contains(&"ts_switch"));
+        assert!(t5.contains(&"smooth"));
+
+        let t6 = extract_subtags("Smoothness Training 60", None);
+        assert!(t6.contains(&"smooth"));
+
+        assert!(extract_subtags("VT Pasu Dodge Novice", None).contains(&"tier_entry"));
+        assert!(extract_subtags("VT Pasu Dodge Novice", None).contains(&"dodge"));
+        assert!(extract_subtags("VT voxTS Intermediate S5", None).contains(&"tier_inter"));
+        assert!(extract_subtags("VT Smoothbot Advanced S5", None).contains(&"tier_adv"));
     }
 
     #[test]
@@ -2332,6 +3082,12 @@ mod tests {
         assert!(std > 1.0);
         assert!(z > 1.5 && z < 2.5);
         assert!(prob > 0.01 && prob < 0.10);
+
+        // Strong upward learning ramp yields much higher PB odds than stationary average.
+        let (_, _, z_ramp, prob_ramp) =
+            compute_score_distribution(&[70.0, 82.0, 92.0, 100.0], 100.0).unwrap();
+        assert!(z_ramp < 0.6, "ramp z should project forward, got {z_ramp}");
+        assert!(prob_ramp > 0.25, "ramp prob should be high, got {prob_ramp}");
     }
 
     #[test]

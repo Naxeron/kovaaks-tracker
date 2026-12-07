@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use crate::config::load_config;
 use crate::db::{
     CacheDb, ProfileSnapshotRecord, ScenarioRecord, ScoreEventRecord, ScoreRecord, UserActionRecord,
+    UserScore,
 };
 use crate::formula_expr::{CompiledFormula, POTENTIAL_FORMULA_FILENAME, load_formula_file};
 use crate::potential::{
     POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME, PotentialBreakdown, PotentialModel,
-    PotentialProfile, PotentialRules, load_potential_profile, load_potential_rules, logit,
-    played_capture_probability_curved, save_potential_profile,
+    PotentialProfile, PotentialRules, build_formula_features, load_potential_profile,
+    load_potential_rules, logit, played_capture_probability_curved, save_potential_profile,
 };
 use crate::scoring::{calculate_rank_percentile, clean_aim_type, format_with_commas, normalize_scenario_name};
 use crate::stats::{LocalScenarioStats, LocalStatRecord, median_f64};
@@ -313,7 +314,11 @@ pub fn evaluate_model(
             let ep = bd.expected_pct;
             let pe = ep - actual_pct;
             let al = logit(actual_pct / 100.0);
-            let el = logit(ep / 100.0);
+            let el = if bd.expected_logit.is_finite() && bd.expected_logit != 0.0 {
+                bd.expected_logit
+            } else {
+                logit(ep / 100.0)
+            };
             let le = el - al;
 
             loo_n += 1;
@@ -431,8 +436,8 @@ pub fn evaluate_model(
         by_aim_type,
     };
 
-    // 2. Historical local_run replay.
-    let replay = evaluate_historical_replay(dataset, &model, &sanitized);
+    // 2. Historical local_run replay (honoring custom `.expr` formula & full pre-run features).
+    let replay = evaluate_historical_replay(dataset, &model, &sanitized, formula.as_deref());
 
     // 3. Sort ranked queue descending by final_potential (tie-break by entries desc).
     ranked.sort_by(|a, b| {
@@ -483,6 +488,7 @@ fn evaluate_historical_replay(
     dataset: &EvalDataset,
     model: &PotentialModel,
     profile: &PotentialProfile,
+    formula: Option<&CompiledFormula>,
 ) -> ReplaySummary {
     let sc_by_lid: HashMap<&str, &ScenarioRecord> = dataset
         .scenarios
@@ -504,7 +510,8 @@ fn evaluate_historical_replay(
 
     let mut logged_ae_sum = 0.0;
     let mut logged_ae_cnt = 0usize;
-    let mut cand_pairs: Vec<(f64, f64)> = Vec::new(); // (candidate_pred, actual_gain)
+    let mut cal_pairs: Vec<(f64, f64)> = Vec::new(); // (pred_pts_per_run, actual_gain)
+    let mut rank_pairs: Vec<(f64, f64)> = Vec::new(); // (pred_priority, actual_rate_gain)
     let mut unpl_pred_sum = 0.0;
     let mut unpl_act_sum = 0.0;
 
@@ -553,38 +560,67 @@ fn evaluate_historical_replay(
             pe.4 += 1;
         }
 
-        // Re-score this historical run under the candidate profile/model!
-        if let Some(cand_pred) = replay_event_prediction(ev, sc_by_lid.get(ev.lid.as_str()).copied(), model, profile) {
-            cand_pairs.push((cand_pred, gain as f64));
-            if is_unpl && cand_pred > 0.0 {
-                unpl_pred_sum += cand_pred;
+        // Re-score this historical run under the candidate profile/model/formula!
+        if let Some((pred_per_run, pred_priority)) = replay_event_prediction(
+            ev,
+            sc_by_lid.get(ev.lid.as_str()).copied(),
+            dataset.scores.get(&ev.lid),
+            model,
+            profile,
+            formula,
+        ) {
+            // If a custom `.expr` formula is active, compare its direct output for both MAE and ranking;
+            // otherwise calibrate MAE on physical pts/run and ranking on overhead-normalized pts/min.
+            let mae_pred = if formula.is_some() {
+                pred_priority
+            } else {
+                pred_per_run
+            };
+            cal_pairs.push((mae_pred, gain as f64));
+            let actual_rate = if let Some(dur) = ev.run_duration_secs
+                && dur >= 3.0
+                && dur.is_finite()
+                && profile.duration_normalize
+            {
+                let eff_ovh = ev
+                    .overhead_secs
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(profile.duration_overhead_secs)
+                    .clamp(0.0, 120.0);
+                gain as f64 * (profile.reference_duration_secs + eff_ovh) / (dur + eff_ovh)
+            } else {
+                gain as f64
+            };
+            rank_pairs.push((pred_priority, actual_rate));
+            if is_unpl && pred_per_run > 0.0 {
+                unpl_pred_sum += pred_per_run;
                 unpl_act_sum += gain as f64;
             }
         }
     }
 
-    let candidate_replay_mae = (!cand_pairs.is_empty()).then(|| {
-        cand_pairs
+    let candidate_replay_mae = (!cal_pairs.is_empty()).then(|| {
+        cal_pairs
             .iter()
             .map(|(p, a)| (a - p).abs())
             .sum::<f64>()
-            / cand_pairs.len() as f64
+            / cal_pairs.len() as f64
     });
 
-    let candidate_spearman_rho = if cand_pairs.len() >= 4 {
-        spearman_correlation(&cand_pairs)
+    let candidate_spearman_rho = if rank_pairs.len() >= 4 {
+        spearman_correlation(&rank_pairs)
     } else {
         None
     };
 
-    let candidate_ndcg_at_10 = if cand_pairs.len() >= 4 {
-        ndcg_at_k(&cand_pairs, 10)
+    let candidate_ndcg_at_10 = if rank_pairs.len() >= 4 {
+        ndcg_at_k(&rank_pairs, 10)
     } else {
         None
     };
 
-    let (top_half_avg_gain, bottom_half_avg_gain) = if cand_pairs.len() >= 4 {
-        let mut sorted = cand_pairs.clone();
+    let (top_half_avg_gain, bottom_half_avg_gain) = if rank_pairs.len() >= 4 {
+        let mut sorted = rank_pairs.clone();
         sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
         let half = sorted.len() / 2;
         let top_avg = sorted[..half].iter().map(|(_, a)| *a).sum::<f64>() / half as f64;
@@ -634,150 +670,300 @@ fn evaluate_historical_replay(
     }
 }
 
-/// Re-evaluate a logged `local_run` event under `model` / `profile` using its pre-run state.
+/// Re-evaluate a logged `local_run` event under `model` / `profile` / optional custom `formula`.
+/// Returns `(expected_pts_per_run, final_priority_potential)`.
 fn replay_event_prediction(
     ev: &ScoreEventRecord,
     sc_opt: Option<&ScenarioRecord>,
+    cached_score: Option<&ScoreRecord>,
     model: &PotentialModel,
     profile: &PotentialProfile,
-) -> Option<f64> {
+    formula: Option<&CompiledFormula>,
+) -> Option<(f64, f64)> {
     let entries = ev.entries_after;
     if entries <= 0 {
         return None;
     }
 
     // Prefer re-scoring from the exact pre-play breakdown if present (captures pre-run PB age,
-    // empirical PB prob, readiness, plateau, tie walls, leverage, duration!).
+    // empirical PB prob, readiness, plateau, tie walls, leverage, duration, effort!).
     if let Some(raw_bd) = ev.breakdown_before_json.as_deref()
         && let Ok(bd) = serde_json::from_str::<PotentialBreakdown>(raw_bd)
         && bd.expected_pct > 0.0
         && bd.expected_pct < 100.0
     {
-        return Some(rescore_from_pre_breakdown(ev, &bd, profile));
+        return Some(rescore_from_pre_breakdown(ev, &bd, sc_opt, profile, formula));
     }
 
     // Fallback for legacy events logged before `breakdown_before_json` existed:
-    // use model's current expected_pct (if scenario is in catalog) or logged `expected_pct_before`.
-    let exp_pct = if let Some(sc) = sc_opt {
-        let dummy_scores = None;
-        let eval_bd = model.evaluate_scenario(sc, dummy_scores, None, &HashSet::new());
+    // reconstruct pre-run ScoreRecord WITH cached friends (so friend CF, tie walls & leverage
+    // are preserved instead of stripped!).
+    if let Some(sc) = sc_opt {
+        let pre_user = ev.rank_before.map(|rb| UserScore {
+            rank: rb,
+            score: ev.score_before.clone().unwrap_or_default(),
+            date: cached_score
+                .and_then(|s| s.user.as_ref())
+                .map(|u| u.date.clone())
+                .unwrap_or_default(),
+        });
+        let pre_rec = ScoreRecord {
+            user: pre_user,
+            friends: cached_score.map(|s| s.friends.clone()).unwrap_or_default(),
+        };
+        let mut sc_at_event = sc.clone();
+        sc_at_event.entries = entries;
+        let eval_bd = model.evaluate_scenario(&sc_at_event, Some(&pre_rec), None, &HashSet::new());
         if eval_bd.expected_pct > 0.0 && eval_bd.expected_pct < 100.0 {
-            eval_bd.expected_pct
-        } else {
-            ev.expected_pct_before?
+            return Some(rescore_from_pre_breakdown(
+                ev,
+                &eval_bd,
+                Some(&sc_at_event),
+                profile,
+                formula,
+            ));
         }
-    } else {
-        ev.expected_pct_before?
-    };
+    }
 
+    // Last-resort fallback when scenario is absent from the catalog.
+    let exp_pct = ev.expected_pct_before?;
     if !exp_pct.is_finite() || exp_pct <= 0.0 || exp_pct >= 100.0 {
         return None;
     }
-    let ent = entries as f64;
-    let target_rank = (ent * ((100.0 - exp_pct) / 100.0) - 1e-9).ceil().max(1.0);
-    let cap_w = profile.played_capture_weight;
-
-    if let Some(rb) = ev.rank_before {
-        if rb < 1 || rb > entries {
-            return None;
-        }
-        let cur_pct = calculate_rank_percentile(rb, entries)?;
-        let dl = logit(exp_pct / 100.0) - logit(cur_pct / 100.0);
-        let headroom = (rb - 1).max(0) as f64;
-        let raw_gap = (rb as f64 - target_rank).max(0.0);
-        let base = raw_gap.max(headroom * profile.stretch_floor);
-        let raw_cap = played_capture_probability_curved(
-            dl,
-            profile.capture_logit_center,
-            profile.capture_floor,
-            profile.capture_span,
-            profile.capture_scale,
-        );
-        let cap = 1.0 - cap_w + cap_w * raw_cap;
-        Some((base * cap).min(headroom))
-    } else {
-        let raw_gap = (ent - target_rank).max(0.0);
-        let base = raw_gap * profile.unplayed_multiplier;
-        let cap = 1.0 - cap_w + cap_w * profile.unplayed_capture_rate;
-        Some((base * cap).min(ent))
-    }
+    let synthetic_bd = PotentialBreakdown {
+        is_unplayed: ev.rank_before.is_none(),
+        current_pct: ev
+            .rank_before
+            .and_then(|rb| calculate_rank_percentile(rb, entries)),
+        expected_pct: exp_pct,
+        expected_logit: logit(exp_pct / 100.0),
+        logit_gap: ev
+            .rank_before
+            .and_then(|rb| calculate_rank_percentile(rb, entries))
+            .map(|cp| logit(exp_pct / 100.0) - logit(cp / 100.0)),
+        duration_secs: ev.run_duration_secs,
+        capture_factor: 1.0,
+        leverage_factor: 1.0,
+        duration_factor: 1.0,
+        readiness_factor: 1.0,
+        trend_factor: 1.0,
+        plateau_factor: 1.0,
+        effort_factor: 1.0,
+        pb_age_factor: 1.0,
+        abort_factor: 1.0,
+        popularity_factor: 1.0,
+        ..Default::default()
+    };
+    Some(rescore_from_pre_breakdown(
+        ev,
+        &synthetic_bd,
+        sc_opt,
+        profile,
+        formula,
+    ))
 }
 
 fn rescore_from_pre_breakdown(
     ev: &ScoreEventRecord,
     bd: &PotentialBreakdown,
+    sc_opt: Option<&ScenarioRecord>,
     profile: &PotentialProfile,
-) -> f64 {
+    formula: Option<&CompiledFormula>,
+) -> (f64, f64) {
     let ent = ev.entries_after as f64;
     let target_rank = (ent * ((100.0 - bd.expected_pct) / 100.0) - 1e-9)
         .ceil()
         .max(1.0);
     let cap_w = profile.played_capture_weight;
+    let mut updated = bd.clone();
+    updated.target_rank = target_rank as i64;
 
-    if let Some(rb) = ev.rank_before {
-        let headroom = (rb - 1).max(0) as f64;
-        let raw_gap = (rb as f64 - target_rank).max(0.0);
-        let mut base = raw_gap.max(headroom * profile.stretch_floor);
-        let dl = bd.logit_gap.unwrap_or(0.0);
-        let mut raw_cap = played_capture_probability_curved(
-            dl,
-            profile.capture_logit_center,
-            profile.capture_floor,
-            profile.capture_span,
-            profile.capture_scale,
-        );
-        if profile.score_prob_weight > 0.0
-            && let Some(emp_p) = bd.empirical_pb_prob
-        {
-            raw_cap = (1.0 - profile.score_prob_weight) * raw_cap
-                + profile.score_prob_weight * emp_p;
-        }
-        let cap = 1.0 - cap_w + cap_w * raw_cap;
-        base *= cap;
+    let (check_rank, headroom, raw_gap, mut adjusted_pts, unplayed_prio) =
+        if let Some(rb) = ev.rank_before {
+            let headroom = (rb - 1).max(0) as f64;
+            let raw_gap = (rb as f64 - target_rank).max(0.0);
+            let mut base = raw_gap.max(headroom * profile.stretch_floor);
+            updated.base_gain_pts = base.round_ties_even() as i64;
+            let dl = bd.logit_gap.unwrap_or_else(|| {
+                let cur_p = calculate_rank_percentile(rb, ev.entries_after).unwrap_or(50.0);
+                let el = if bd.expected_logit.is_finite() && bd.expected_logit != 0.0 {
+                    bd.expected_logit
+                } else {
+                    logit(bd.expected_pct / 100.0)
+                };
+                el - logit(cur_p / 100.0)
+            });
+            updated.logit_gap = Some(dl);
+            let mut raw_cap = played_capture_probability_curved(
+                dl,
+                profile.capture_logit_center,
+                profile.capture_floor,
+                profile.capture_span,
+                profile.capture_scale,
+            );
+            if profile.score_prob_weight > 0.0
+                && let Some(emp_p) = bd.empirical_pb_prob
+            {
+                raw_cap = (1.0 - profile.score_prob_weight) * raw_cap
+                    + profile.score_prob_weight * emp_p;
+            }
+            let cap = 1.0 - cap_w + cap_w * raw_cap;
+            updated.capture_factor = cap;
+            base *= cap;
 
-        let pb_age_f = if let Some(age) = bd.pb_age_days
-            && age > 1.0
-            && profile.pb_age_weight > 0.0
-        {
-            (1.0 + profile.pb_age_weight * (1.0 - (-age / profile.pb_age_half_life_days).exp()))
-                .clamp(1.0, 2.0)
+            // Tie-wall bonus.
+            if bd.tie_wall_ranks >= profile.tie_wall_min_ahead && profile.tie_wall_weight > 0.0 {
+                let tie_floor = (bd.tie_wall_ranks as f64 * profile.tie_wall_weight).min(headroom);
+                let boosted = (base + tie_floor * profile.tie_wall_add_scale)
+                    .max(tie_floor)
+                    .min(headroom);
+                updated.tie_wall_bonus = (boosted - base).round_ties_even().max(0.0) as i64;
+                base = boosted;
+            }
+
+            let lev_f = if let Some(ppl) = bd.leverage_pts_per_1pct
+                && profile.leverage_weight > 0.0
+            {
+                let norm = ((ppl / profile.leverage_scale_pts).ln_1p() / 1.2).clamp(0.0, 1.0);
+                1.0 + profile.leverage_weight * norm * profile.leverage_max_boost
+            } else {
+                1.0
+            };
+            updated.leverage_factor = lev_f;
+
+            let pb_age_f = if let Some(age) = bd.pb_age_days
+                && age > 1.0
+                && profile.pb_age_weight > 0.0
+            {
+                (1.0 + profile.pb_age_weight * (1.0 - (-age / profile.pb_age_half_life_days).exp()))
+                    .clamp(1.0, 2.0)
+            } else {
+                1.0
+            };
+            updated.pb_age_factor = pb_age_f;
+
+            let plateau_f = if (bd.runs_since_pb as f64) > profile.plateau_start_runs as f64
+                && profile.plateau_max_penalty > 0.0
+            {
+                let decay = 1.0
+                    - (-((bd.runs_since_pb as f64) - profile.plateau_start_runs as f64)
+                        / profile.plateau_decay_runs)
+                        .exp();
+                (1.0 - profile.plateau_max_penalty * decay).clamp(0.15, 1.0)
+            } else {
+                1.0
+            };
+            updated.plateau_factor = plateau_f;
+
+            let effort_f = if profile.prior_effort_weight > 0.0 && bd.clean_runs > 0 {
+                let pe_w = profile.prior_effort_weight;
+                match bd.clean_runs {
+                    1 => (1.0 + pe_w * 0.80).clamp(1.0, 1.40),
+                    2 => (1.0 + pe_w * 0.30).clamp(1.0, 1.20),
+                    3..=4 => 1.0,
+                    runs => {
+                        let freshness = bd
+                            .pb_age_days
+                            .map(|d| (-d / 180.0).exp())
+                            .unwrap_or(1.0);
+                        let log_excess = ((runs as f64 / 4.0).ln() / 2.0).clamp(0.0, 1.5);
+                        (1.0 - pe_w * freshness * log_excess).clamp(0.65, 1.0)
+                    }
+                }
+            } else {
+                1.0
+            };
+            updated.effort_factor = effort_f;
+
+            let readiness_f = if let Some(ratio) = bd.readiness_ratio
+                && profile.readiness_weight > 0.0
+            {
+                let delta =
+                    ((ratio - profile.readiness_center) / profile.readiness_scale).clamp(-1.0, 1.0);
+                1.0 + profile.readiness_weight * delta
+            } else {
+                1.0
+            };
+            updated.readiness_factor = readiness_f;
+
+            let abort_f = if let Some(ar) = bd.abort_rate
+                && profile.abort_friction_weight > 0.0
+            {
+                (1.0 - profile.abort_friction_weight * ar).clamp(0.4, 1.0)
+            } else {
+                1.0
+            };
+            updated.abort_factor = abort_f;
+
+            let adj = (base
+                * lev_f
+                * pb_age_f
+                * plateau_f
+                * effort_f
+                * readiness_f
+                * bd.trend_factor
+                * bd.popularity_factor
+                * abort_f)
+                .min(headroom);
+            (rb, headroom, raw_gap, adj, 1.0)
         } else {
-            1.0
+            let headroom = ent;
+            let raw_gap = (ent + 1.0 - target_rank).clamp(0.0, ent);
+            updated.base_gain_pts = raw_gap.round_ties_even() as i64;
+            let cap = 1.0 - cap_w + cap_w * profile.unplayed_capture_rate;
+            updated.capture_factor = cap;
+            let adj = (raw_gap * cap * bd.popularity_factor).min(headroom);
+            (ev.entries_after, headroom, raw_gap, adj, profile.unplayed_multiplier)
         };
-        let plateau_f = if (bd.runs_since_pb as f64) > profile.plateau_start_runs as f64
-            && profile.plateau_max_penalty > 0.0
-        {
-            let decay = 1.0
-                - (-((bd.runs_since_pb as f64) - profile.plateau_start_runs as f64)
-                    / profile.plateau_decay_runs)
-                    .exp();
-            (1.0 - profile.plateau_max_penalty * decay).clamp(0.15, 1.0)
-        } else {
-            1.0
-        };
-        let readiness_f = if let Some(ratio) = bd.readiness_ratio
-            && profile.readiness_weight > 0.0
-        {
-            let delta =
-                ((ratio - profile.readiness_center) / profile.readiness_scale).clamp(-1.0, 1.0);
-            1.0 + profile.readiness_weight * delta
-        } else {
-            1.0
-        };
-        let abort_f = if let Some(ar) = bd.abort_rate
-            && profile.abort_friction_weight > 0.0
-        {
-            (1.0 - profile.abort_friction_weight * ar).clamp(0.4, 1.0)
-        } else {
-            1.0
-        };
-        (base * pb_age_f * plateau_f * readiness_f * abort_f).min(headroom)
+
+    let dur_opt = bd.duration_secs.or(ev.run_duration_secs);
+    let dur_f = if profile.duration_normalize
+        && let Some(dur) = dur_opt
+        && dur >= 3.0
+        && dur.is_finite()
+    {
+        let ovh = profile.duration_overhead_secs.max(0.0);
+        ((profile.reference_duration_secs + ovh) / (dur + ovh))
+            .clamp(profile.duration_min_factor, profile.duration_max_factor)
     } else {
-        let raw_gap = (ent - target_rank).max(0.0);
-        let base = raw_gap * profile.unplayed_multiplier;
-        let cap = 1.0 - cap_w + cap_w * profile.unplayed_capture_rate;
-        (base * cap).min(ent)
+        1.0
+    };
+    updated.duration_secs = dur_opt;
+    updated.duration_factor = dur_f;
+
+    let default_priority = adjusted_pts * dur_f * unplayed_prio;
+    let final_priority = if let Some(f) = formula {
+        let fallback_sc = ScenarioRecord {
+            lid: ev.lid.clone(),
+            name: ev.scenario_name.clone(),
+            entries: ev.entries_after,
+            aim_type: None,
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+        };
+        let sc = sc_opt.unwrap_or(&fallback_sc);
+        let feats = build_formula_features(
+            sc,
+            &updated,
+            check_rank,
+            headroom,
+            raw_gap,
+            default_priority,
+            profile.duration_overhead_secs,
+        );
+        match f.eval(&feats) {
+            Ok(v) if v.is_finite() => v.max(0.0),
+            _ => default_priority,
+        }
+    } else {
+        default_priority
+    };
+
+    if !adjusted_pts.is_finite() {
+        adjusted_pts = 0.0;
     }
+    (adjusted_pts.max(0.0), final_priority.max(0.0))
 }
 
 fn summarize_user_actions(actions: &[UserActionRecord]) -> FeedbackSummary {
@@ -946,7 +1132,12 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
             {
                 let bd = model.evaluate_scenario(sc, Some(rec), None, &dataset.user_played_lids);
                 if bd.expected_pct > 0.0 && bd.expected_pct < 100.0 {
-                    let err = logit(bd.expected_pct / 100.0) - logit(act_pct / 100.0);
+                    let el = if bd.expected_logit.is_finite() && bd.expected_logit != 0.0 {
+                        bd.expected_logit
+                    } else {
+                        logit(bd.expected_pct / 100.0)
+                    };
+                    let err = el - logit(act_pct / 100.0);
                     lse += err * err;
                     n += 1;
                 }
@@ -958,35 +1149,45 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
         let rmse = (lse / n as f64).sqrt();
         // Tiny L2 shrinkage toward defaults prevents drifting on flat dimensions.
         let def = PotentialProfile::default();
-        let reg = 0.0005
+        let reg = 0.0004
             * ((p.subtag_weight - def.subtag_weight).powi(2)
                 + (p.friend_anchor_weight - def.friend_anchor_weight).powi(2)
+                + ((p.token_ridge_lambda - def.token_ridge_lambda) / 30.0).powi(2)
                 + ((p.subtag_prior - def.subtag_prior) / 20.0).powi(2)
-                + ((p.friend_prior_precision - def.friend_prior_precision) / 2.0).powi(2));
+                + ((p.friend_prior_precision - def.friend_prior_precision) / 2.0).powi(2)
+                + (p.friend_slope_shrinkage - def.friend_slope_shrinkage).powi(2));
         rmse + reg
     };
 
     if dataset.scores.len() >= 20 {
         let mut cur_loss = eval_loo_loss(&best);
-        let stage1_grids: [(&str, &[f64]); 6] = [
-            ("friend_anchor_weight", &[0.4, 0.7, 1.0, 1.25, 1.5, 1.8]),
-            ("friend_prior_precision", &[0.2, 0.4, 0.6, 0.8, 1.2, 1.8, 2.5]),
-            ("subtag_weight", &[0.0, 0.35, 0.65, 0.85, 1.0]),
-            ("subtag_prior", &[5.0, 10.0, 15.0, 25.0, 40.0]),
-            ("aim_resid_prior", &[3.0, 6.0, 8.0, 15.0, 30.0]),
+        let mut stage1_grids: Vec<(&str, &[f64])> = vec![
+            ("token_ridge_lambda", &[8.0, 12.0, 20.0, 30.0, 45.0, 70.0]),
+            ("friend_anchor_weight", &[0.5, 0.8, 1.0, 1.25, 1.5, 1.8]),
+            ("friend_prior_precision", &[0.2, 0.35, 0.55, 0.8, 1.2, 1.8]),
+            ("friend_slope_shrinkage", &[0.0, 0.5, 0.8, 1.0]),
+            ("friend_corr_damping", &[0.0, 0.03, 0.06, 0.12, 0.20]),
             ("friend_var_floor", &[0.05, 0.10, 0.15, 0.25, 0.45]),
         ];
+        if dataset.scores.len() < 30 || best.token_ridge_weight < 0.999 {
+            stage1_grids.push(("subtag_weight", &[0.0, 0.35, 0.65, 0.85, 1.0]));
+            stage1_grids.push(("subtag_prior", &[5.0, 10.0, 15.0, 25.0, 40.0]));
+            stage1_grids.push(("aim_resid_prior", &[3.0, 6.0, 8.0, 15.0, 30.0]));
+        }
         for (field, grid) in stage1_grids {
             let mut best_val = None;
             for &val in grid {
                 let mut cand = best.clone();
                 match field {
+                    "token_ridge_lambda" => cand.token_ridge_lambda = val,
                     "friend_anchor_weight" => cand.friend_anchor_weight = val,
                     "friend_prior_precision" => cand.friend_prior_precision = val,
+                    "friend_slope_shrinkage" => cand.friend_slope_shrinkage = val,
+                    "friend_corr_damping" => cand.friend_corr_damping = val,
+                    "friend_var_floor" => cand.friend_var_floor = val,
                     "subtag_weight" => cand.subtag_weight = val,
                     "subtag_prior" => cand.subtag_prior = val,
                     "aim_resid_prior" => cand.aim_resid_prior = val,
-                    "friend_var_floor" => cand.friend_var_floor = val,
                     _ => {}
                 }
                 let loss = eval_loo_loss(&cand);
@@ -997,12 +1198,15 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
             }
             if let Some(v) = best_val {
                 match field {
+                    "token_ridge_lambda" => best.token_ridge_lambda = v,
                     "friend_anchor_weight" => best.friend_anchor_weight = v,
                     "friend_prior_precision" => best.friend_prior_precision = v,
+                    "friend_slope_shrinkage" => best.friend_slope_shrinkage = v,
+                    "friend_corr_damping" => best.friend_corr_damping = v,
+                    "friend_var_floor" => best.friend_var_floor = v,
                     "subtag_weight" => best.subtag_weight = v,
                     "subtag_prior" => best.subtag_prior = v,
                     "aim_resid_prior" => best.aim_resid_prior = v,
-                    "friend_var_floor" => best.friend_var_floor = v,
                     _ => {}
                 }
                 changed_fields.push(format!("{field}={v}"));
@@ -1015,27 +1219,30 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
         let model = PotentialModel::fit(&dataset.scenarios, &dataset.scores, best.clone())
             .with_reference_date(dataset.reference_date);
         let eval_replay_loss = |p: &PotentialProfile| -> f64 {
-            let rep = evaluate_historical_replay(dataset, &model, p);
+            let rep = evaluate_historical_replay(dataset, &model, p, None);
             let Some(mae) = rep.candidate_replay_mae else {
                 return f64::INFINITY;
             };
-            let rho_bonus = rep.candidate_spearman_rho.unwrap_or(0.0) * 120.0;
+            let rho_bonus = rep.candidate_spearman_rho.unwrap_or(0.0) * 140.0;
             let def = PotentialProfile::default();
-            let reg = 80.0
+            let reg = 60.0
                 * ((p.unplayed_capture_rate - def.unplayed_capture_rate).powi(2)
                     + (p.capture_logit_center - def.capture_logit_center).powi(2) * 0.35
                     + (p.capture_floor - def.capture_floor).powi(2)
-                    + (p.capture_scale - def.capture_scale).powi(2));
+                    + (p.capture_scale - def.capture_scale).powi(2)
+                    + ((p.duration_overhead_secs - def.duration_overhead_secs) / 25.0).powi(2));
             mae - rho_bonus + reg
         };
 
         let mut cur_loss = eval_replay_loss(&best);
-        let stage2_grids: [(&str, &[f64]); 5] = [
-            ("unplayed_capture_rate", &[0.55, 0.65, 0.75, 0.85, 0.95]),
-            ("capture_logit_center", &[0.9, 1.2, 1.4, 1.55, 1.75, 2.0, 2.3]),
-            ("capture_floor", &[0.05, 0.10, 0.15, 0.22]),
-            ("capture_scale", &[0.30, 0.45, 0.65, 0.90]),
+        let stage2_grids: [(&str, &[f64]); 7] = [
+            ("unplayed_capture_rate", &[0.55, 0.65, 0.72, 0.78, 0.85, 0.92]),
+            ("capture_logit_center", &[0.9, 1.2, 1.4, 1.55, 1.75, 2.0, 2.3, 2.5]),
+            ("capture_floor", &[0.03, 0.06, 0.10, 0.15, 0.22]),
+            ("capture_scale", &[0.25, 0.35, 0.45, 0.65, 0.90]),
+            ("duration_overhead_secs", &[5.0, 10.0, 15.0, 20.0, 25.0]),
             ("pb_age_weight", &[0.0, 0.08, 0.15, 0.25]),
+            ("prior_effort_weight", &[0.0, 0.10, 0.15, 0.25]),
         ];
         for (field, grid) in stage2_grids {
             let mut best_val = None;
@@ -1046,7 +1253,9 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
                     "capture_logit_center" => cand.capture_logit_center = val,
                     "capture_floor" => cand.capture_floor = val,
                     "capture_scale" => cand.capture_scale = val,
+                    "duration_overhead_secs" => cand.duration_overhead_secs = val,
                     "pb_age_weight" => cand.pb_age_weight = val,
+                    "prior_effort_weight" => cand.prior_effort_weight = val,
                     _ => {}
                 }
                 cand = cand.sanitized();
@@ -1062,7 +1271,9 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
                     "capture_logit_center" => best.capture_logit_center = v,
                     "capture_floor" => best.capture_floor = v,
                     "capture_scale" => best.capture_scale = v,
+                    "duration_overhead_secs" => best.duration_overhead_secs = v,
                     "pb_age_weight" => best.pb_age_weight = v,
+                    "prior_effort_weight" => best.prior_effort_weight = v,
                     _ => {}
                 }
                 best = best.sanitized();

@@ -4301,11 +4301,17 @@ impl KovaaksApp {
                                                 theme::YELLOW,
                                             );
                                         }
+                                        let ovh_s = self.potential_profile.duration_overhead_secs;
+                                        let ovh_tag = if ovh_s > 0.5 {
+                                            format!("+{ovh_s:.0}s")
+                                        } else {
+                                            String::new()
+                                        };
                                         let dur_str = match bd.duration_secs {
                                             Some(d) if bd.duration_inferred => {
-                                                format!("~{d:.0}s name (x{:.2}/m)", bd.duration_factor)
+                                                format!("~{d:.0}s{ovh_tag} name (x{:.2}/m)", bd.duration_factor)
                                             }
-                                            Some(d) => format!("{d:.0}s (x{:.2}/m)", bd.duration_factor),
+                                            Some(d) => format!("{d:.0}s{ovh_tag} (x{:.2}/m)", bd.duration_factor),
                                             None => "Unknown (60s est)".to_string(),
                                         };
                                         inspector_kv(
@@ -4364,6 +4370,19 @@ impl KovaaksApp {
                                                 "Abort Friction",
                                                 &format!("{:.0}% (x{:.2})", ar * 100.0, bd.abort_factor),
                                                 theme::ORANGE,
+                                            );
+                                        }
+                                        if (bd.effort_factor - 1.0).abs() > 0.005 {
+                                            let ef_color = if bd.effort_factor > 1.0 {
+                                                theme::AUTOPLAY_GREEN
+                                            } else {
+                                                theme::ORANGE
+                                            };
+                                            inspector_kv(
+                                                ui,
+                                                "Prior Effort",
+                                                &format!("{} runs (x{:.2})", bd.clean_runs, bd.effort_factor),
+                                                ef_color,
                                             );
                                         }
                                         if bd.used_custom_formula {

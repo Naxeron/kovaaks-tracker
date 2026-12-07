@@ -76,9 +76,12 @@ pub const BUILTIN_VAR_NAMES: &[&str] = &[
     "abort_rate",
     "abort_factor",
     "default_potential",
+    "pred_logit_std",
+    "effort_factor",
+    "duration_overhead_secs",
 ];
 
-pub const NUM_BUILTIN_VARS: usize = 50;
+pub const NUM_BUILTIN_VARS: usize = 53;
 
 /// Dense per-scenario feature vector passed to a compiled formula script.
 #[derive(Debug, Clone)]
@@ -127,6 +130,9 @@ impl FormulaFeatures {
         unplayed_mid.set(var_idx::PB_AGE_FACTOR, 1.0);
         unplayed_mid.set(var_idx::ABORT_FACTOR, 1.0);
         unplayed_mid.set(var_idx::DEFAULT_POTENTIAL, 10_462.5);
+        unplayed_mid.set(var_idx::PRED_LOGIT_STD, 1.05);
+        unplayed_mid.set(var_idx::EFFORT_FACTOR, 1.0);
+        unplayed_mid.set(var_idx::DURATION_OVERHEAD_SECS, 15.0);
         unplayed_mid.tags = vec!["static_1w".to_string()];
 
         let mut played_under = Self::default();
@@ -176,6 +182,9 @@ impl FormulaFeatures {
         played_under.set(var_idx::ABORT_RATE, 0.1);
         played_under.set(var_idx::ABORT_FACTOR, 0.985);
         played_under.set(var_idx::DEFAULT_POTENTIAL, 6_500.0);
+        played_under.set(var_idx::PRED_LOGIT_STD, 0.95);
+        played_under.set(var_idx::EFFORT_FACTOR, 0.97);
+        played_under.set(var_idx::DURATION_OVERHEAD_SECS, 15.0);
         played_under.tags = vec!["ts_switch".to_string(), "reactive".to_string()];
 
         let mut rank_one = Self::default();
@@ -243,6 +252,9 @@ pub mod var_idx {
     pub const ABORT_RATE: usize = 47;
     pub const ABORT_FACTOR: usize = 48;
     pub const DEFAULT_POTENTIAL: usize = 49;
+    pub const PRED_LOGIT_STD: usize = 50;
+    pub const EFFORT_FACTOR: usize = 51;
+    pub const DURATION_OVERHEAD_SECS: usize = 52;
 }
 
 /// Compiled, validated formula script ready for O(1) evaluation per scenario.
