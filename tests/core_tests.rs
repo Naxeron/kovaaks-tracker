@@ -3811,8 +3811,26 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
     };
     let bd_1run = model.evaluate_scenario(&scenarios[0], scores.get("s_0"), Some(&ls_1run), &HashSet::new());
     let bd_15runs = model.evaluate_scenario(&scenarios[0], scores.get("s_0"), Some(&ls_15runs), &HashSet::new());
-    assert!(bd_1run.effort_factor > 1.08, "1-run cold follow-up boost: {}", bd_1run.effort_factor);
+    assert!(bd_1run.effort_factor > 1.08, "1-run fresh PB follow-up boost: {}", bd_1run.effort_factor);
     assert!(bd_15runs.effort_factor < 0.95, "15-run fresh grind decay: {}", bd_15runs.effort_factor);
+
+    // Dry 1-run opener well below an older leaderboard PB (360 vs 500 = 72%) MUST NOT receive the
+    // cold-PB effort boost, and MUST immediately trigger confidence-scaled early readiness penalty.
+    let ls_dry_opener = LocalScenarioStats {
+        best_score: Some(360.0),
+        recent_median_score: Some(360.0),
+        clean_recent_scores: vec![360.0],
+        ..ls_1run.clone()
+    };
+    let bd_dry_opener = model.evaluate_scenario(
+        &scenarios[0],
+        scores.get("s_0"),
+        Some(&ls_dry_opener),
+        &HashSet::new(),
+    );
+    assert_eq!(bd_dry_opener.runs_since_pb, 1);
+    assert!((bd_dry_opener.effort_factor - 1.0).abs() < 1e-9, "dry opener must not get effort boost: {}", bd_dry_opener.effort_factor);
+    assert!(bd_dry_opener.readiness_factor < 0.96, "72% dry opener must immediately penalize readiness: {}", bd_dry_opener.readiness_factor);
 
     // Verify eval.rs historical replay actually evaluates custom `.expr` formulas!
     let mut events = Vec::new();

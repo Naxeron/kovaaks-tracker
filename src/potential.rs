@@ -2139,14 +2139,17 @@ impl PotentialModel {
                         (1.0 - self.profile.plateau_max_penalty * decay).clamp(0.15, 1.0);
                 }
 
-                // Prior-effort modifier: cold 1–2 run played maps get a follow-up boost (Run 2 beats
-                // Run 1 ~90% of the time), while freshly grinded PBs (`>= 5` runs) decay via order statistics.
+                // Prior-effort modifier: cold 1–2 run played maps get a follow-up boost ONLY when
+                // the latest local run actually set/matched the true PB (`effective_runs_since_pb == 0`,
+                // e.g. right after Run 1 on an unplayed map where Run 2 beats Run 1 ~90% of the time),
+                // never after a dry opener below an older leaderboard PB. Freshly grinded PBs (`>= 5`
+                // runs) decay via order statistics.
                 if self.profile.prior_effort_weight > 0.0 && ls.pb_observations > 0 {
                     let pe_w = self.profile.prior_effort_weight;
                     bd.effort_factor = match ls.pb_observations {
-                        1 => (1.0 + pe_w * 0.80).clamp(1.0, 1.40),
-                        2 => (1.0 + pe_w * 0.30).clamp(1.0, 1.20),
-                        3..=4 => 1.0,
+                        1 if effective_runs_since_pb == 0 => (1.0 + pe_w * 0.80).clamp(1.0, 1.40),
+                        2 if effective_runs_since_pb == 0 => (1.0 + pe_w * 0.30).clamp(1.0, 1.20),
+                        1..=4 => 1.0,
                         runs => {
                             let freshness = bd
                                 .pb_age_days
@@ -2159,7 +2162,12 @@ impl PotentialModel {
                 }
 
                 // PB Readiness: clean recent median / true PB.
-                if ls.recent_sample_count >= 3
+                // Full weight at >= 3 clean runs; on 1–2 dry runs below an existing leaderboard PB
+                // (`effective_runs_since_pb > 0`), apply confidence-scaled early readiness so a 71%
+                // rusty opener is penalized immediately instead of waiting for Run 3.
+                let readiness_active = ls.recent_sample_count >= 3
+                    || (ls.recent_sample_count >= 1 && effective_runs_since_pb > 0);
+                if readiness_active
                     && let (Some(med), Some(best)) = (ls.recent_median_score, true_pb)
                     && best > 0.0
                     && med.is_finite()
@@ -2167,10 +2175,11 @@ impl PotentialModel {
                     let ratio = (med / best).clamp(0.0, 1.2);
                     bd.readiness_ratio = Some(ratio);
                     if self.profile.readiness_weight > 0.0 {
+                        let conf = (ls.recent_sample_count as f64 / 3.0).clamp(0.35, 1.0);
                         let delta = ((ratio - self.profile.readiness_center)
                             / self.profile.readiness_scale)
                             .clamp(-1.0, 1.0);
-                        bd.readiness_factor = 1.0 + self.profile.readiness_weight * delta;
+                        bd.readiness_factor = 1.0 + self.profile.readiness_weight * conf * delta;
                     }
                 }
 

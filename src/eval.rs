@@ -858,9 +858,9 @@ fn rescore_from_pre_breakdown(
             let effort_f = if profile.prior_effort_weight > 0.0 && bd.clean_runs > 0 {
                 let pe_w = profile.prior_effort_weight;
                 match bd.clean_runs {
-                    1 => (1.0 + pe_w * 0.80).clamp(1.0, 1.40),
-                    2 => (1.0 + pe_w * 0.30).clamp(1.0, 1.20),
-                    3..=4 => 1.0,
+                    1 if bd.runs_since_pb == 0 => (1.0 + pe_w * 0.80).clamp(1.0, 1.40),
+                    2 if bd.runs_since_pb == 0 => (1.0 + pe_w * 0.30).clamp(1.0, 1.20),
+                    1..=4 => 1.0,
                     runs => {
                         let freshness = bd
                             .pb_age_days
@@ -878,9 +878,14 @@ fn rescore_from_pre_breakdown(
             let readiness_f = if let Some(ratio) = bd.readiness_ratio
                 && profile.readiness_weight > 0.0
             {
+                let conf = if bd.clean_runs > 0 {
+                    (bd.clean_runs as f64 / 3.0).clamp(0.35, 1.0)
+                } else {
+                    1.0
+                };
                 let delta =
                     ((ratio - profile.readiness_center) / profile.readiness_scale).clamp(-1.0, 1.0);
-                1.0 + profile.readiness_weight * delta
+                1.0 + profile.readiness_weight * conf * delta
             } else {
                 1.0
             };
