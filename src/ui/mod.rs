@@ -5,7 +5,6 @@ pub mod theme;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,10 +28,10 @@ use crate::table::{
     filter_and_sort_indices,
 };
 use crate::worker::{
-    FetchMode, SharedAuth, SharedPotentialSnapshot, UiNotifier, WorkerEvent, spawn_fetch_all,
-    spawn_forget_credentials, spawn_next_rank_lookup, spawn_profile_watcher, spawn_reload_data,
-    spawn_save_credentials_and_settings, spawn_startup_load, spawn_stats_watcher,
-    spawn_zombie_check,
+    FetchMode, SharedAuth, SharedPotentialSnapshot, UiEventReceiver, UiNotifier, WorkerEvent,
+    spawn_fetch_all, spawn_forget_credentials, spawn_next_rank_lookup, spawn_profile_watcher,
+    spawn_reload_data, spawn_save_credentials_and_settings, spawn_startup_load,
+    spawn_stats_watcher, spawn_zombie_check,
 };
 
 #[derive(Default)]
@@ -111,7 +110,7 @@ pub struct KovaaksApp {
     next_rank_breakdown: NextRankBreakdown,
 
     // Background worker coordination
-    rx: Receiver<WorkerEvent>,
+    rx: UiEventReceiver,
     notifier: UiNotifier,
     shutdown: Arc<AtomicBool>,
     fetch_cancel: Arc<AtomicBool>,
@@ -329,9 +328,8 @@ impl KovaaksApp {
         let potential_snapshot: SharedPotentialSnapshot = Arc::new(RwLock::new(HashMap::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let (tx, rx) = mpsc::channel();
         let ctx_clone = cc.egui_ctx.clone();
-        let notifier = UiNotifier::new(tx, Arc::new(move || ctx_clone.request_repaint()));
+        let (notifier, rx) = UiNotifier::coalescing(Arc::new(move || ctx_clone.request_repaint()));
 
         let shared_auth = Arc::new(Mutex::new(SharedAuth {
             username: config.username.clone(),
@@ -792,8 +790,12 @@ impl KovaaksApp {
             .unwrap_or(100.0)
     }
 
-    fn drain_events(&mut self) {
-        while let Ok(event) = self.rx.try_recv() {
+    fn drain_worker_events(&mut self, events: Vec<WorkerEvent>) -> usize {
+        let mut needs_rebuild = false;
+        let mut needs_next_rank = false;
+        let mut rebuilds = 0usize;
+
+        for event in events {
             match event {
                 WorkerEvent::StartupComplete {
                     scenarios,
@@ -835,7 +837,9 @@ impl KovaaksApp {
 
                     self.sync_shared_auth();
                     self.rebuild_rows();
-                    self.trigger_next_rank_refresh();
+                    rebuilds += 1;
+                    needs_rebuild = false;
+                    needs_next_rank = true;
                     self.start_file_watcher();
 
                     // Match startup behavior: auto-fetch on launch if signed in, or prompt login.
@@ -864,13 +868,13 @@ impl KovaaksApp {
                     self.zombies = zombies;
                     self.user_played_lids = user_played_lids;
                     self.global_points_sum = global_points;
-                    self.rebuild_rows();
-                    self.trigger_next_rank_refresh();
+                    needs_rebuild = true;
+                    needs_next_rank = true;
                 }
                 WorkerEvent::PotentialProfileReloaded { profile, message } => {
                     self.potential_profile = profile;
                     self.status_text = message;
-                    self.rebuild_rows();
+                    needs_rebuild = true;
                 }
                 WorkerEvent::ScoresBatchUpdated {
                     updates,
@@ -888,7 +892,7 @@ impl KovaaksApp {
                         }
                     }
                     self.global_points_sum = global_points;
-                    self.rebuild_rows();
+                    needs_rebuild = true;
                 }
                 WorkerEvent::CredentialsActionResult {
                     ok,
@@ -988,23 +992,65 @@ impl KovaaksApp {
                     {
                         self.next_rank_display = display;
                         self.next_rank_target_points = target_points;
-                        self.next_rank_breakdown = compute_next_rank_breakdown(
-                            &self.global_stats,
-                            self.next_rank_target_points,
-                        );
+                        if !needs_rebuild {
+                            self.next_rank_breakdown = compute_next_rank_breakdown(
+                                &self.global_stats,
+                                self.next_rank_target_points,
+                            );
+                        }
                     }
                 }
                 WorkerEvent::LocalScoreDetected { scenario_name } => {
-                    self.on_local_score_detected(&scenario_name);
+                    if self.autoplay_active
+                        && self.autoplay_current_scenario.as_deref()
+                            == Some(scenario_name.as_str())
+                    {
+                        if needs_rebuild {
+                            self.rebuild_rows();
+                            rebuilds += 1;
+                            needs_rebuild = false;
+                        }
+                        self.on_local_score_detected(&scenario_name);
+                    }
                 }
                 WorkerEvent::ZombieDetected {
                     scenario_name,
                     norm_name,
                 } => {
-                    self.on_zombie_detected(&scenario_name, &norm_name);
+                    if self.zombies.insert(norm_name) {
+                        needs_rebuild = true;
+                    }
+                    if self.autoplay_active
+                        && self.autoplay_current_scenario.as_deref()
+                            == Some(scenario_name.as_str())
+                    {
+                        if needs_rebuild {
+                            self.rebuild_rows();
+                            rebuilds += 1;
+                            needs_rebuild = false;
+                        }
+                        self.status_text =
+                            format!("Autoplay: '{scenario_name}' is a zombie scenario, advancing...");
+                        log::info!("{}", self.status_text);
+                        self.autoplay_advance();
+                    }
                 }
             }
         }
+
+        if needs_rebuild {
+            self.rebuild_rows();
+            rebuilds += 1;
+        }
+        if needs_next_rank {
+            self.trigger_next_rank_refresh();
+        }
+        rebuilds
+    }
+
+    fn drain_events(&mut self) {
+        let events = self.rx.drain();
+        let _ = self.drain_worker_events(events);
 
         // Periodic auto-refresh timer check.
         if self.startup_done
@@ -1026,6 +1072,31 @@ impl KovaaksApp {
             self.pending_width_save_at = None;
             self.persist_config();
         }
+    }
+
+    fn next_timer_repaint_delay(&self) -> Option<Duration> {
+        let mut delay: Option<Duration> = None;
+
+        if self.startup_done
+            && self.config.auto_refresh
+            && !self.fetch_in_progress
+            && !self.config.username.trim().is_empty()
+            && !self.password.is_empty()
+        {
+            let interval =
+                Duration::from_secs(u64::from(self.config.refresh_interval.max(1)) * 3600);
+            let remaining = interval
+                .saturating_sub(self.last_auto_refresh.elapsed())
+                .max(Duration::from_secs(1));
+            delay = Some(delay.map_or(remaining, |d| d.min(remaining)));
+        }
+
+        if let Some(due) = self.pending_width_save_at {
+            let remaining = due.saturating_duration_since(Instant::now());
+            delay = Some(delay.map_or(remaining, |d| d.min(remaining)));
+        }
+
+        delay
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
@@ -3347,6 +3418,10 @@ impl eframe::App for KovaaksApp {
         self.render_column_menu(ctx, col_menu_just_opened);
         self.render_login_modal(ctx);
         self.render_settings_modal(ctx);
+
+        if let Some(delay) = self.next_timer_repaint_delay() {
+            ctx.request_repaint_after(delay);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3357,5 +3432,212 @@ impl eframe::App for KovaaksApp {
             self.pending_width_save_at = None;
             self.persist_config();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::UserScore;
+    use tempfile::TempDir;
+
+    fn make_headless_app(dir: &TempDir) -> KovaaksApp {
+        let data_dir = dir.path();
+        let db = CacheDb::open_at(data_dir.join("cache.sqlite")).unwrap();
+        let (notifier, rx) = UiNotifier::coalescing(Arc::new(|| {}));
+        let config = AppConfig {
+            always_show_total_points: true,
+            ..Default::default()
+        };
+        let shared_auth = Arc::new(Mutex::new(SharedAuth::default()));
+
+        KovaaksApp {
+            db,
+            config,
+            config_path: data_dir.join("config.json"),
+            profile_path: data_dir.join(POTENTIAL_PROFILE_FILENAME),
+            potential_profile: PotentialProfile::default(),
+            potential_snapshot: Arc::new(RwLock::new(HashMap::new())),
+            hidden_scenarios: HashSet::new(),
+            password: String::new(),
+            jwt_token: None,
+            cred_storage: CredentialStorage::Empty,
+            cred_message: String::new(),
+            cred_warning: false,
+            legacy_migration_pending: false,
+            credential_generation: 0,
+            shared_auth,
+            scenarios: Vec::new(),
+            scores: HashMap::new(),
+            local_stats: HashMap::new(),
+            zombies: HashSet::new(),
+            user_played_lids: HashSet::new(),
+            global_points_sum: 0,
+            all_rows: Vec::new(),
+            global_stats: GlobalStats::default(),
+            filtered_indices: Vec::new(),
+            auto_hidden_cols: vec![false; ALL_COLUMNS.len()],
+            filters: FilterState::default(),
+            sort_col: 1,
+            sort_asc: false,
+            selected_scenario: None,
+            scroll_to_row_idx: None,
+            autoplay_active: false,
+            autoplay_current_scenario: None,
+            next_rank_display: String::new(),
+            next_rank_target_points: None,
+            next_rank_breakdown: NextRankBreakdown::default(),
+            rx,
+            notifier,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            fetch_cancel: Arc::new(AtomicBool::new(false)),
+            watcher_stop: Arc::new(AtomicBool::new(false)),
+            startup_done: true,
+            initial_fetch_triggered: true,
+            fetch_in_progress: true,
+            last_auto_refresh: Instant::now(),
+            status_text: String::new(),
+            progress_current: 0.0,
+            progress_total: 1.0,
+            progress_indeterminate: false,
+            log_open: false,
+            inspector_open: false,
+            log_cached_rev: 0,
+            log_cached_text: String::new(),
+            login_modal: LoginModalState::default(),
+            settings_modal: SettingsModalState::default(),
+            column_menu_pos: None,
+            prev_header_widths: HashMap::new(),
+            pending_width_save_at: None,
+        }
+    }
+
+    fn make_scenario(lid: &str, name: &str, entries: i64) -> ScenarioRecord {
+        ScenarioRecord {
+            lid: lid.to_string(),
+            name: name.to_string(),
+            entries,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+        }
+    }
+
+    fn make_score(rank: i64, score: &str) -> ScoreRecord {
+        ScoreRecord {
+            user: Some(UserScore {
+                rank,
+                score: score.to_string(),
+                date: "2026-12-07".to_string(),
+            }),
+            friends: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn drain_worker_events_coalesces_many_batches_into_single_rebuild() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.scenarios = vec![
+            make_scenario("1", "1wall6targets TE", 10_000),
+            make_scenario("2", "Pasu Track Invincible", 5_000),
+            make_scenario("3", "Deleted Zombie", 1_000),
+        ];
+        app.user_played_lids.insert("1".to_string());
+
+        // Even if an uncoalesced vector of 500 ScoresBatchUpdated + profile + zombie + next-rank
+        // events is delivered in one frame, `rebuild_rows()` must run at most once.
+        let mut events = Vec::with_capacity(505);
+        for i in 1..=500 {
+            events.push(WorkerEvent::ScoresBatchUpdated {
+                updates: vec![("1".to_string(), Some(make_score(1000 - i, &format!("{i}"))))],
+                global_points: 9_000 + i,
+            });
+        }
+        events.push(WorkerEvent::PotentialProfileReloaded {
+            profile: PotentialProfile {
+                name: "Coalesced Test".to_string(),
+                ..Default::default()
+            },
+            message: "Reloaded profile".to_string(),
+        });
+        events.push(WorkerEvent::ZombieDetected {
+            scenario_name: "Deleted Zombie".to_string(),
+            norm_name: "deletedzombie".to_string(),
+        });
+        events.push(WorkerEvent::NextRankUpdated {
+            generation: 0,
+            username: String::new(),
+            display: "+500".to_string(),
+            target_points: Some(10_000.0),
+        });
+
+        let rebuilds = app.drain_worker_events(events);
+        assert_eq!(rebuilds, 1);
+        assert!(!app.user_played_lids.contains("1"));
+        assert_eq!(app.global_points_sum, 9_500);
+        assert_eq!(app.global_stats.points, 9_500);
+        assert_eq!(
+            app.scores.get("1").and_then(|s| s.user.as_ref()).map(|u| u.rank),
+            Some(500)
+        );
+        assert!(app.zombies.contains("deletedzombie"));
+        assert_eq!(app.potential_profile.name, "Coalesced Test");
+        assert_eq!(app.next_rank_breakdown.live_gap, "+500");
+    }
+
+    #[test]
+    fn drain_events_end_to_end_via_coalescing_notifier() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.scenarios = vec![
+            make_scenario("10", "VT Air Angelic", 20_000),
+            make_scenario("20", "beanTS", 8_000),
+        ];
+
+        for i in 0..300 {
+            app.notifier.send(WorkerEvent::ScoresBatchUpdated {
+                updates: vec![
+                    ("10".to_string(), Some(make_score(500 - i, &format!("{i}")))),
+                    ("20".to_string(), Some(make_score(400 - i, &format!("{i}")))),
+                ],
+                global_points: 27_000 + i * 2,
+            });
+            app.notifier.send(WorkerEvent::StatusText(format!("Batch {i}")));
+            app.notifier.progress(i as f32 / 300.0, 1.0, false);
+        }
+
+        assert_eq!(app.rx.pending_len(), 3);
+        app.drain_events();
+        assert_eq!(app.rx.pending_len(), 0);
+        assert_eq!(app.status_text, "Batch 299");
+        assert_eq!(app.global_stats.points, 27_000 + 299 * 2);
+        assert_eq!(app.all_rows.len(), 2);
+        assert_eq!(
+            app.scores.get("10").and_then(|s| s.user.as_ref()).map(|u| u.rank),
+            Some(201)
+        );
+    }
+
+    #[test]
+    fn next_timer_repaint_delay_tracks_idle_auto_refresh_and_width_save() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.fetch_in_progress = false;
+        app.config.auto_refresh = false;
+        assert!(app.next_timer_repaint_delay().is_none());
+
+        app.config.auto_refresh = true;
+        app.config.username = "naxeron".to_string();
+        app.password = "secret".to_string();
+        app.config.refresh_interval = 2;
+        app.last_auto_refresh = Instant::now();
+        let auto_delay = app.next_timer_repaint_delay().unwrap();
+        assert!(auto_delay > Duration::from_secs(3600));
+
+        // Shorter pending width save wins as the next wakeup deadline.
+        app.pending_width_save_at = Some(Instant::now() + Duration::from_millis(250));
+        let width_delay = app.next_timer_repaint_delay().unwrap();
+        assert!(width_delay <= Duration::from_millis(300));
     }
 }

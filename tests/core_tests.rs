@@ -2035,3 +2035,132 @@ fn test_decide_local_history_record_time_prevents_304_stale_stamping() {
         Some(None)
     );
 }
+
+#[test]
+fn test_coalescing_notifier_caps_backlog_and_preserves_causal_order() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let repaints = Arc::new(AtomicUsize::new(0));
+    let repaints_cb = Arc::clone(&repaints);
+    let (notifier, rx) = UiNotifier::coalescing(Arc::new(move || {
+        repaints_cb.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let make_score = |rank: i64, score: &str| ScoreRecord {
+        user: Some(UserScore {
+            rank,
+            score: score.to_string(),
+            date: "2026-12-07".to_string(),
+        }),
+        friends: Vec::new(),
+    };
+
+    // Simulate 30+ minutes of background fetching while UI painting is paused (Wayland occluded):
+    // 600 ScoresBatchUpdated + 600 StatusText + 600 Progress events.
+    for i in 0..600 {
+        let lid = format!("{}", i % 150);
+        let rec = if i % 15 == 0 {
+            None
+        } else {
+            Some(make_score(1000 - i as i64, &format!("{i}")))
+        };
+        notifier.send(WorkerEvent::ScoresBatchUpdated {
+            updates: vec![(lid, rec)],
+            global_points: 10_000 + i as i64,
+        });
+        notifier.send(WorkerEvent::StatusText(format!("Sweeping {i}/600")));
+        notifier.progress(i as f32 / 600.0, 1.0, false);
+    }
+
+    // Queue remains O(1): 1 merged ScoresBatchUpdated + 1 StatusText + 1 Progress.
+    assert_eq!(rx.pending_len(), 3);
+    assert_eq!(repaints.load(Ordering::Relaxed), 1800);
+
+    let drained = rx.drain();
+    assert_eq!(drained.len(), 3);
+    assert_eq!(rx.pending_len(), 0);
+
+    match &drained[0] {
+        WorkerEvent::ScoresBatchUpdated {
+            updates,
+            global_points,
+        } => {
+            assert_eq!(*global_points, 10_599);
+            assert_eq!(updates.len(), 150);
+            let map: HashMap<_, _> = updates.iter().cloned().collect();
+            // i = 585 is the last write to lid "135" (585 % 15 == 0 -> wiped/None).
+            assert!(map.get("135").unwrap().is_none());
+            // i = 599 is the last write to lid "149".
+            let u = map.get("149").unwrap().as_ref().unwrap().user.as_ref().unwrap();
+            assert_eq!(u.score, "599");
+        }
+        other => panic!("expected merged ScoresBatchUpdated, got {other:?}"),
+    }
+    assert!(matches!(&drained[1], WorkerEvent::StatusText(s) if s == "Sweeping 599/600"));
+    assert!(matches!(
+        &drained[2],
+        WorkerEvent::Progress { current, total, indeterminate }
+            if (*current - 599.0 / 600.0).abs() < 1e-6 && (*total - 1.0).abs() < 1e-6 && !indeterminate
+    ));
+
+    // Causal order: DataReloaded supersedes older ScoresBatchUpdated and older DataReloaded,
+    // while a post-reload ScoresBatchUpdated stays after DataReloaded so it is not lost or reordered.
+    notifier.send(WorkerEvent::ScoresBatchUpdated {
+        updates: vec![("10".to_string(), Some(make_score(50, "old")))],
+        global_points: 100,
+    });
+    notifier.send(WorkerEvent::DataReloaded {
+        scenarios: Vec::new(),
+        scores: HashMap::new(),
+        local_stats: HashMap::new(),
+        zombies: HashSet::new(),
+        user_played_lids: HashSet::new(),
+        global_points: 200,
+    });
+    notifier.send(WorkerEvent::DataReloaded {
+        scenarios: Vec::new(),
+        scores: HashMap::from([("10".to_string(), make_score(25, "fresh_reload"))]),
+        local_stats: HashMap::new(),
+        zombies: HashSet::new(),
+        user_played_lids: HashSet::new(),
+        global_points: 300,
+    });
+    notifier.send(WorkerEvent::ScoresBatchUpdated {
+        updates: vec![("20".to_string(), Some(make_score(12, "post_reload")))],
+        global_points: 350,
+    });
+    notifier.send(WorkerEvent::StatusText("Almost done".to_string()));
+    notifier.send(WorkerEvent::FetchFinished {
+        cancelled: false,
+        session_expired: false,
+        jwt_token: None,
+        status_msg: "Fetch complete".to_string(),
+        updated_etags: HashMap::new(),
+    });
+    notifier.send(WorkerEvent::LocalScoreDetected {
+        scenario_name: "1w6ts reload v2".to_string(),
+    });
+
+    let drained2 = rx.drain();
+    assert_eq!(drained2.len(), 5);
+    assert!(matches!(
+        &drained2[0],
+        WorkerEvent::DataReloaded { global_points: 300, scores, .. }
+            if scores.get("10").and_then(|s| s.user.as_ref()).map(|u| u.score.as_str()) == Some("fresh_reload")
+    ));
+    assert!(matches!(
+        &drained2[1],
+        WorkerEvent::ScoresBatchUpdated { updates, global_points: 350 }
+            if updates.len() == 1 && updates[0].0 == "20"
+    ));
+    assert!(matches!(&drained2[2], WorkerEvent::StatusText(s) if s == "Almost done"));
+    assert!(matches!(
+        &drained2[3],
+        WorkerEvent::FetchFinished { status_msg, .. } if status_msg == "Fetch complete"
+    ));
+    assert!(matches!(
+        &drained2[4],
+        WorkerEvent::LocalScoreDetected { scenario_name } if scenario_name == "1w6ts reload v2"
+    ));
+}

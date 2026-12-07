@@ -2,7 +2,7 @@
 //! local score auto-sync, next-rank lookup, and zombie verification.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -113,19 +113,186 @@ pub enum WorkerEvent {
     },
 }
 
+#[derive(Debug)]
+enum QueuedEvent {
+    Single(Box<WorkerEvent>),
+    ScoresBatch {
+        updates: HashMap<String, Option<ScoreRecord>>,
+        global_points: i64,
+    },
+}
+
+#[derive(Default)]
+struct CoalescedQueueState {
+    events: VecDeque<QueuedEvent>,
+}
+
+impl CoalescedQueueState {
+    fn push(&mut self, event: WorkerEvent) {
+        match event {
+            WorkerEvent::ScoresBatchUpdated {
+                updates,
+                global_points,
+            } => {
+                // Merge into an existing pending batch only if no full snapshot arrived after it.
+                for item in self.events.iter_mut().rev() {
+                    match item {
+                        QueuedEvent::ScoresBatch {
+                            updates: pending,
+                            global_points: pending_pts,
+                        } => {
+                            for (lid, rec) in updates {
+                                pending.insert(lid, rec);
+                            }
+                            *pending_pts = global_points;
+                            return;
+                        }
+                        QueuedEvent::Single(ev)
+                            if matches!(
+                                ev.as_ref(),
+                                WorkerEvent::DataReloaded { .. }
+                                    | WorkerEvent::StartupComplete { .. }
+                            ) =>
+                        {
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let mut map = HashMap::with_capacity(updates.len());
+                for (lid, rec) in updates {
+                    map.insert(lid, rec);
+                }
+                self.events.push_back(QueuedEvent::ScoresBatch {
+                    updates: map,
+                    global_points,
+                });
+            }
+            WorkerEvent::DataReloaded { .. } => {
+                // A fresh full SQLite snapshot supersedes older queued reloads and score deltas.
+                self.events.retain(|e| {
+                    !matches!(e, QueuedEvent::ScoresBatch { .. })
+                        && !matches!(
+                            e,
+                            QueuedEvent::Single(ev)
+                                if matches!(ev.as_ref(), WorkerEvent::DataReloaded { .. })
+                        )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::StatusText(_) => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev) if matches!(ev.as_ref(), WorkerEvent::StatusText(_))
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::Progress { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::Progress { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::PotentialProfileReloaded { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::PotentialProfileReloaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            other => {
+                self.events.push_back(QueuedEvent::Single(Box::new(other)));
+            }
+        }
+    }
+
+    fn drain_all(&mut self) -> Vec<WorkerEvent> {
+        self.events
+            .drain(..)
+            .map(|item| match item {
+                QueuedEvent::Single(ev) => *ev,
+                QueuedEvent::ScoresBatch {
+                    updates,
+                    global_points,
+                } => WorkerEvent::ScoresBatchUpdated {
+                    updates: updates.into_iter().collect(),
+                    global_points,
+                },
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+enum UiEventSink {
+    Channel(Sender<WorkerEvent>),
+    Coalesced(Arc<Mutex<CoalescedQueueState>>),
+}
+
+/// Coalescing receiver paired with [`UiNotifier::coalescing`].
+pub struct UiEventReceiver {
+    queue: Arc<Mutex<CoalescedQueueState>>,
+}
+
+impl UiEventReceiver {
+    /// Drain all currently queued (coalesced) worker events without blocking.
+    pub fn drain(&self) -> Vec<WorkerEvent> {
+        let mut guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain_all()
+    }
+
+    /// Number of coalesced event slots currently buffered.
+    pub fn pending_len(&self) -> usize {
+        let guard = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.events.len()
+    }
+}
+
 #[derive(Clone)]
 pub struct UiNotifier {
-    tx: Sender<WorkerEvent>,
+    sink: UiEventSink,
     repaint: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl UiNotifier {
     pub fn new(tx: Sender<WorkerEvent>, repaint: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { tx, repaint }
+        Self {
+            sink: UiEventSink::Channel(tx),
+            repaint,
+        }
+    }
+
+    /// Create a notifier + coalescing receiver pair so prolonged UI repaint pauses
+    /// (e.g., Wayland frame-callback suppression while occluded/minimized/screen-off)
+    /// cannot accumulate unbounded score-batch, reload, status, or progress backlogs.
+    pub fn coalescing(repaint: Arc<dyn Fn() + Send + Sync>) -> (Self, UiEventReceiver) {
+        let queue = Arc::new(Mutex::new(CoalescedQueueState::default()));
+        let notifier = Self {
+            sink: UiEventSink::Coalesced(Arc::clone(&queue)),
+            repaint,
+        };
+        (notifier, UiEventReceiver { queue })
     }
 
     pub fn send(&self, event: WorkerEvent) {
-        let _ = self.tx.send(event);
+        match &self.sink {
+            UiEventSink::Channel(tx) => {
+                let _ = tx.send(event);
+            }
+            UiEventSink::Coalesced(queue) => {
+                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(event);
+            }
+        }
         (self.repaint)();
     }
 
