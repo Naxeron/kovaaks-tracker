@@ -529,6 +529,7 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
             aim_type: Some("Clicking".to_string()),
             popularity_trend: 100.0,
             new_entries_24h: 120,
+            plays: 0,
         },
         ScenarioRecord {
             lid: "2".to_string(),
@@ -537,6 +538,7 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
             aim_type: Some("Tracking".to_string()),
             popularity_trend: 0.0,
             new_entries_24h: 0,
+            plays: 0,
         },
         ScenarioRecord {
             lid: "3".to_string(),
@@ -545,6 +547,7 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
             aim_type: Some("Other".to_string()),
             popularity_trend: 0.0,
             new_entries_24h: 0,
+            plays: 0,
         },
     ];
 
@@ -997,6 +1000,7 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
         aim_type: None,
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     };
 
     let scenarios = vec![
@@ -1241,6 +1245,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
             aim_type: Some("Tracking".to_string()),
             popularity_trend: 0.0,
             new_entries_24h: 0,
+            plays: 0,
         });
         scores.insert(
             lid,
@@ -1268,6 +1273,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         aim_type: Some("Target Switching".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     });
     scores.insert(
         "big_under".to_string(),
@@ -1294,6 +1300,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         aim_type: Some("Tracking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     });
     scores.insert(
         "tie_wall".to_string(),
@@ -1320,6 +1327,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         aim_type: Some("Tracking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     });
     scores.insert(
         "high_lev".to_string(),
@@ -1346,6 +1354,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         aim_type: Some("Clicking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     });
 
     let profile = PotentialProfile::default();
@@ -1467,6 +1476,7 @@ fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
             aim_type: Some("Clicking".to_string()),
             popularity_trend: 0.0,
             new_entries_24h: 0,
+            plays: 0,
         });
         scores.insert(
             lid.clone(),
@@ -1491,6 +1501,7 @@ fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
         aim_type: Some("Clicking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     };
     scenarios.push(target_sc.clone());
     scores.insert(
@@ -1630,6 +1641,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
             aim_type: Some("Clicking".to_string()),
             popularity_trend: 0.0,
             new_entries_24h: 0,
+            plays: 0,
         });
         scores.insert(
             lid.clone(),
@@ -1652,6 +1664,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
         aim_type: Some("Clicking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     };
     let grind_sc = ScenarioRecord {
         lid: "p_100k".to_string(),
@@ -1660,6 +1673,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
         aim_type: Some("Clicking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     };
     let blowout_sc = ScenarioRecord {
         lid: "p_easy".to_string(),
@@ -1668,6 +1682,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
         aim_type: Some("Clicking".to_string()),
         popularity_trend: 0.0,
         new_entries_24h: 0,
+        plays: 0,
     };
     scenarios.push(unpl_sc.clone());
     scenarios.push(grind_sc.clone());
@@ -1754,6 +1769,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
             expected_pct_before: Some(90.0),
             recent_runs_count: 1,
             recent_duration_secs: Some(60.0),
+            ..Default::default()
         });
     }
     for i in 0..4 {
@@ -1774,6 +1790,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
             expected_pct_before: Some(95.0),
             recent_runs_count: 1,
             recent_duration_secs: Some(60.0),
+            ..Default::default()
         });
     }
     for i in 0..8 {
@@ -1794,6 +1811,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
             expected_pct_before: Some(95.5),
             recent_runs_count: (i + 1) as u32,
             recent_duration_secs: Some(60.0),
+            ..Default::default()
         });
     }
 
@@ -1946,6 +1964,7 @@ fn test_smart_autoplay_decisions_config_and_rolling_session_metrics() {
         expected_pct_before: Some(90.0),
         recent_runs_count: 1,
         recent_duration_secs: Some(60.0),
+        ..Default::default()
     };
     let snap = AnalyticsSnapshot {
         // Newest-first: 2 recent runs (10m & 15m ago) + 1 older run (2h ago, outside 45m gap).
@@ -2157,6 +2176,7 @@ fn test_score_events_logging_for_local_runs_and_refresh_deltas() {
             expected_pct_before: Some(98.0),
             recent_runs_count: 2,
             recent_duration_secs: Some(120.0),
+            ..Default::default()
         },
     );
     db.upsert_scores_and_checks_batch_logged(
@@ -2833,6 +2853,7 @@ fn test_load_scenario_history_local_run_filter_and_session_duration() {
             expected_pct_before: Some(97.0),
             recent_runs_count: 1,
             recent_duration_secs: Some(60.0),
+            ..Default::default()
         },
     );
     let returned = db
@@ -2924,6 +2945,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
         expected_pct_before: Some(95.0),
         recent_runs_count: 1,
         recent_duration_secs: Some(60.0),
+        ..Default::default()
     };
     let ev_pb = ScoreEventRecord {
         recorded_at: now_unix - 60,
@@ -2942,6 +2964,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
         expected_pct_before: Some(97.0),
         recent_runs_count: 2,
         recent_duration_secs: Some(120.0),
+        ..Default::default()
     };
     let ev_flat = ScoreEventRecord {
         recorded_at: now_unix - 30,
@@ -2960,6 +2983,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
         expected_pct_before: Some(97.0),
         recent_runs_count: 3,
         recent_duration_secs: Some(180.0),
+        ..Default::default()
     };
 
     let snap = AnalyticsSnapshot {
@@ -3019,6 +3043,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
             aim_type: Some("Target Switching".to_string()),
             popularity_trend: 25.0,
             new_entries_24h: 30,
+            plays: 0,
         },
         ScenarioRecord {
             lid: "2".to_string(),
@@ -3027,6 +3052,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
             aim_type: Some("Target Switching".to_string()),
             popularity_trend: 120.0,
             new_entries_24h: 150,
+            plays: 0,
         },
     ];
     let mut scores = HashMap::new();
@@ -3088,5 +3114,484 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
                 });
             }
         }
+    }
+}
+
+#[test]
+fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
+    use chrono::{NaiveDate, NaiveDateTime};
+    use kovaaks_tracker::formula_expr::CompiledFormula;
+    use kovaaks_tracker::potential::{
+        CustomSubtagRule, PotentialModel, PotentialRules,
+    };
+    use std::sync::Arc;
+
+    let ref_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    for i in 0..12 {
+        let lid = format!("b_{i}");
+        let entries = 1_000 + i as i64 * 8_000;
+        let rank = ((entries as f64) * 0.05).round().max(1.0) as i64;
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("Baseline Tracking {i}"),
+            entries,
+            aim_type: Some("Tracking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: entries * 5,
+        });
+        scores.insert(
+            lid,
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank,
+                    score: "500".to_string(),
+                    date: "2026-12-01".to_string(),
+                }),
+                friends: vec![],
+            },
+        );
+    }
+
+    // Old PB vs Fresh PB on identical scenario metrics.
+    let sc_old = ScenarioRecord {
+        lid: "old_pb".to_string(),
+        name: "Tracking Arena".to_string(),
+        entries: 40_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 1.5,
+        new_entries_24h: 400,
+        plays: 120_000,
+    };
+    let sc_fresh = ScenarioRecord {
+        lid: "fresh_pb".to_string(),
+        name: "Tracking Arena".to_string(),
+        entries: 40_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 120_000,
+    };
+    // Unplayed 30s map (name-inferred duration -> 2x pts/min!).
+    let sc_30s = ScenarioRecord {
+        lid: "u_30s".to_string(),
+        name: "Tracking CustomTag 30s".to_string(),
+        entries: 5_000,
+        aim_type: Some("Tracking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 15_000,
+    };
+    scenarios.push(sc_old.clone());
+    scenarios.push(sc_fresh.clone());
+    scenarios.push(sc_30s.clone());
+    scores.insert(
+        "old_pb".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 5_000,
+                score: "100".to_string(),
+                date: "2024-12-05".to_string(), // 2 years stale!
+            }),
+            friends: vec![],
+        },
+    );
+    scores.insert(
+        "fresh_pb".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 5_000,
+                score: "100".to_string(),
+                date: "2026-12-07".to_string(), // Today
+            }),
+            friends: vec![],
+        },
+    );
+
+    let rules = Arc::new(PotentialRules {
+        custom_subtags: vec![CustomSubtagRule {
+            tag: "my_custom".to_string(),
+            keywords: vec!["customtag".to_string()],
+            logit_bias: 0.0,
+            multiplier: 1.2,
+        }],
+        scenario_overrides: HashMap::from([("fresh_pb".to_string(), 0.5)]),
+    });
+    let model = PotentialModel::fit_with_extras(
+        &scenarios,
+        &scores,
+        PotentialProfile::default(),
+        None,
+        Some(Arc::clone(&rules)),
+    )
+    .with_reference_date(ref_date);
+
+    let now_dt = NaiveDateTime::parse_from_str("2026-12-07T15:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let noisy_ls = LocalScenarioStats {
+        count: 6,
+        last_played: now_dt,
+        trend: 1.0,
+        runs_since_recent_pb: 1,
+        best_score: Some(100.0),
+        runs_since_pb: 1,
+        pb_observations: 6,
+        recent_sample_count: 6,
+        runs_today: 2,
+        median_duration_secs: Some(60.0),
+        recent_median_score: Some(98.0),
+        clean_recent_scores: vec![96.0, 99.0, 97.5, 98.5, 99.5, 98.0],
+        aborted_count: 4, // 40% abort rate!
+    };
+    let bd_old = model.evaluate_scenario(&sc_old, scores.get("old_pb"), Some(&noisy_ls), &HashSet::new());
+    let bd_fresh = model.evaluate_scenario(&sc_fresh, scores.get("fresh_pb"), None, &HashSet::new());
+    let bd_30s = model.evaluate_scenario(&sc_30s, None, None, &HashSet::new());
+
+    assert!(bd_old.pb_age_days.unwrap() > 700.0);
+    assert!(bd_old.pb_age_factor > 1.08);
+    assert!(bd_old.popularity_factor > 1.04);
+    assert!(bd_old.empirical_pb_prob.unwrap() > 0.05);
+    assert!(bd_old.abort_factor < 0.96);
+    assert!(bd_old.final_potential > bd_fresh.final_potential);
+    assert!(bd_30s.duration_inferred);
+    assert_eq!(bd_30s.duration_secs, Some(30.0));
+    assert!((bd_30s.duration_factor - 2.0).abs() < 1e-6);
+    assert!(bd_30s.matched_subtags.iter().any(|t| t == "my_custom"));
+
+    // Sandboxed custom formula script overrides final potential cleanly.
+    let formula = Arc::new(
+        CompiledFormula::compile(
+            "if has_tag(\"my_custom\") { default_potential * 0.5 } else { default_potential }",
+        )
+        .unwrap(),
+    );
+    let formula_model = PotentialModel::fit_with_extras(
+        &scenarios,
+        &scores,
+        PotentialProfile::default(),
+        Some(formula),
+        Some(rules),
+    )
+    .with_reference_date(ref_date);
+    let bd_30s_custom = formula_model.evaluate_scenario(&sc_30s, None, None, &HashSet::new());
+    assert!(bd_30s_custom.used_custom_formula);
+    let ratio = bd_30s_custom.final_potential as f64 / bd_30s.final_potential as f64;
+    assert!((ratio - 0.5).abs() < 0.02, "got ratio {ratio}");
+}
+
+#[test]
+fn test_telemetry_schema_migration_profile_snapshots_user_actions_and_readonly_eval() {
+    use kovaaks_tracker::db::{ProfileSnapshotRecord, UserActionRecord};
+    use kovaaks_tracker::eval::{EvalDataset, diff_models, evaluate_model, optimize_profile};
+    use kovaaks_tracker::potential::PotentialBreakdown;
+    use rusqlite::Connection;
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("cache.sqlite");
+
+    // 1. Seed a legacy SQLite DB missing `scenarios.plays`, `profile_snapshots`, `user_actions`,
+    //    and the 8 new `score_events` columns to prove backward-compatible migration + readonly reads.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE scenarios (
+                lid TEXT PRIMARY KEY, name TEXT NOT NULL, entries INTEGER NOT NULL,
+                aim_type TEXT, popularity_trend REAL NOT NULL DEFAULT 0.0,
+                new_entries_24h INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE scores (
+                lid TEXT PRIMARY KEY, user_rank INTEGER, user_score TEXT,
+                user_date TEXT, friends_json TEXT
+             );
+             CREATE TABLE score_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_at INTEGER NOT NULL, lid TEXT NOT NULL, scenario_name TEXT NOT NULL,
+                trigger TEXT NOT NULL, entries_before INTEGER, entries_after INTEGER NOT NULL,
+                rank_before INTEGER, rank_after INTEGER NOT NULL, score_before TEXT,
+                score_after TEXT NOT NULL, climb_points_delta INTEGER NOT NULL,
+                net_points_delta INTEGER NOT NULL, potential_before INTEGER,
+                expected_pct_before REAL, recent_runs_count INTEGER NOT NULL DEFAULT 0,
+                recent_duration_secs REAL
+             );
+             INSERT INTO scenarios VALUES ('1', '1w6ts', 10000, 'Clicking', 0.0, 0);
+             INSERT INTO scores VALUES ('1', 500, '120', '2025-05-01', NULL);
+             INSERT INTO score_events(
+                recorded_at, lid, scenario_name, trigger, entries_after, rank_before, rank_after,
+                score_after, climb_points_delta, net_points_delta, potential_before, expected_pct_before
+             ) VALUES (1700000000, '1', '1w6ts', 'local_run', 10000, 1000, 500, '120', 500, 500, 800, 95.0);",
+        )
+        .unwrap();
+    }
+
+    // Strictly read-only EvalDataset works BEFORE migration!
+    let pre_mig = EvalDataset::load_readonly(&db_path, 100, HashSet::new()).unwrap();
+    assert_eq!(pre_mig.scenarios.len(), 1);
+    assert_eq!(pre_mig.local_run_events.len(), 1);
+    assert!(pre_mig.local_run_events[0].profile_hash.is_none());
+
+    // Opening with CacheDb::open_at runs safe ALTER TABLE migrations.
+    let db = CacheDb::open_at(&db_path).unwrap();
+    let snap = ProfileSnapshotRecord {
+        profile_hash: "abc1234567890def".to_string(),
+        created_at: 1_700_000_100,
+        name: "Test Snap".to_string(),
+        note: Some("unit test".to_string()),
+        profile_json: serde_json::to_string(&PotentialProfile::default()).unwrap(),
+        formula_expr: None,
+    };
+    db.upsert_profile_snapshot(&snap).unwrap();
+    db.log_user_action(&UserActionRecord {
+        recorded_at: 1_700_000_200,
+        action: "skip".to_string(),
+        lid: Some("1".to_string()),
+        scenario_name: Some("1w6ts".to_string()),
+        queue_rank: Some(1),
+        potential_val: Some(800),
+        profile_hash: Some(snap.profile_hash.clone()),
+        detail: Some("runs=1 dry=1".to_string()),
+    })
+    .unwrap();
+
+    // Log a rich local_run event with breakdown_before_json, achieved_score, overhead, selection_mode.
+    let bd_json = serde_json::to_string(&PotentialBreakdown {
+        final_potential: 1_200,
+        expected_pct: 96.0,
+        logit_gap: Some(1.4),
+        pb_age_days: Some(365.0),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut ctx_map = HashMap::new();
+    ctx_map.insert(
+        "1".to_string(),
+        ScoreEventContext {
+            potential_before: Some(1_200),
+            expected_pct_before: Some(96.0),
+            recent_runs_count: 2,
+            recent_duration_secs: Some(120.0),
+            profile_hash: Some(snap.profile_hash.clone()),
+            breakdown_before_json: Some(bd_json),
+            run_filename: Some("1w6ts - Challenge - 2026.12.07-15.00.00 Stats.csv".to_string()),
+            achieved_score: Some(118.5),
+            run_duration_secs: Some(59.8),
+            overhead_secs: Some(8.2),
+            queue_rank_before: Some(2),
+            selection_mode: Some("explore".to_string()),
+        },
+    );
+    let logged = db
+        .upsert_scores_and_checks_batch_logged(
+            &[(
+                "1".to_string(),
+                10_000,
+                Some(UserScore {
+                    rank: 500,
+                    score: "120".to_string(),
+                    date: "2025-05-01".to_string(),
+                }),
+                vec![],
+                1_700_000_300,
+            )],
+            "local_run",
+            Some(&ctx_map),
+        )
+        .unwrap();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].achieved_score, Some(118.5));
+    assert_eq!(logged[0].overhead_secs, Some(8.2));
+    assert_eq!(logged[0].selection_mode.as_deref(), Some("explore"));
+    assert_eq!(logged[0].queue_rank_before, Some(2));
+
+    // Add enough scenarios to exercise eval, diff, and optimize end-to-end.
+    let mut bulk = vec![("1".to_string(), "1w6ts".to_string(), 10_000, Some("Clicking".to_string()))];
+    let mut score_batch = Vec::new();
+    for i in 2..=25 {
+        let lid = i.to_string();
+        let ent = 1_000 + i * 2_000;
+        bulk.push((lid.clone(), format!("1w6ts map {i}"), ent, Some("Clicking".to_string())));
+        if i <= 22 {
+            score_batch.push((
+                lid,
+                Some(UserScore {
+                    rank: (ent as f64 * 0.06).round() as i64,
+                    score: "100".to_string(),
+                    date: "2026-01-01".to_string(),
+                }),
+                vec![],
+            ));
+        }
+    }
+    db.replace_scenarios(&bulk).unwrap();
+    db.upsert_scores_batch(&score_batch).unwrap();
+
+    let ds = EvalDataset::load_readonly(&db_path, 100, HashSet::new()).unwrap();
+    assert_eq!(ds.profile_snapshots.len(), 1);
+    assert_eq!(ds.recent_user_actions.len(), 1);
+    assert_eq!(ds.local_run_events.len(), 2);
+
+    let rep = evaluate_model(&ds, &PotentialProfile::default(), None, None, 10);
+    assert!(rep.loo.sample_count >= 20);
+    assert_eq!(rep.feedback.counts_by_action.get("skip"), Some(&1));
+
+    let cand = PotentialProfile {
+        unplayed_multiplier: 1.4,
+        ..PotentialProfile::default()
+    };
+    let diff = diff_models(&ds, &PotentialProfile::default(), None, None, &cand, None, None, 10);
+    assert_eq!(diff.top_n, 10);
+
+    let opt = optimize_profile(&ds, &PotentialProfile::default());
+    assert!(opt.diff.cand_report.loo.logit_rmse <= opt.diff.base_report.loo.logit_rmse + 1e-4);
+}
+
+#[test]
+fn test_live_config_watcher_reloads_formula_and_rules_and_keeps_valid_on_error() {
+    use kovaaks_tracker::formula_expr::POTENTIAL_FORMULA_FILENAME;
+    use kovaaks_tracker::potential::{
+        CustomSubtagRule, POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME, PotentialRules,
+        save_potential_profile,
+    };
+    use kovaaks_tracker::worker::{UiNotifier, WorkerEvent, spawn_live_config_watcher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let dir = TempDir::new().unwrap();
+    let profile_path = dir.path().join(POTENTIAL_PROFILE_FILENAME);
+    let formula_path = dir.path().join(POTENTIAL_FORMULA_FILENAME);
+    let rules_path = dir.path().join(POTENTIAL_RULES_FILENAME);
+    let initial = PotentialProfile::default();
+    save_potential_profile(&profile_path, &initial).unwrap();
+
+    let (notifier, rx) = UiNotifier::coalescing(Arc::new(|| {}));
+    let stop = Arc::new(AtomicBool::new(false));
+    spawn_live_config_watcher(
+        profile_path,
+        formula_path.clone(),
+        rules_path.clone(),
+        initial,
+        None,
+        PotentialRules::default(),
+        Arc::clone(&stop),
+        notifier,
+    );
+    std::thread::sleep(Duration::from_millis(120));
+
+    // 1. Valid formula hot-reloads cleanly.
+    fs::write(&formula_path, "default_potential * 1.15\n").unwrap();
+    let mut got_formula = false;
+    for _ in 0..30 {
+        for ev in rx.drain() {
+            if let WorkerEvent::PotentialFormulaReloaded { formula, error, .. } = ev
+                && error.is_none()
+                && formula.is_some()
+            {
+                got_formula = true;
+            }
+        }
+        if got_formula {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(got_formula, "watcher should reload valid potential_formula.expr");
+
+    // 2. Broken formula reports error while preserving previous compiled formula.
+    fs::write(&formula_path, "totally_unknown_var * 2\n").unwrap();
+    let mut got_error_keeping_prev = false;
+    for _ in 0..30 {
+        for ev in rx.drain() {
+            if let WorkerEvent::PotentialFormulaReloaded { formula, error, .. } = ev
+                && error.is_some()
+                && formula.is_some()
+            {
+                got_error_keeping_prev = true;
+            }
+        }
+        if got_error_keeping_prev {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        got_error_keeping_prev,
+        "broken formula must report compile error while retaining prior valid formula"
+    );
+
+    // 3. External potential_rules.json hot-reloads cleanly.
+    let rules = PotentialRules {
+        custom_subtags: vec![CustomSubtagRule {
+            tag: "flicktech".to_string(),
+            keywords: vec!["flicktech".to_string()],
+            logit_bias: 0.1,
+            multiplier: 1.1,
+        }],
+        scenario_overrides: HashMap::from([("123".to_string(), 0.7)]),
+    };
+    fs::write(&rules_path, serde_json::to_string_pretty(&rules).unwrap()).unwrap();
+    let mut got_rules = false;
+    for _ in 0..30 {
+        for ev in rx.drain() {
+            if let WorkerEvent::PotentialRulesReloaded { rules: r, .. } = ev
+                && r.custom_subtags.len() == 1
+                && r.scenario_overrides.get("123") == Some(&0.7)
+            {
+                got_rules = true;
+            }
+        }
+        if got_rules {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(got_rules, "watcher should reload potential_rules.json");
+}
+
+#[test]
+fn test_smart_autoplay_hot_policy_and_exploration_slot() {
+    use kovaaks_tracker::potential::AutoplayPolicy;
+    use kovaaks_tracker::ui::{SmartAutoplayDecision, decide_smart_autoplay_step_with_policy};
+    use std::collections::VecDeque;
+
+    let candidates: Vec<(String, i64, bool)> = (1..=15)
+        .map(|i| (format!("Map {i}"), 10_000 - i * 400, false))
+        .collect();
+    let recent = VecDeque::new();
+    let policy = AutoplayPolicy {
+        stay_potential_ratio: 0.90,
+        decay_potential_ratio: 0.40,
+        min_stay_potential: 500,
+        max_runs_per_scenario: 4,
+        max_dry_runs: Some(2),
+        cooldown_len: 8,
+        explore_every_n: 3,
+        explore_rank_min: 6,
+        explore_rank_max: 12,
+    };
+
+    // Policy `max_dry_runs: Some(2)` overrides settings value of 5 and forces rotation on 2nd dry run.
+    let (dec_rot, is_exp_1) = decide_smart_autoplay_step_with_policy(
+        "Map 1", 0, 2, 2, 5, 8_000, &candidates, &recent, &policy, 1,
+    );
+    assert!(!is_exp_1);
+    assert!(matches!(
+        dec_rot,
+        SmartAutoplayDecision::RotateTo { ref next_scenario, .. } if next_scenario == "Map 2"
+    ));
+
+    // On rotation #3 (`explore_every_n == 3`), picks from the exploration rank window [6..=12]!
+    let (dec_exp, is_exp_3) = decide_smart_autoplay_step_with_policy(
+        "Map 1", 0, 2, 2, 5, 8_000, &candidates, &recent, &policy, 3,
+    );
+    assert!(is_exp_3);
+    match dec_exp {
+        SmartAutoplayDecision::RotateTo { next_scenario, reason } => {
+            assert!(reason.contains("[Explore]"));
+            let idx: usize = next_scenario.strip_prefix("Map ").unwrap().parse().unwrap();
+            assert!((6..=12).contains(&idx), "picked Map {idx}");
+        }
+        other => panic!("expected Explore rotation, got {other:?}"),
     }
 }

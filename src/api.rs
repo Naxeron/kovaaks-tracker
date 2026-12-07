@@ -1371,12 +1371,13 @@ impl<R: Read> Read for CancellableReader<R> {
     }
 }
 
-/// Stream-deserialize one scenario object extracting ONLY the 4 used fields.
+/// Stream-deserialize one scenario object extracting ONLY the 5 used fields.
 struct CompactScenarioRow {
     lid: String,
     name: String,
     entries: i64,
     aim_type: Option<String>,
+    plays: i64,
 }
 
 impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
@@ -1392,6 +1393,7 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                 #[derive(serde::Deserialize)]
                 struct CountsPart {
                     entries: Option<Value>,
+                    plays: Option<Value>,
                 }
                 #[derive(serde::Deserialize)]
                 struct ScenarioPart {
@@ -1403,6 +1405,7 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                 let mut name = String::new();
                 let mut entries: Option<i64> = None;
                 let mut aim_type: Option<String> = None;
+                let mut plays: i64 = 0;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -1421,6 +1424,7 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                         "counts" => {
                             let c: CountsPart = map.next_value()?;
                             entries = json_value_to_i64(c.entries.as_ref());
+                            plays = json_value_to_i64(c.plays.as_ref()).unwrap_or(0).max(0);
                         }
                         "scenario" => {
                             if let Ok(Some(s)) = map.next_value::<Option<ScenarioPart>>() {
@@ -1440,6 +1444,7 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                     name,
                     entries,
                     aim_type,
+                    plays,
                 })
             }
         }
@@ -1558,7 +1563,8 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
             lid TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             entries INTEGER NOT NULL,
-            aim_type TEXT
+            aim_type TEXT,
+            plays INTEGER NOT NULL DEFAULT 0
         );
         DELETE FROM _stream_scenarios;",
     )?;
@@ -1585,8 +1591,8 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
                     let mut stmt = self
                         .tx
                         .prepare(
-                            "INSERT OR REPLACE INTO _stream_scenarios(lid, name, entries, aim_type)
-                             VALUES (?1, ?2, ?3, ?4)",
+                            "INSERT OR REPLACE INTO _stream_scenarios(lid, name, entries, aim_type, plays)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
                         )
                         .map_err(de::Error::custom)?;
                     let mut count = 0usize;
@@ -1594,7 +1600,7 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
                         if self.cancel.load(Ordering::Relaxed) {
                             return Err(de::Error::custom("__CANCELLED__"));
                         }
-                        stmt.execute(params![row.lid, row.name, row.entries, row.aim_type])
+                        stmt.execute(params![row.lid, row.name, row.entries, row.aim_type, row.plays])
                             .map_err(de::Error::custom)?;
                         count += 1;
                     }
@@ -1644,12 +1650,13 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
         "CREATE TEMP TABLE _merged_s AS
          SELECT n.lid, n.name, n.entries, n.aim_type,
                 COALESCE(o.popularity_trend, 0.0) AS popularity_trend,
-                COALESCE(o.new_entries_24h, 0) AS new_entries_24h
+                COALESCE(o.new_entries_24h, 0) AS new_entries_24h,
+                CASE WHEN n.plays > 0 THEN n.plays ELSE COALESCE(o.plays, 0) END AS plays
          FROM _stream_scenarios n
          LEFT JOIN scenarios o ON o.lid = n.lid;
          DELETE FROM scenarios;
-         INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h)
-         SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h FROM _merged_s;
+         INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays)
+         SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays FROM _merged_s;
          DROP TABLE _merged_s;
          DELETE FROM _stream_scenarios;",
     )?;

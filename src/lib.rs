@@ -5,6 +5,8 @@ pub mod config;
 pub mod constants;
 pub mod credentials;
 pub mod db;
+pub mod eval;
+pub mod formula_expr;
 pub mod logging;
 pub mod paths;
 pub mod potential;

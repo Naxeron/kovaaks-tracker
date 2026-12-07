@@ -1,22 +1,29 @@
-//! Self-calibrating Potential v2 scoring engine, live-editable JSON profile, and breakdown model.
+//! Self-calibrating Potential v2 scoring engine, live-editable JSON profile/rules,
+//! sandboxed formula script hook, and full per-scenario breakdown model.
 //!
 //! Fits a per-user logit-population skill curve (`logit(pct) = a + b * log10(entries)`),
-//! fine-grained scenario name sub-tags, and leave-one-out friend-anchored collaborative filtering,
-//! plus free local score-density (tie walls & score leverage), duration normalization (`pts/min`),
-//! PB readiness, clean score trend, and plateau decay.
+//! fine-grained scenario name sub-tags (+ custom hot-reloaded rules), and leave-one-out
+//! friend-anchored collaborative filtering, plus local score-density (tie walls & leverage),
+//! duration normalization (`pts/min`, with unplayed name inference), PB age decay, empirical
+//! PB probability from score variance, popularity growth, abort friction, PB readiness,
+//! clean score trend, and plateau decay.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::Arc;
 
+use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{FriendScore, ScenarioRecord, ScoreEventRecord, ScoreRecord};
+use crate::formula_expr::{CompiledFormula, FormulaFeatures, normal_cdf, var_idx};
 use crate::scoring::{calculate_rank_percentile, clean_aim_type};
 use crate::stats::LocalScenarioStats;
 
 pub const POTENTIAL_PROFILE_FILENAME: &str = "potential_profile.json";
+pub const POTENTIAL_RULES_FILENAME: &str = "potential_rules.json";
 
 fn default_profile_name() -> String {
     "Balanced Climb".to_string()
@@ -68,6 +75,235 @@ fn default_unplayed_capture_rate() -> f64 {
 }
 fn default_capture_logit_center() -> f64 {
     1.55
+}
+fn default_capture_floor() -> f64 {
+    0.10
+}
+fn default_capture_span() -> f64 {
+    0.65
+}
+fn default_capture_scale() -> f64 {
+    0.45
+}
+fn default_tie_wall_min_ahead() -> i64 {
+    10
+}
+fn default_tie_wall_min_any() -> i64 {
+    20
+}
+fn default_tie_wall_add_scale() -> f64 {
+    0.35
+}
+fn default_leverage_scale_pts() -> f64 {
+    1500.0
+}
+fn default_leverage_max_boost() -> f64 {
+    0.35
+}
+fn default_leverage_min_gap_pct() -> f64 {
+    0.2
+}
+fn default_leverage_max_gap_pct() -> f64 {
+    10.0
+}
+fn default_readiness_center() -> f64 {
+    0.91
+}
+fn default_readiness_scale() -> f64 {
+    0.08
+}
+fn default_duration_min_factor() -> f64 {
+    0.35
+}
+fn default_duration_max_factor() -> f64 {
+    2.5
+}
+fn default_aim_resid_prior() -> f64 {
+    8.0
+}
+fn default_friend_overlap_prior() -> f64 {
+    20.0
+}
+fn default_friend_var_floor() -> f64 {
+    0.15
+}
+fn default_pb_age_weight() -> f64 {
+    0.10
+}
+fn default_pb_age_half_life_days() -> f64 {
+    90.0
+}
+fn default_score_prob_weight() -> f64 {
+    0.15
+}
+fn default_popularity_growth_weight() -> f64 {
+    0.08
+}
+fn default_abort_friction_weight() -> f64 {
+    0.15
+}
+fn default_stay_potential_ratio() -> f64 {
+    0.75
+}
+fn default_decay_potential_ratio() -> f64 {
+    0.55
+}
+fn default_min_stay_potential() -> i64 {
+    500
+}
+fn default_max_runs_per_scenario() -> u32 {
+    8
+}
+fn default_cooldown_len() -> usize {
+    12
+}
+fn default_explore_rank_min() -> usize {
+    6
+}
+fn default_explore_rank_max() -> usize {
+    35
+}
+
+/// Hot-reloadable Smart Autoplay stay/rotate & exploration policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AutoplayPolicy {
+    /// Stay after a PB if remaining Potential >= `next_pot * stay_potential_ratio`.
+    #[serde(default = "default_stay_potential_ratio")]
+    pub stay_potential_ratio: f64,
+
+    /// Rotate early on a dry run if remaining Potential < `next_pot * decay_potential_ratio`.
+    #[serde(default = "default_decay_potential_ratio")]
+    pub decay_potential_ratio: f64,
+
+    /// Minimum remaining Potential required to stay on a scenario after a PB.
+    #[serde(default = "default_min_stay_potential")]
+    pub min_stay_potential: i64,
+
+    /// Hard cap on consecutive runs on a single scenario before forcing rotation.
+    #[serde(default = "default_max_runs_per_scenario")]
+    pub max_runs_per_scenario: u32,
+
+    /// Optional live override for `config.autoplay_max_dry_runs` (None uses Settings value).
+    #[serde(default)]
+    pub max_dry_runs: Option<u32>,
+
+    /// Number of recently rotated-off scenarios held on cooldown.
+    #[serde(default = "default_cooldown_len")]
+    pub cooldown_len: usize,
+
+    /// Exploration cadence: `0` = off; `N > 0` picks an exploration slot every Nth rotation.
+    #[serde(default)]
+    pub explore_every_n: u32,
+
+    /// Inclusive 1-based rank window `[explore_rank_min, explore_rank_max]` for exploration picks.
+    #[serde(default = "default_explore_rank_min")]
+    pub explore_rank_min: usize,
+
+    #[serde(default = "default_explore_rank_max")]
+    pub explore_rank_max: usize,
+}
+
+impl Default for AutoplayPolicy {
+    fn default() -> Self {
+        Self {
+            stay_potential_ratio: default_stay_potential_ratio(),
+            decay_potential_ratio: default_decay_potential_ratio(),
+            min_stay_potential: default_min_stay_potential(),
+            max_runs_per_scenario: default_max_runs_per_scenario(),
+            max_dry_runs: None,
+            cooldown_len: default_cooldown_len(),
+            explore_every_n: 0,
+            explore_rank_min: default_explore_rank_min(),
+            explore_rank_max: default_explore_rank_max(),
+        }
+    }
+}
+
+impl AutoplayPolicy {
+    pub fn sanitized(mut self) -> Self {
+        self.stay_potential_ratio = clean_clamp(self.stay_potential_ratio, 0.10, 2.0, 0.75);
+        self.decay_potential_ratio = clean_clamp(self.decay_potential_ratio, 0.05, 1.5, 0.55);
+        self.min_stay_potential = self.min_stay_potential.clamp(0, 50_000);
+        self.max_runs_per_scenario = self.max_runs_per_scenario.clamp(1, 50);
+        self.max_dry_runs = self.max_dry_runs.map(|n| n.clamp(1, 20));
+        self.cooldown_len = self.cooldown_len.clamp(1, 100);
+        self.explore_every_n = self.explore_every_n.min(50);
+        self.explore_rank_min = self.explore_rank_min.clamp(2, 200);
+        self.explore_rank_max = self.explore_rank_max.clamp(self.explore_rank_min, 500);
+        self
+    }
+}
+
+/// Declarative hot-reloadable sub-tag rule (matched against scenario name & aim type).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CustomSubtagRule {
+    pub tag: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    /// Optional additive shift in logit space (`-2.0..=2.0`) applied when matched.
+    #[serde(default)]
+    pub logit_bias: f64,
+    /// Optional final Potential multiplier (`0.1..=3.0`) applied when matched.
+    #[serde(default = "default_one")]
+    pub multiplier: f64,
+}
+
+impl CustomSubtagRule {
+    pub fn sanitized(mut self) -> Self {
+        self.tag = self.tag.trim().to_ascii_lowercase();
+        self.keywords = self
+            .keywords
+            .into_iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        self.logit_bias = clean_clamp(self.logit_bias, -2.0, 2.0, 0.0);
+        self.multiplier = clean_clamp(self.multiplier, 0.1, 3.0, 1.0);
+        self
+    }
+}
+
+/// Optional standalone hot-reloadable rules file (`data/potential_rules.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PotentialRules {
+    #[serde(default)]
+    pub custom_subtags: Vec<CustomSubtagRule>,
+    /// Exact scenario name or `lid` -> final Potential multiplier (`0.0..=3.0`).
+    #[serde(default)]
+    pub scenario_overrides: HashMap<String, f64>,
+}
+
+impl PotentialRules {
+    pub fn sanitized(mut self) -> Self {
+        self.custom_subtags = self
+            .custom_subtags
+            .into_iter()
+            .map(CustomSubtagRule::sanitized)
+            .filter(|r| !r.tag.is_empty() && !r.keywords.is_empty())
+            .collect();
+        self.scenario_overrides = self
+            .scenario_overrides
+            .into_iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| (k, clean_clamp(v, 0.0, 3.0, 1.0)))
+            .collect();
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.custom_subtags.is_empty() && self.scenario_overrides.is_empty()
+    }
+}
+
+/// Load `data_dir/potential_rules.json` if present (missing file -> empty default).
+pub fn load_potential_rules(path: &Path) -> Result<PotentialRules, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<PotentialRules>(&raw)
+            .map(PotentialRules::sanitized)
+            .map_err(|e| format!("Invalid {}: {e}", path.display())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PotentialRules::default()),
+        Err(err) => Err(format!("Could not read {}: {err}", path.display())),
+    }
 }
 
 /// Built-in 1-click climbing presets for `PotentialProfile`.
@@ -155,6 +391,10 @@ pub struct PotentialProfile {
     #[serde(default = "default_profile_name")]
     pub name: String,
 
+    /// Optional short description of the latest live edit (shown in the hot-reload toast & ledger).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+
     /// Blend weight (0.0..=1.0) for the self-calibrated logit-population curve vs flat category mean.
     #[serde(default = "default_one")]
     pub population_curve_weight: f64,
@@ -195,7 +435,7 @@ pub struct PotentialProfile {
     #[serde(default = "default_leverage_weight")]
     pub leverage_weight: f64,
 
-    /// Scale Potential toward points-per-minute when local CSV scenario duration is known.
+    /// Scale Potential toward points-per-minute when local CSV or inferred scenario duration is known.
     #[serde(default = "default_true")]
     pub duration_normalize: bool,
 
@@ -238,12 +478,104 @@ pub struct PotentialProfile {
     /// Logit gap `dL = expected_logit - current_logit` at the midpoint of played capture odds.
     #[serde(default = "default_capture_logit_center")]
     pub capture_logit_center: f64,
+
+    // --- Curve shape knobs (previously hardcoded in Rust, now live-tunable) ---
+    #[serde(default = "default_capture_floor")]
+    pub capture_floor: f64,
+
+    #[serde(default = "default_capture_span")]
+    pub capture_span: f64,
+
+    #[serde(default = "default_capture_scale")]
+    pub capture_scale: f64,
+
+    #[serde(default = "default_tie_wall_min_ahead")]
+    pub tie_wall_min_ahead: i64,
+
+    #[serde(default = "default_tie_wall_min_any")]
+    pub tie_wall_min_any: i64,
+
+    #[serde(default = "default_tie_wall_add_scale")]
+    pub tie_wall_add_scale: f64,
+
+    #[serde(default = "default_leverage_scale_pts")]
+    pub leverage_scale_pts: f64,
+
+    #[serde(default = "default_leverage_max_boost")]
+    pub leverage_max_boost: f64,
+
+    #[serde(default = "default_leverage_min_gap_pct")]
+    pub leverage_min_gap_pct: f64,
+
+    #[serde(default = "default_leverage_max_gap_pct")]
+    pub leverage_max_gap_pct: f64,
+
+    #[serde(default = "default_readiness_center")]
+    pub readiness_center: f64,
+
+    #[serde(default = "default_readiness_scale")]
+    pub readiness_scale: f64,
+
+    #[serde(default = "default_duration_min_factor")]
+    pub duration_min_factor: f64,
+
+    #[serde(default = "default_duration_max_factor")]
+    pub duration_max_factor: f64,
+
+    #[serde(default = "default_aim_resid_prior")]
+    pub aim_resid_prior: f64,
+
+    #[serde(default = "default_friend_overlap_prior")]
+    pub friend_overlap_prior: f64,
+
+    #[serde(default = "default_friend_var_floor")]
+    pub friend_var_floor: f64,
+
+    // --- New predictive signals ---
+    /// Boost for stale leaderboard PBs (`scores.user_date` age) reflecting skill growth since PB.
+    #[serde(default = "default_pb_age_weight")]
+    pub pb_age_weight: f64,
+
+    /// Half-life scale in days for PB-age saturation (`1 - exp(-age_days / half_life)`).
+    #[serde(default = "default_pb_age_half_life_days")]
+    pub pb_age_half_life_days: f64,
+
+    /// Blend weight (0.0..=1.0) for empirical `P(next_score > PB)` from recent score distribution.
+    #[serde(default = "default_score_prob_weight")]
+    pub score_prob_weight: f64,
+
+    /// Weight (0.0..=1.0) for growing scenarios (`popularity_trend` / `new_entries_24h` compounding pts).
+    #[serde(default = "default_popularity_growth_weight")]
+    pub popularity_growth_weight: f64,
+
+    /// Discount weight (0.0..=1.0) for scenarios with high local abort/restart rate.
+    #[serde(default = "default_abort_friction_weight")]
+    pub abort_friction_weight: f64,
+
+    /// Optional discount/boost weight (`-0.5..=0.5`) for friend prediction dispersion on a scenario.
+    #[serde(default)]
+    pub friend_dispersion_weight: f64,
+
+    /// Infer duration from scenario names (`15s`, `30s`, `3 min`, etc.) when no CSV duration exists.
+    #[serde(default = "default_true")]
+    pub infer_unplayed_duration: bool,
+
+    // --- Hot-reloadable Smart Autoplay policy & inline rule overrides ---
+    #[serde(default)]
+    pub autoplay: AutoplayPolicy,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_subtags: Vec<CustomSubtagRule>,
+
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub scenario_overrides: HashMap<String, f64>,
 }
 
 impl Default for PotentialProfile {
     fn default() -> Self {
         Self {
             name: default_profile_name(),
+            note: None,
             population_curve_weight: default_one(),
             subtag_weight: default_one(),
             subtag_prior: default_subtag_prior(),
@@ -265,6 +597,33 @@ impl Default for PotentialProfile {
             played_capture_weight: default_one(),
             unplayed_capture_rate: default_unplayed_capture_rate(),
             capture_logit_center: default_capture_logit_center(),
+            capture_floor: default_capture_floor(),
+            capture_span: default_capture_span(),
+            capture_scale: default_capture_scale(),
+            tie_wall_min_ahead: default_tie_wall_min_ahead(),
+            tie_wall_min_any: default_tie_wall_min_any(),
+            tie_wall_add_scale: default_tie_wall_add_scale(),
+            leverage_scale_pts: default_leverage_scale_pts(),
+            leverage_max_boost: default_leverage_max_boost(),
+            leverage_min_gap_pct: default_leverage_min_gap_pct(),
+            leverage_max_gap_pct: default_leverage_max_gap_pct(),
+            readiness_center: default_readiness_center(),
+            readiness_scale: default_readiness_scale(),
+            duration_min_factor: default_duration_min_factor(),
+            duration_max_factor: default_duration_max_factor(),
+            aim_resid_prior: default_aim_resid_prior(),
+            friend_overlap_prior: default_friend_overlap_prior(),
+            friend_var_floor: default_friend_var_floor(),
+            pb_age_weight: default_pb_age_weight(),
+            pb_age_half_life_days: default_pb_age_half_life_days(),
+            score_prob_weight: default_score_prob_weight(),
+            popularity_growth_weight: default_popularity_growth_weight(),
+            abort_friction_weight: default_abort_friction_weight(),
+            friend_dispersion_weight: 0.0,
+            infer_unplayed_duration: default_true(),
+            autoplay: AutoplayPolicy::default(),
+            custom_subtags: Vec::new(),
+            scenario_overrides: HashMap::new(),
         }
     }
 }
@@ -275,6 +634,10 @@ impl PotentialProfile {
         if self.name.trim().is_empty() {
             self.name = default_profile_name();
         }
+        self.note = self.note.and_then(|n| {
+            let trimmed = n.trim();
+            (!trimmed.is_empty()).then(|| trimmed.chars().take(200).collect())
+        });
         self.population_curve_weight = clean_clamp(self.population_curve_weight, 0.0, 1.0, 1.0);
         self.subtag_weight = clean_clamp(self.subtag_weight, 0.0, 1.0, 1.0);
         self.subtag_prior = clean_clamp(self.subtag_prior, 1.0, 200.0, 15.0);
@@ -294,6 +657,55 @@ impl PotentialProfile {
         self.played_capture_weight = clean_clamp(self.played_capture_weight, 0.0, 1.0, 1.0);
         self.unplayed_capture_rate = clean_clamp(self.unplayed_capture_rate, 0.25, 1.25, 0.75);
         self.capture_logit_center = clean_clamp(self.capture_logit_center, 0.40, 2.80, 1.55);
+
+        self.capture_floor = clean_clamp(self.capture_floor, 0.01, 0.60, 0.10);
+        self.capture_span = clean_clamp(
+            self.capture_span,
+            0.05,
+            (1.0 - self.capture_floor).max(0.05),
+            0.65,
+        );
+        self.capture_scale = clean_clamp(self.capture_scale, 0.10, 2.0, 0.45);
+        self.tie_wall_min_ahead = self.tie_wall_min_ahead.clamp(1, 5_000);
+        self.tie_wall_min_any = self.tie_wall_min_any.clamp(2, 10_000);
+        self.tie_wall_add_scale = clean_clamp(self.tie_wall_add_scale, 0.0, 1.5, 0.35);
+        self.leverage_scale_pts = clean_clamp(self.leverage_scale_pts, 100.0, 20_000.0, 1500.0);
+        self.leverage_max_boost = clean_clamp(self.leverage_max_boost, 0.0, 1.0, 0.35);
+        self.leverage_min_gap_pct = clean_clamp(self.leverage_min_gap_pct, 0.01, 5.0, 0.2);
+        self.leverage_max_gap_pct = clean_clamp(
+            self.leverage_max_gap_pct,
+            self.leverage_min_gap_pct + 0.1,
+            50.0,
+            10.0,
+        );
+        self.readiness_center = clean_clamp(self.readiness_center, 0.70, 0.99, 0.91);
+        self.readiness_scale = clean_clamp(self.readiness_scale, 0.02, 0.30, 0.08);
+        self.duration_min_factor = clean_clamp(self.duration_min_factor, 0.10, 1.0, 0.35);
+        self.duration_max_factor = clean_clamp(self.duration_max_factor, 1.0, 5.0, 2.5);
+        self.aim_resid_prior = clean_clamp(self.aim_resid_prior, 1.0, 100.0, 8.0);
+        self.friend_overlap_prior = clean_clamp(self.friend_overlap_prior, 1.0, 200.0, 20.0);
+        self.friend_var_floor = clean_clamp(self.friend_var_floor, 0.01, 2.0, 0.15);
+
+        self.pb_age_weight = clean_clamp(self.pb_age_weight, 0.0, 1.0, 0.10);
+        self.pb_age_half_life_days = clean_clamp(self.pb_age_half_life_days, 7.0, 730.0, 90.0);
+        self.score_prob_weight = clean_clamp(self.score_prob_weight, 0.0, 1.0, 0.15);
+        self.popularity_growth_weight = clean_clamp(self.popularity_growth_weight, 0.0, 1.0, 0.08);
+        self.abort_friction_weight = clean_clamp(self.abort_friction_weight, 0.0, 1.0, 0.15);
+        self.friend_dispersion_weight = clean_clamp(self.friend_dispersion_weight, -0.5, 0.5, 0.0);
+
+        self.autoplay = self.autoplay.sanitized();
+        self.custom_subtags = self
+            .custom_subtags
+            .into_iter()
+            .map(CustomSubtagRule::sanitized)
+            .filter(|r| !r.tag.is_empty() && !r.keywords.is_empty())
+            .collect();
+        self.scenario_overrides = self
+            .scenario_overrides
+            .into_iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| (k, clean_clamp(v, 0.0, 3.0, 1.0)))
+            .collect();
         self
     }
 
@@ -315,6 +727,37 @@ impl PotentialProfile {
         }
         None
     }
+
+    /// Deterministic 16-hex-char content hash across profile parameters + optional formula & rules
+    /// so every logged `score_events` row is cleanly attributed to its exact model version.
+    pub fn content_hash(&self, formula_src: Option<&str>, rules: Option<&PotentialRules>) -> String {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |hash: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *hash ^= u64::from(b);
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        let mut stripped = self.clone().sanitized();
+        // Exclude display-only `note` so adding/editing notes doesn't split identical configs
+        // unnecessarily, while keeping `name` + every numeric/rule/autoplay parameter hashed.
+        stripped.note = None;
+        if let Ok(json) = serde_json::to_string(&stripped) {
+            mix(&mut h, json.as_bytes());
+        }
+        if let Some(src) = formula_src {
+            mix(&mut h, b"|formula|");
+            mix(&mut h, src.trim().as_bytes());
+        }
+        if let Some(r) = rules
+            && !r.is_empty()
+            && let Ok(rjson) = serde_json::to_string(r)
+        {
+            mix(&mut h, b"|rules|");
+            mix(&mut h, rjson.as_bytes());
+        }
+        format!("{h:016x}")
+    }
 }
 
 /// Result of Bayesian empirical calibration against logged `local_run` `score_events`.
@@ -328,9 +771,27 @@ pub struct CalibrationResult {
     pub new_mae: f64,
 }
 
-/// Expected fraction of a played scenario's target gap captured on a single clean run.
+/// Expected fraction of a played scenario's target gap captured on a single clean run (default shape).
 pub fn played_capture_probability(logit_gap: f64, center: f64) -> f64 {
-    0.10 + 0.65 * sigmoid((logit_gap - center) / 0.45)
+    played_capture_probability_curved(
+        logit_gap,
+        center,
+        default_capture_floor(),
+        default_capture_span(),
+        default_capture_scale(),
+    )
+}
+
+/// Parameterized played single-run capture probability curve.
+pub fn played_capture_probability_curved(
+    logit_gap: f64,
+    center: f64,
+    floor: f64,
+    span: f64,
+    scale: f64,
+) -> f64 {
+    let s = scale.max(0.05);
+    (floor + span * sigmoid((logit_gap - center) / s)).clamp(0.01, 1.0)
 }
 
 /// Fit `unplayed_capture_rate` and `capture_logit_center` directly from logged `local_run`
@@ -410,7 +871,14 @@ pub fn calibrate_profile_from_events(
             let mse = played_obs
                 .iter()
                 .map(|&(gap, dl, gain)| {
-                    let pred = gap * played_capture_probability(dl, c);
+                    let pred = gap
+                        * played_capture_probability_curved(
+                            dl,
+                            c,
+                            base.capture_floor,
+                            base.capture_span,
+                            base.capture_scale,
+                        );
                     let err = pred - gain;
                     err * err
                 })
@@ -434,7 +902,14 @@ pub fn calibrate_profile_from_events(
             let pred = if is_unpl {
                 raw_gap * cal_unpl
             } else {
-                raw_gap * played_capture_probability(dl, cal_center)
+                raw_gap
+                    * played_capture_probability_curved(
+                        dl,
+                        cal_center,
+                        base.capture_floor,
+                        base.capture_span,
+                        base.capture_scale,
+                    )
             };
             (gain - pred).abs()
         })
@@ -442,6 +917,10 @@ pub fn calibrate_profile_from_events(
 
     let mut calibrated = base.clone();
     calibrated.name = "Calibrated Climb".to_string();
+    calibrated.note = Some(format!(
+        "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{cal_center:.2})",
+        cal_unpl * 100.0
+    ));
     calibrated.played_capture_weight = 1.0;
     calibrated.unplayed_capture_rate = (cal_unpl * 1000.0).round() / 1000.0;
     calibrated.capture_logit_center = cal_center;
@@ -532,8 +1011,8 @@ pub fn save_potential_profile(path: &Path, profile: &PotentialProfile) -> io::Re
     }
 }
 
-/// Summary of the fitted per-user logit-population skill curve (for the Inspector footer).
-#[derive(Debug, Clone, Default)]
+/// Summary of the fitted per-user logit-population skill curve (for the Inspector footer & live state).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FittedCurveSummary {
     pub sample_count: usize,
     pub intercept: f64,
@@ -545,7 +1024,7 @@ pub struct FittedCurveSummary {
 }
 
 /// Per-scenario explanation of how `Potential` was computed.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PotentialBreakdown {
     pub final_potential: i64,
     pub is_unplayed: bool,
@@ -555,6 +1034,8 @@ pub struct PotentialBreakdown {
     pub aim_subtag_pct: f64,
     pub friend_anchor_pct: Option<f64>,
     pub friend_anchor_count: u16,
+    #[serde(default)]
+    pub friend_dispersion: Option<f64>,
     pub expected_pct: f64,
     pub target_rank: i64,
     pub base_gain_pts: i64,
@@ -566,15 +1047,37 @@ pub struct PotentialBreakdown {
     pub leverage_pts_per_1pct: Option<f64>,
     pub leverage_factor: f64,
     pub duration_secs: Option<f64>,
+    #[serde(default)]
+    pub duration_inferred: bool,
     pub duration_factor: f64,
     pub readiness_ratio: Option<f64>,
     pub readiness_factor: f64,
     pub trend_factor: f64,
     pub plateau_factor: f64,
+    #[serde(default)]
+    pub pb_age_days: Option<f64>,
+    #[serde(default = "default_one")]
+    pub pb_age_factor: f64,
+    #[serde(default)]
+    pub recent_score_mean: Option<f64>,
+    #[serde(default)]
+    pub recent_score_std: Option<f64>,
+    #[serde(default)]
+    pub pb_zscore: Option<f64>,
+    #[serde(default)]
+    pub empirical_pb_prob: Option<f64>,
+    #[serde(default)]
+    pub abort_rate: Option<f64>,
+    #[serde(default = "default_one")]
+    pub abort_factor: f64,
+    #[serde(default = "default_one")]
+    pub popularity_factor: f64,
+    #[serde(default)]
+    pub used_custom_formula: bool,
     pub runs_since_pb: u32,
     pub clean_runs: u32,
     pub true_pb_score: Option<f64>,
-    pub matched_subtags: Vec<&'static str>,
+    pub matched_subtags: Vec<String>,
 }
 
 impl PotentialBreakdown {
@@ -583,7 +1086,7 @@ impl PotentialBreakdown {
         if self.is_unsynced_played {
             return "Score not synced yet — refresh to calculate Potential".to_string();
         }
-        let mut parts = Vec::with_capacity(5);
+        let mut parts = Vec::with_capacity(6);
         parts.push(format!(
             "Target {:.1}% (#{})",
             self.expected_pct, self.target_rank
@@ -598,10 +1101,20 @@ impl PotentialBreakdown {
             parts.push(format!("Tie wall +{}", self.tie_wall_ranks));
         }
         if let Some(d) = self.duration_secs {
-            parts.push(format!("{d:.0}s (×{:.2}/m)", self.duration_factor));
+            let tag = if self.duration_inferred { "~" } else { "" };
+            parts.push(format!("{tag}{d:.0}s (×{:.2}/m)", self.duration_factor));
+        }
+        if let Some(age) = self.pb_age_days
+            && age >= 60.0
+            && self.pb_age_factor > 1.01
+        {
+            parts.push(format!("PB {:.0}d old", age));
         }
         if self.plateau_factor < 0.995 {
             parts.push(format!("Plateau ×{:.2}", self.plateau_factor));
+        }
+        if self.used_custom_formula {
+            parts.push("Custom expr".to_string());
         }
         parts.join(" · ")
     }
@@ -619,33 +1132,47 @@ struct FriendStats {
 pub struct PotentialModel {
     pub profile: PotentialProfile,
     pub curve: FittedCurveSummary,
+    formula: Option<Arc<CompiledFormula>>,
+    rules: Option<Arc<PotentialRules>>,
+    reference_date: NaiveDate,
     n_played: usize,
     global_pct_sum: f64,
     aim_pct_sum: HashMap<&'static str, f64>,
     aim_pct_cnt: HashMap<&'static str, usize>,
     aim_resid_sum: HashMap<&'static str, f64>,
     aim_resid_cnt: HashMap<&'static str, usize>,
-    tag_resid_sum: HashMap<&'static str, f64>,
-    tag_resid_cnt: HashMap<&'static str, usize>,
+    tag_resid_sum: HashMap<String, f64>,
+    tag_resid_cnt: HashMap<String, usize>,
     friend_stats: HashMap<String, FriendStats>,
     played_logits: HashMap<String, (f64, f64, f64)>, // lid -> (actual_pct, actual_logit, pop_base_logit)
 }
 
 impl PotentialModel {
-    /// Fit all self-calibrating curves (population logit curve, aim/sub-tag residuals,
-    /// and friend offsets) in O(N) passes with strict leave-one-out support.
+    /// Fit all self-calibrating curves using the profile only (backward-compatible entry point).
     pub fn fit(
         scenarios: &[ScenarioRecord],
         scores: &HashMap<String, ScoreRecord>,
         profile: PotentialProfile,
     ) -> Self {
+        Self::fit_with_extras(scenarios, scores, profile, None, None)
+    }
+
+    /// Fit all self-calibrating curves with optional hot-reloaded formula script & custom rules.
+    pub fn fit_with_extras(
+        scenarios: &[ScenarioRecord],
+        scores: &HashMap<String, ScoreRecord>,
+        profile: PotentialProfile,
+        formula: Option<Arc<CompiledFormula>>,
+        rules: Option<Arc<PotentialRules>>,
+    ) -> Self {
         let profile = profile.sanitized();
+        let all_custom_rules = collect_custom_rules(&profile, rules.as_deref());
 
         // Pass 1: Collect played observations.
         struct PlayedObs<'a> {
             lid: &'a str,
             aim: &'static str,
-            tags: Vec<&'static str>,
+            tags: Vec<String>,
             log_e: f64,
             pct: f64,
             logit_p: f64,
@@ -664,7 +1191,8 @@ impl PotentialModel {
                 && let Some(pct) = calculate_rank_percentile(user.rank, sc.entries)
             {
                 let aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
-                let tags = extract_subtags(&sc.name, sc.aim_type.as_deref());
+                let (tags, _, _) =
+                    extract_all_subtags(&sc.name, sc.aim_type.as_deref(), &all_custom_rules);
                 let log_e = (sc.entries.max(1) as f64).log10();
                 let logit_p = logit(pct / 100.0);
                 global_pct_sum += pct;
@@ -708,8 +1236,8 @@ impl PotentialModel {
         // Pass 2: Aim residuals, sub-tag residuals, and friend offsets in logit space.
         let mut aim_resid_sum: HashMap<&'static str, f64> = HashMap::new();
         let mut aim_resid_cnt: HashMap<&'static str, usize> = HashMap::new();
-        let mut tag_resid_sum: HashMap<&'static str, f64> = HashMap::new();
-        let mut tag_resid_cnt: HashMap<&'static str, usize> = HashMap::new();
+        let mut tag_resid_sum: HashMap<String, f64> = HashMap::new();
+        let mut tag_resid_cnt: HashMap<String, usize> = HashMap::new();
         let mut friend_acc: HashMap<String, (usize, f64, f64)> = HashMap::new(); // (n, sum, sum_sq)
         let mut played_logits: HashMap<String, (f64, f64, f64)> = HashMap::with_capacity(n_played);
 
@@ -730,9 +1258,9 @@ impl PotentialModel {
             let resid = o.logit_p - pop_loo;
             *aim_resid_sum.entry(o.aim).or_insert(0.0) += resid;
             *aim_resid_cnt.entry(o.aim).or_insert(0) += 1;
-            for &tag in &o.tags {
-                *tag_resid_sum.entry(tag).or_insert(0.0) += resid;
-                *tag_resid_cnt.entry(tag).or_insert(0) += 1;
+            for tag in &o.tags {
+                *tag_resid_sum.entry(tag.clone()).or_insert(0.0) += resid;
+                *tag_resid_cnt.entry(tag.clone()).or_insert(0) += 1;
             }
             played_logits.insert(o.lid.to_string(), (o.pct, o.logit_p, pop_loo));
 
@@ -782,6 +1310,9 @@ impl PotentialModel {
         Self {
             profile,
             curve,
+            formula,
+            rules,
+            reference_date: Local::now().date_naive(),
             n_played,
             global_pct_sum,
             aim_pct_sum,
@@ -793,6 +1324,12 @@ impl PotentialModel {
             friend_stats,
             played_logits,
         }
+    }
+
+    /// Override the reference calendar date used for PB-age decay (helpful for deterministic tests/backtests).
+    pub fn with_reference_date(mut self, date: NaiveDate) -> Self {
+        self.reference_date = date;
+        self
     }
 
     /// Evaluate `Potential` and its full human-readable breakdown for a single scenario.
@@ -810,6 +1347,9 @@ impl PotentialModel {
             readiness_factor: 1.0,
             trend_factor: 1.0,
             plateau_factor: 1.0,
+            pb_age_factor: 1.0,
+            abort_factor: 1.0,
+            popularity_factor: 1.0,
             ..Default::default()
         };
 
@@ -840,7 +1380,9 @@ impl PotentialModel {
         }
 
         let aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
-        let tags = extract_subtags(&sc.name, sc.aim_type.as_deref());
+        let custom_rules = collect_custom_rules(&self.profile, self.rules.as_deref());
+        let (tags, custom_logit_bias, custom_tag_mult) =
+            extract_all_subtags(&sc.name, sc.aim_type.as_deref(), &custom_rules);
         bd.matched_subtags = tags.clone();
 
         // 1. Flat category Bayesian average (used when population_curve_weight < 1.0 or N < 2).
@@ -894,13 +1436,13 @@ impl PotentialModel {
                 .unwrap_or(0)
                 .saturating_sub(own_cnt);
             let asum = self.aim_resid_sum.get(aim).copied().unwrap_or(0.0) - own_resid;
-            let aim_adj = asum / (ac as f64 + 8.0);
+            let aim_adj = asum / (ac as f64 + self.profile.aim_resid_prior);
             base_logit += pop_w * aim_adj;
         }
 
         if self.profile.subtag_weight > 0.0 && !tags.is_empty() && self.n_played >= 5 {
             let mut sum_tag_adj = 0.0;
-            for &tag in &tags {
+            for tag in &tags {
                 let tc = self
                     .tag_resid_cnt
                     .get(tag)
@@ -912,11 +1454,13 @@ impl PotentialModel {
             }
             base_logit += self.profile.subtag_weight * (sum_tag_adj / tags.len() as f64);
         }
+        base_logit += custom_logit_bias;
         bd.aim_subtag_pct = sigmoid(base_logit) * 100.0;
 
-        // 4. Friend-anchored collaborative filtering in logit space (strict LOO).
+        // 4. Friend-anchored collaborative filtering in logit space (strict LOO) + dispersion.
         let mut nw = 0.0;
         let mut dw = 0.0;
+        let mut nw_sq = 0.0;
         let mut anchor_cnt = 0u16;
         if self.profile.friend_anchor_weight > 0.0 && !friends.is_empty() {
             for f in friends {
@@ -937,15 +1481,22 @@ impl PotentialModel {
                 };
                 let loo_offset = sum_other / n_other as f64;
                 let est_l = fl + loo_offset;
-                let w = (n_other as f64 / (n_other as f64 + 20.0)) / (st.var_logit + 0.15);
+                let w = (n_other as f64 / (n_other as f64 + self.profile.friend_overlap_prior))
+                    / (st.var_logit + self.profile.friend_var_floor);
                 nw += w * est_l;
+                nw_sq += w * est_l * est_l;
                 dw += w;
                 anchor_cnt = anchor_cnt.saturating_add(1);
             }
         }
         bd.friend_anchor_count = anchor_cnt;
         let final_logit = if dw > 0.0 {
-            bd.friend_anchor_pct = Some(sigmoid(nw / dw) * 100.0);
+            let mean_l = nw / dw;
+            bd.friend_anchor_pct = Some(sigmoid(mean_l) * 100.0);
+            if anchor_cnt >= 2 {
+                let var_l = (nw_sq / dw - mean_l * mean_l).max(0.0);
+                bd.friend_dispersion = Some(var_l.sqrt());
+            }
             let fw = self.profile.friend_anchor_weight;
             (fw * nw + self.profile.friend_prior_precision * base_logit)
                 / (fw * dw + self.profile.friend_prior_precision)
@@ -976,29 +1527,62 @@ impl PotentialModel {
         };
         bd.base_gain_pts = base_potential.round_ties_even() as i64;
 
-        // 5b. Single-run capture probability (`E[pts/run]`) in logit space.
-        // Scales target gap by the expected fraction captured on a single clean run so
-        // guaranteed 1-run unplayed wins and severely underperformed played maps rank ahead
-        // of high-entry played grinds with low per-run PB odds.
+        // 5b. Single-run capture probability (`E[pts/run]`) in logit space,
+        //     optionally blended with empirical P(next_score > PB) from clean recent runs.
+        let api_pb_score = valid_user
+            .and_then(|u| parse_score_number(&u.score))
+            .filter(|&v| v > 0.0 && v.is_finite());
+        let local_best = lstats
+            .and_then(|ls| ls.best_score)
+            .filter(|&v| v > 0.0 && v.is_finite());
+        let true_pb = match (local_best, api_pb_score) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        bd.true_pb_score = true_pb;
+
+        if !unplayed
+            && let (Some(ls), Some(pb)) = (lstats, true_pb)
+            && let Some((mean, std, z, prob)) =
+                compute_score_distribution(&ls.clean_recent_scores, pb)
+        {
+            bd.recent_score_mean = Some(mean);
+            bd.recent_score_std = Some(std);
+            bd.pb_zscore = Some(z);
+            bd.empirical_pb_prob = Some(prob);
+        }
+
         let cap_w = self.profile.played_capture_weight;
         if unplayed {
             bd.capture_factor = 1.0 - cap_w + cap_w * self.profile.unplayed_capture_rate;
         } else if let Some(cur_pct) = bd.current_pct {
             let d_logit = final_logit - logit(cur_pct / 100.0);
             bd.logit_gap = Some(d_logit);
-            let raw_cap = played_capture_probability(d_logit, self.profile.capture_logit_center);
+            let mut raw_cap = played_capture_probability_curved(
+                d_logit,
+                self.profile.capture_logit_center,
+                self.profile.capture_floor,
+                self.profile.capture_span,
+                self.profile.capture_scale,
+            );
+            if self.profile.score_prob_weight > 0.0
+                && let Some(emp_prob) = bd.empirical_pb_prob
+            {
+                let sw = self.profile.score_prob_weight;
+                raw_cap = (1.0 - sw) * raw_cap + sw * emp_prob;
+            }
             bd.capture_factor = 1.0 - cap_w + cap_w * raw_cap;
         }
         base_potential *= bd.capture_factor;
 
-        // 6. Tie-wall & local score-leverage signals from cached friend scores (played only).
+        // 6. Tie-wall & multi-friend local score-leverage signals from cached friend scores (played only).
         if let Some(u) = valid_user
             && let Some(user_score_num) = parse_score_number(&u.score)
             && user_score_num > 0.0
         {
             let mut tie_ahead_span = 0i64;
             let mut tie_any_span = 0i64;
-            let mut closest_above: Option<(f64, f64)> = None; // (score_gap_pct, pts_per_1pct)
+            let mut above_slopes: Vec<(f64, f64)> = Vec::new(); // (score_gap_pct, pts_per_1pct)
 
             for f in friends {
                 let Some(fs) = parse_score_number(&f.score) else {
@@ -1014,55 +1598,108 @@ impl PotentialModel {
                     tie_any_span = tie_any_span.max((u.rank - f.rank).abs());
                 } else if fs > user_score_num && f.rank < u.rank {
                     let gap_pct = (fs - user_score_num) / user_score_num * 100.0;
-                    if (0.2..=10.0).contains(&gap_pct) {
+                    if gap_pct >= self.profile.leverage_min_gap_pct
+                        && gap_pct <= self.profile.leverage_max_gap_pct
+                    {
                         let pts_per_1pct = (u.rank - f.rank) as f64 / gap_pct;
-                        if closest_above.is_none_or(|(best_gap, _)| gap_pct < best_gap) {
-                            closest_above = Some((gap_pct, pts_per_1pct));
-                        }
+                        above_slopes.push((gap_pct, pts_per_1pct));
                     }
                 }
             }
 
-            let effective_tie_span = if tie_ahead_span >= 10 {
+            let effective_tie_span = if tie_ahead_span >= self.profile.tie_wall_min_ahead {
                 tie_ahead_span
-            } else if tie_any_span >= 20 {
+            } else if tie_any_span >= self.profile.tie_wall_min_any {
                 tie_any_span / 2
             } else {
                 0
             };
-            if effective_tie_span >= 10 && self.profile.tie_wall_weight > 0.0 {
+            if effective_tie_span >= self.profile.tie_wall_min_ahead
+                && self.profile.tie_wall_weight > 0.0
+            {
                 bd.tie_wall_ranks = effective_tie_span;
                 let tie_floor = (effective_tie_span as f64 * self.profile.tie_wall_weight).min(headroom);
-                let boosted = (base_potential + tie_floor * 0.35)
+                let boosted = (base_potential + tie_floor * self.profile.tie_wall_add_scale)
                     .max(tie_floor)
                     .min(headroom);
                 bd.tie_wall_bonus = (boosted - base_potential).round_ties_even().max(0.0) as i64;
                 base_potential = boosted;
             }
 
-            if let Some((_, pts_per_1pct)) = closest_above {
+            if !above_slopes.is_empty() {
+                above_slopes.sort_by(|a, b| a.0.total_cmp(&b.0));
+                // Inverse-gap weighted average across up to 3 closest friends above user score.
+                let mut w_sum = 0.0;
+                let mut val_sum = 0.0;
+                for &(gap, slope) in above_slopes.iter().take(3) {
+                    let w = 1.0 / (gap + 0.25);
+                    w_sum += w;
+                    val_sum += w * slope;
+                }
+                let pts_per_1pct = if w_sum > 0.0 {
+                    val_sum / w_sum
+                } else {
+                    above_slopes[0].1
+                };
                 bd.leverage_pts_per_1pct = Some(pts_per_1pct);
                 if self.profile.leverage_weight > 0.0 {
-                    let norm = ((pts_per_1pct / 1500.0).ln_1p() / 1.2).clamp(0.0, 1.0);
-                    bd.leverage_factor = 1.0 + self.profile.leverage_weight * norm * 0.35;
+                    let norm = ((pts_per_1pct / self.profile.leverage_scale_pts).ln_1p() / 1.2)
+                        .clamp(0.0, 1.0);
+                    bd.leverage_factor =
+                        1.0 + self.profile.leverage_weight * norm * self.profile.leverage_max_boost;
                 }
             }
         }
 
-        // 7. Clean local stats modifiers (plateau, PB readiness, trend, duration pts/min).
-        let api_pb_score = valid_user
-            .and_then(|u| parse_score_number(&u.score))
-            .filter(|&v| v > 0.0 && v.is_finite());
+        // 6b. PB age signal (stale PBs on played scenarios reflect untapped skill growth).
+        if let Some(u) = valid_user
+            && let Some(age_days) = parse_pb_age_days(&u.date, self.reference_date)
+        {
+            bd.pb_age_days = Some(age_days);
+            if self.profile.pb_age_weight > 0.0 && age_days > 1.0 {
+                let sat = 1.0 - (-age_days / self.profile.pb_age_half_life_days).exp();
+                bd.pb_age_factor = (1.0 + self.profile.pb_age_weight * sat).clamp(1.0, 2.0);
+            }
+        }
+
+        // 6c. Popularity growth signal (growing scenarios yield passive compounding points).
+        if self.profile.popularity_growth_weight > 0.0
+            && (sc.popularity_trend > 0.0 || sc.new_entries_24h > 0)
+        {
+            let trend_signal = (sc.popularity_trend.max(0.0) / 1.5).clamp(0.0, 1.0);
+            let daily_signal = if sc.entries > 0 {
+                ((sc.new_entries_24h.max(0) as f64 / sc.entries as f64) * 50.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let growth = (0.65 * trend_signal + 0.35 * daily_signal).clamp(0.0, 1.0);
+            bd.popularity_factor = 1.0 + self.profile.popularity_growth_weight * growth;
+        }
+
+        // 6d. Optional friend dispersion modifier.
+        if self.profile.friend_dispersion_weight.abs() > 1e-6
+            && let Some(disp) = bd.friend_dispersion
+        {
+            let norm_disp = (disp / 1.0).clamp(0.0, 1.5);
+            // Negative weight penalizes high-variance RNG scenarios; positive encourages exploration.
+            let disp_mult = (1.0 + self.profile.friend_dispersion_weight * norm_disp).clamp(0.6, 1.4);
+            base_potential *= disp_mult;
+        }
+
+        // 7. Clean local stats modifiers (plateau, PB readiness, trend, abort friction, duration pts/min).
         if let Some(ls) = lstats {
             bd.clean_runs = ls.pb_observations;
             bd.duration_secs = ls.median_duration_secs;
 
-            let local_best = ls.best_score.filter(|&v| v > 0.0 && v.is_finite());
-            let true_pb = match (local_best, api_pb_score) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            bd.true_pb_score = true_pb;
+            let total_attempts = ls.count.saturating_add(ls.aborted_count);
+            if total_attempts >= 3 && ls.aborted_count > 0 {
+                let rate = (ls.aborted_count as f64 / total_attempts as f64).clamp(0.0, 0.95);
+                bd.abort_rate = Some(rate);
+                if self.profile.abort_friction_weight > 0.0 {
+                    bd.abort_factor =
+                        (1.0 - self.profile.abort_friction_weight * rate).clamp(0.4, 1.0);
+                }
+            }
 
             // If your leaderboard PB is higher than every local CSV run (e.g., set before
             // local tracking or on another install), every clean local attempt counts as a
@@ -1090,7 +1727,7 @@ impl PotentialModel {
                         (1.0 - self.profile.plateau_max_penalty * decay).clamp(0.15, 1.0);
                 }
 
-                // PB Readiness: clean recent median / true PB (centered at 0.91).
+                // PB Readiness: clean recent median / true PB.
                 if ls.recent_sample_count >= 3
                     && let (Some(med), Some(best)) = (ls.recent_median_score, true_pb)
                     && best > 0.0
@@ -1099,7 +1736,9 @@ impl PotentialModel {
                     let ratio = (med / best).clamp(0.0, 1.2);
                     bd.readiness_ratio = Some(ratio);
                     if self.profile.readiness_weight > 0.0 {
-                        let delta = ((ratio - 0.91) / 0.08).clamp(-1.0, 1.0);
+                        let delta = ((ratio - self.profile.readiness_center)
+                            / self.profile.readiness_scale)
+                            .clamp(-1.0, 1.0);
                         bd.readiness_factor = 1.0 + self.profile.readiness_weight * delta;
                     }
                 }
@@ -1113,37 +1752,303 @@ impl PotentialModel {
                     bd.trend_factor = 1.0 + confidence * clamped_delta;
                 }
             }
-
-            // Duration normalization (pts per reference minute).
-            if self.profile.duration_normalize
-                && let Some(dur) = ls.median_duration_secs
-                && dur >= 3.0
-                && dur.is_finite()
-            {
-                bd.duration_factor = (self.profile.reference_duration_secs / dur).clamp(0.35, 2.5);
-            }
-        } else {
-            bd.true_pb_score = api_pb_score;
         }
 
-        // 8. Final priority score.
+        // Unplayed (or no-CSV-duration) name-based duration inference.
+        if bd.duration_secs.is_none()
+            && self.profile.infer_unplayed_duration
+            && let Some(inferred) = infer_duration_secs_from_name(&sc.name)
+        {
+            bd.duration_secs = Some(inferred);
+            bd.duration_inferred = true;
+        }
+
+        // Duration normalization (pts per reference minute).
+        if self.profile.duration_normalize
+            && let Some(dur) = bd.duration_secs
+            && dur >= 3.0
+            && dur.is_finite()
+        {
+            bd.duration_factor = (self.profile.reference_duration_secs / dur)
+                .clamp(self.profile.duration_min_factor, self.profile.duration_max_factor);
+        }
+
+        // 8. Final priority score (with optional declarative override / custom formula script).
+        let override_mult = lookup_scenario_override(&self.profile, self.rules.as_deref(), sc)
+            * custom_tag_mult;
         let adjusted_pts = (base_potential
             * bd.leverage_factor
             * bd.plateau_factor
             * bd.readiness_factor
-            * bd.trend_factor)
+            * bd.trend_factor
+            * bd.pb_age_factor
+            * bd.popularity_factor
+            * bd.abort_factor)
             .min(headroom);
-        let final_val = adjusted_pts * bd.duration_factor;
+        let default_final_val = adjusted_pts * bd.duration_factor * override_mult;
 
-        bd.final_potential = if final_val > 0.0 {
-            let max_cap = (headroom * bd.duration_factor.max(1.0)).ceil() as i64;
-            (final_val.round_ties_even() as i64).clamp(1, max_cap.max(1))
+        let effective_val = if let Some(ref formula) = self.formula {
+            let features =
+                build_formula_features(sc, &bd, check_rank, headroom, raw_gap, default_final_val);
+            match formula.eval(&features) {
+                Ok(v) if v.is_finite() => {
+                    bd.used_custom_formula = true;
+                    v.max(0.0)
+                }
+                _ => default_final_val,
+            }
+        } else {
+            default_final_val
+        };
+
+        bd.final_potential = if effective_val > 0.0 {
+            let max_cap = (headroom * bd.duration_factor.max(1.0) * override_mult.max(1.0))
+                .ceil() as i64;
+            (effective_val.round_ties_even() as i64).clamp(1, max_cap.max(1))
         } else {
             0
         };
 
         bd
     }
+}
+
+fn build_formula_features(
+    sc: &ScenarioRecord,
+    bd: &PotentialBreakdown,
+    rank: i64,
+    headroom: f64,
+    raw_gap: f64,
+    default_potential: f64,
+) -> FormulaFeatures {
+    let mut f = FormulaFeatures::default();
+    let entries_f = sc.entries.max(0) as f64;
+    f.set(var_idx::ENTRIES, entries_f);
+    f.set(var_idx::LOG_ENTRIES, (sc.entries.max(1) as f64).log10());
+    f.set(var_idx::RANK, rank as f64);
+    f.set(var_idx::IS_UNPLAYED, if bd.is_unplayed { 1.0 } else { 0.0 });
+    f.set(var_idx::CURRENT_PCT, bd.current_pct.unwrap_or(0.0));
+    f.set(var_idx::HEADROOM, headroom);
+    f.set(var_idx::PLAYS, sc.plays.max(0) as f64);
+    f.set(
+        var_idx::PLAYS_PER_ENTRY,
+        if sc.entries > 0 && sc.plays > 0 {
+            sc.plays as f64 / sc.entries as f64
+        } else {
+            0.0
+        },
+    );
+    f.set(var_idx::POP_CURVE_PCT, bd.pop_curve_pct);
+    f.set(var_idx::AIM_SUBTAG_PCT, bd.aim_subtag_pct);
+    f.set(
+        var_idx::HAS_FRIEND_ANCHOR,
+        if bd.friend_anchor_pct.is_some() { 1.0 } else { 0.0 },
+    );
+    f.set(
+        var_idx::FRIEND_ANCHOR_PCT,
+        bd.friend_anchor_pct.unwrap_or(bd.aim_subtag_pct),
+    );
+    f.set(var_idx::FRIEND_ANCHOR_COUNT, bd.friend_anchor_count as f64);
+    f.set(var_idx::FRIEND_DISPERSION, bd.friend_dispersion.unwrap_or(0.0));
+    f.set(var_idx::EXPECTED_PCT, bd.expected_pct);
+    f.set(var_idx::TARGET_RANK, bd.target_rank as f64);
+    f.set(var_idx::RAW_GAP, raw_gap);
+    f.set(var_idx::BASE_GAIN_PTS, bd.base_gain_pts as f64);
+    f.set(var_idx::LOGIT_GAP, bd.logit_gap.unwrap_or(0.0));
+    f.set(var_idx::CAPTURE_FACTOR, bd.capture_factor);
+    f.set(var_idx::TIE_WALL_RANKS, bd.tie_wall_ranks as f64);
+    f.set(var_idx::TIE_WALL_BONUS, bd.tie_wall_bonus as f64);
+    f.set(
+        var_idx::HAS_LEVERAGE,
+        if bd.leverage_pts_per_1pct.is_some() { 1.0 } else { 0.0 },
+    );
+    f.set(
+        var_idx::LEVERAGE_PTS_PER_1PCT,
+        bd.leverage_pts_per_1pct.unwrap_or(0.0),
+    );
+    f.set(var_idx::LEVERAGE_FACTOR, bd.leverage_factor);
+    f.set(
+        var_idx::HAS_DURATION,
+        if bd.duration_secs.is_some() { 1.0 } else { 0.0 },
+    );
+    f.set(var_idx::DURATION_SECS, bd.duration_secs.unwrap_or(60.0));
+    f.set(var_idx::DURATION_FACTOR, bd.duration_factor);
+    f.set(var_idx::POPULARITY_TREND, sc.popularity_trend);
+    f.set(var_idx::NEW_ENTRIES_24H, sc.new_entries_24h as f64);
+    f.set(var_idx::POPULARITY_FACTOR, bd.popularity_factor);
+    f.set(var_idx::CLEAN_RUNS, bd.clean_runs as f64);
+    f.set(var_idx::RUNS_SINCE_PB, bd.runs_since_pb as f64);
+    f.set(var_idx::PLATEAU_FACTOR, bd.plateau_factor);
+    f.set(
+        var_idx::HAS_READINESS,
+        if bd.readiness_ratio.is_some() { 1.0 } else { 0.0 },
+    );
+    f.set(var_idx::READINESS_RATIO, bd.readiness_ratio.unwrap_or(0.91));
+    f.set(var_idx::READINESS_FACTOR, bd.readiness_factor);
+    f.set(var_idx::TREND_FACTOR, bd.trend_factor);
+    f.set(
+        var_idx::HAS_PB_AGE,
+        if bd.pb_age_days.is_some() { 1.0 } else { 0.0 },
+    );
+    f.set(var_idx::PB_AGE_DAYS, bd.pb_age_days.unwrap_or(0.0));
+    f.set(var_idx::PB_AGE_FACTOR, bd.pb_age_factor);
+    f.set(
+        var_idx::HAS_SCORE_STATS,
+        if bd.empirical_pb_prob.is_some() { 1.0 } else { 0.0 },
+    );
+    let mean = bd.recent_score_mean.unwrap_or(0.0);
+    let std = bd.recent_score_std.unwrap_or(0.0);
+    f.set(var_idx::RECENT_SCORE_MEAN, mean);
+    f.set(var_idx::RECENT_SCORE_STD, std);
+    f.set(
+        var_idx::SCORE_CV,
+        if mean > 1e-6 { std / mean } else { 0.0 },
+    );
+    f.set(var_idx::PB_ZSCORE, bd.pb_zscore.unwrap_or(0.0));
+    f.set(var_idx::EMPIRICAL_PB_PROB, bd.empirical_pb_prob.unwrap_or(0.0));
+    f.set(var_idx::ABORT_RATE, bd.abort_rate.unwrap_or(0.0));
+    f.set(var_idx::ABORT_FACTOR, bd.abort_factor);
+    f.set(var_idx::DEFAULT_POTENTIAL, default_potential);
+    f.tags = bd.matched_subtags.clone();
+    f
+}
+
+fn collect_custom_rules<'a>(
+    profile: &'a PotentialProfile,
+    external: Option<&'a PotentialRules>,
+) -> Vec<&'a CustomSubtagRule> {
+    let mut out = Vec::with_capacity(
+        profile.custom_subtags.len() + external.map_or(0, |r| r.custom_subtags.len()),
+    );
+    for r in &profile.custom_subtags {
+        out.push(r);
+    }
+    if let Some(ext) = external {
+        for r in &ext.custom_subtags {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn lookup_scenario_override(
+    profile: &PotentialProfile,
+    external: Option<&PotentialRules>,
+    sc: &ScenarioRecord,
+) -> f64 {
+    if let Some(&v) = profile
+        .scenario_overrides
+        .get(&sc.lid)
+        .or_else(|| profile.scenario_overrides.get(&sc.name))
+    {
+        return clean_clamp(v, 0.0, 3.0, 1.0);
+    }
+    if let Some(ext) = external
+        && let Some(&v) = ext
+            .scenario_overrides
+            .get(&sc.lid)
+            .or_else(|| ext.scenario_overrides.get(&sc.name))
+    {
+        return clean_clamp(v, 0.0, 3.0, 1.0);
+    }
+    1.0
+}
+
+/// Parse PB calendar age in days from KovaaK's `YYYY-MM-DD` or ISO timestamp string.
+pub fn parse_pb_age_days(date_str: &str, ref_date: NaiveDate) -> Option<f64> {
+    let trimmed = date_str.trim();
+    if trimmed.len() < 10 {
+        return None;
+    }
+    let date_part = &trimmed[..10];
+    let parsed = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
+    let days = (ref_date - parsed).num_days();
+    Some(days.max(0) as f64)
+}
+
+/// Compute `(mean, sample_std, zscore_to_pb, empirical_pb_prob)` from >= 3 clean recent scores.
+pub fn compute_score_distribution(
+    clean_scores: &[f64],
+    true_pb: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !true_pb.is_finite() || true_pb <= 0.0 {
+        return None;
+    }
+    let vals: Vec<f64> = clean_scores
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if vals.len() < 3 {
+        return None;
+    }
+    let n = vals.len() as f64;
+    let mean = vals.iter().sum::<f64>() / n;
+    let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    let std = var.sqrt();
+    if std <= 1e-6 || !std.is_finite() {
+        return None;
+    }
+    let z = ((true_pb - mean) / std).clamp(-4.0, 6.0);
+    let prob = (1.0 - normal_cdf(z)).clamp(0.01, 0.95);
+    Some((mean, std, z, prob))
+}
+
+/// Infer scenario duration in seconds from explicit duration tokens in its name
+/// (e.g., `"30s"`, `"15sec"`, `"2 min"`, `"3m"`, `"endurance"`), avoiding false positives
+/// like `"1w6ts"`, `"S5"`, `"50cm"`, `"180"`, or `"360"`.
+pub fn infer_duration_secs_from_name(name: &str) -> Option<f64> {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let num_start = i;
+            while i < len && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num_end = i;
+            let val: f64 = lower[num_start..num_end].parse().ok()?;
+
+            // Skip optional single whitespace between number and unit (e.g. "3 min", "30 sec").
+            let mut unit_start = num_end;
+            let had_space = unit_start < len && bytes[unit_start] == b' ';
+            if had_space {
+                unit_start += 1;
+            }
+            let mut unit_end = unit_start;
+            while unit_end < len && bytes[unit_end].is_ascii_alphabetic() {
+                unit_end += 1;
+            }
+            let unit = &lower[unit_start..unit_end];
+            let boundary_after = unit_end == len || !bytes[unit_end].is_ascii_alphanumeric();
+            if boundary_after {
+                let secs_opt = match unit {
+                    "s" if !had_space && (5.0..=300.0).contains(&val) => Some(val),
+                    "sec" | "secs" | "second" | "seconds" if (5.0..=600.0).contains(&val) => {
+                        Some(val)
+                    }
+                    "m" if !had_space && (1.0..=10.0).contains(&val) => Some(val * 60.0),
+                    "min" | "mins" | "minute" | "minutes" if (1.0..=15.0).contains(&val) => {
+                        Some(val * 60.0)
+                    }
+                    _ => None,
+                };
+                if let Some(secs) = secs_opt {
+                    return Some(secs);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    if contains_ascii_word(&lower, "endurance") {
+        return Some(180.0);
+    }
+    None
 }
 
 pub fn logit(p: f64) -> f64 {
@@ -1165,6 +2070,51 @@ pub fn parse_score_number(raw: &str) -> Option<f64> {
     let trimmed = clean.trim().trim_end_matches('%');
     let val = trimmed.parse::<f64>().ok()?;
     val.is_finite().then_some(val)
+}
+
+fn extract_all_subtags(
+    scenario_name: &str,
+    raw_aim_type: Option<&str>,
+    custom_rules: &[&CustomSubtagRule],
+) -> (Vec<String>, f64, f64) {
+    let mut tags: Vec<String> = extract_subtags(scenario_name, raw_aim_type)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if custom_rules.is_empty() {
+        return (tags, 0.0, 1.0);
+    }
+
+    let mut combo = String::with_capacity(
+        scenario_name.len() + raw_aim_type.map_or(0, |s| s.len() + 1),
+    );
+    combo.push_str(&scenario_name.to_ascii_lowercase());
+    if let Some(raw) = raw_aim_type
+        && !raw.is_empty()
+    {
+        combo.push(' ');
+        combo.push_str(&raw.to_ascii_lowercase());
+    }
+
+    let mut logit_bias = 0.0;
+    let mut mult = 1.0;
+    for rule in custom_rules {
+        let matched = rule.keywords.iter().any(|kw| {
+            if kw.contains(' ') {
+                combo.contains(kw.as_str())
+            } else {
+                contains_ascii_word(&combo, kw)
+            }
+        });
+        if matched {
+            if !tags.iter().any(|t| t == &rule.tag) {
+                tags.push(rule.tag.clone());
+            }
+            logit_bias += rule.logit_bias;
+            mult *= rule.multiplier;
+        }
+    }
+    (tags, logit_bias.clamp(-2.5, 2.5), mult.clamp(0.1, 3.0))
 }
 
 /// Extract fine-grained scenario sub-tags from scenario name & raw `aim_type` without regex overhead.
@@ -1350,4 +2300,52 @@ fn contains_1w_or_ww_digit(s: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_unplayed_durations_without_false_positives() {
+        assert_eq!(infer_duration_secs_from_name("Amare beanTS Smooth 30s"), Some(30.0));
+        assert_eq!(infer_duration_secs_from_name("Pasu Reload Goated 5s"), Some(5.0));
+        assert_eq!(infer_duration_secs_from_name("1wall 1target 3 min"), Some(180.0));
+        assert_eq!(infer_duration_secs_from_name("Smoothbot 2m"), Some(120.0));
+        assert_eq!(infer_duration_secs_from_name("Tracking Endurance"), Some(180.0));
+        assert_eq!(infer_duration_secs_from_name("1w6ts reload v2"), None);
+        assert_eq!(infer_duration_secs_from_name("VT Air Angelic Novice S5"), None);
+        assert_eq!(infer_duration_secs_from_name("Flower Easier 50cm"), None);
+        assert_eq!(infer_duration_secs_from_name("Centering I 180"), None);
+    }
+
+    #[test]
+    fn parses_pb_age_and_score_distribution() {
+        let ref_d = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        assert_eq!(parse_pb_age_days("2026-12-07", ref_d), Some(0.0));
+        assert_eq!(parse_pb_age_days("2026-09-08", ref_d), Some(90.0));
+        assert_eq!(parse_pb_age_days("2024-12-05T10:00:00Z", ref_d), Some(732.0));
+
+        let (mean, std, z, prob) =
+            compute_score_distribution(&[96.0, 98.0, 97.0, 99.0], 100.0).unwrap();
+        assert!((mean - 97.5).abs() < 1e-6);
+        assert!(std > 1.0);
+        assert!(z > 1.5 && z < 2.5);
+        assert!(prob > 0.01 && prob < 0.10);
+    }
+
+    #[test]
+    fn profile_hash_is_deterministic_and_sensitive_to_changes() {
+        let p1 = PotentialProfile::default();
+        let mut p2 = p1.clone();
+        p2.note = Some("display note only".to_string());
+        assert_eq!(p1.content_hash(None, None), p2.content_hash(None, None));
+
+        p2.pb_age_weight = 0.25;
+        assert_ne!(p1.content_hash(None, None), p2.content_hash(None, None));
+        assert_ne!(
+            p1.content_hash(None, None),
+            p1.content_hash(Some("default_potential * 1.1"), None)
+        );
+    }
 }

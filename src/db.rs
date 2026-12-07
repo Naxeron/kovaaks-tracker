@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{NaiveDateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::constants::{LOCAL_STATS_CACHE_VERSION, MAX_HISTORY_POINTS};
@@ -31,7 +31,7 @@ pub struct FriendScore {
     pub date: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScenarioRecord {
     pub lid: String,
     pub name: String,
@@ -39,6 +39,7 @@ pub struct ScenarioRecord {
     pub aim_type: Option<String>,
     pub popularity_trend: f64,
     pub new_entries_24h: i64,
+    pub plays: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -64,10 +65,18 @@ pub struct ScoreEventContext {
     pub expected_pct_before: Option<f64>,
     pub recent_runs_count: u32,
     pub recent_duration_secs: Option<f64>,
+    pub profile_hash: Option<String>,
+    pub breakdown_before_json: Option<String>,
+    pub run_filename: Option<String>,
+    pub achieved_score: Option<f64>,
+    pub run_duration_secs: Option<f64>,
+    pub overhead_secs: Option<f64>,
+    pub queue_rank_before: Option<u32>,
+    pub selection_mode: Option<String>,
 }
 
 /// Logged before/after rank & score transition for ground-truth Potential calibration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScoreEventRecord {
     pub recorded_at: i64,
     pub lid: String,
@@ -85,6 +94,46 @@ pub struct ScoreEventRecord {
     pub expected_pct_before: Option<f64>,
     pub recent_runs_count: u32,
     pub recent_duration_secs: Option<f64>,
+    #[serde(default)]
+    pub profile_hash: Option<String>,
+    #[serde(default)]
+    pub breakdown_before_json: Option<String>,
+    #[serde(default)]
+    pub run_filename: Option<String>,
+    #[serde(default)]
+    pub achieved_score: Option<f64>,
+    #[serde(default)]
+    pub run_duration_secs: Option<f64>,
+    #[serde(default)]
+    pub overhead_secs: Option<f64>,
+    #[serde(default)]
+    pub queue_rank_before: Option<u32>,
+    #[serde(default)]
+    pub selection_mode: Option<String>,
+}
+
+/// Stored snapshot of a Potential profile/formula version referenced by `score_events.profile_hash`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileSnapshotRecord {
+    pub profile_hash: String,
+    pub created_at: i64,
+    pub name: String,
+    pub note: Option<String>,
+    pub profile_json: String,
+    pub formula_expr: Option<String>,
+}
+
+/// Logged implicit user feedback / autoplay action for offline policy & ranking optimization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserActionRecord {
+    pub recorded_at: i64,
+    pub action: String,
+    pub lid: Option<String>,
+    pub scenario_name: Option<String>,
+    pub queue_rank: Option<u32>,
+    pub potential_val: Option<i64>,
+    pub profile_hash: Option<String>,
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +160,11 @@ impl CacheDb {
         Ok(db)
     }
 
+    /// Create a handle for read-only inspection (does not create files or run migrations).
+    pub fn open_readonly(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -124,6 +178,17 @@ impl CacheDb {
         Ok(conn)
     }
 
+    /// Open a strictly read-only SQLite connection safe for concurrent WAL reads while GUI runs.
+    pub fn connect_readonly(&self) -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "cache_size", -4096i64)?;
+        Ok(conn)
+    }
+
     fn init_schema(&self) -> rusqlite::Result<()> {
         let conn = self.connect()?;
         conn.execute_batch(
@@ -134,7 +199,8 @@ impl CacheDb {
                 entries INTEGER NOT NULL,
                 aim_type TEXT,
                 popularity_trend REAL NOT NULL DEFAULT 0.0,
-                new_entries_24h INTEGER NOT NULL DEFAULT 0
+                new_entries_24h INTEGER NOT NULL DEFAULT 0,
+                plays INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_scenarios_entries ON scenarios(entries DESC);
 
@@ -233,12 +299,43 @@ impl CacheDb {
                 potential_before INTEGER,
                 expected_pct_before REAL,
                 recent_runs_count INTEGER NOT NULL DEFAULT 0,
-                recent_duration_secs REAL
+                recent_duration_secs REAL,
+                profile_hash TEXT,
+                breakdown_before_json TEXT,
+                run_filename TEXT,
+                achieved_score REAL,
+                run_duration_secs REAL,
+                overhead_secs REAL,
+                queue_rank_before INTEGER,
+                selection_mode TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_score_events_time
                 ON score_events(recorded_at DESC);
             CREATE INDEX IF NOT EXISTS idx_score_events_lid
                 ON score_events(lid, recorded_at DESC);
+
+            CREATE TABLE IF NOT EXISTS profile_snapshots (
+                profile_hash TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                note TEXT,
+                profile_json TEXT NOT NULL,
+                formula_expr TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS user_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recorded_at INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                lid TEXT,
+                scenario_name TEXT,
+                queue_rank INTEGER,
+                potential_val INTEGER,
+                profile_hash TEXT,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_actions_time
+                ON user_actions(recorded_at DESC);
 
             CREATE TABLE IF NOT EXISTS meta (
                 key TEXT PRIMARY KEY,
@@ -246,8 +343,44 @@ impl CacheDb {
             );
             "#,
         )?;
+        Self::ensure_scenarios_columns(&conn)?;
         Self::ensure_local_stats_columns(&conn)?;
         Self::ensure_user_played_columns(&conn)?;
+        Self::ensure_score_events_columns(&conn)?;
+        Ok(())
+    }
+
+    fn ensure_scenarios_columns(conn: &Connection) -> rusqlite::Result<()> {
+        let existing = table_columns(conn, "scenarios")?;
+        if !existing.contains("plays") {
+            conn.execute(
+                "ALTER TABLE scenarios ADD COLUMN plays INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_score_events_columns(conn: &Connection) -> rusqlite::Result<()> {
+        let existing = table_columns(conn, "score_events")?;
+        let additions = [
+            ("profile_hash", "TEXT"),
+            ("breakdown_before_json", "TEXT"),
+            ("run_filename", "TEXT"),
+            ("achieved_score", "REAL"),
+            ("run_duration_secs", "REAL"),
+            ("overhead_secs", "REAL"),
+            ("queue_rank_before", "INTEGER"),
+            ("selection_mode", "TEXT"),
+        ];
+        for (col, ty) in additions {
+            if !existing.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE score_events ADD COLUMN {col} {ty}"),
+                    [],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -371,12 +504,13 @@ impl CacheDb {
             "CREATE TEMP TABLE _merged_scenarios AS
              SELECT n.lid, n.name, n.entries, n.aim_type,
                     COALESCE(o.popularity_trend, 0.0) AS popularity_trend,
-                    COALESCE(o.new_entries_24h, 0) AS new_entries_24h
+                    COALESCE(o.new_entries_24h, 0) AS new_entries_24h,
+                    COALESCE(o.plays, 0) AS plays
              FROM _new_scenarios n
              LEFT JOIN scenarios o ON o.lid = n.lid;
              DELETE FROM scenarios;
-             INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h)
-             SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h FROM _merged_scenarios;
+             INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays)
+             SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays FROM _merged_scenarios;
              DROP TABLE _merged_scenarios;
              DELETE FROM _new_scenarios;",
         )?;
@@ -390,14 +524,37 @@ impl CacheDb {
         min_entries: u32,
     ) -> rusqlite::Result<(Vec<ScenarioRecord>, HashMap<String, ScoreRecord>)> {
         let conn = self.connect()?;
+        Self::load_filtered_scenarios_and_scores_on_conn(&conn, min_entries)
+    }
+
+    /// Strictly read-only load of scenarios & scores (safe for concurrent CLI `eval` even on older schemas).
+    pub fn load_filtered_scenarios_and_scores_readonly(
+        &self,
+        min_entries: u32,
+    ) -> rusqlite::Result<(Vec<ScenarioRecord>, HashMap<String, ScoreRecord>)> {
+        let conn = self.connect_readonly()?;
+        Self::load_filtered_scenarios_and_scores_on_conn(&conn, min_entries)
+    }
+
+    fn load_filtered_scenarios_and_scores_on_conn(
+        conn: &Connection,
+        min_entries: u32,
+    ) -> rusqlite::Result<(Vec<ScenarioRecord>, HashMap<String, ScoreRecord>)> {
+        let has_plays = table_columns(conn, "scenarios")?.contains("plays");
         let mut scenarios = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h
+            let sql = if has_plays {
+                "SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays
                  FROM scenarios
                  WHERE entries >= ?1
-                 ORDER BY entries DESC, lid ASC",
-            )?;
+                 ORDER BY entries DESC, lid ASC"
+            } else {
+                "SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, 0
+                 FROM scenarios
+                 WHERE entries >= ?1
+                 ORDER BY entries DESC, lid ASC"
+            };
+            let mut stmt = conn.prepare(sql)?;
             let rows = stmt.query_map([min_entries as i64], |row| {
                 Ok(ScenarioRecord {
                     lid: row.get(0)?,
@@ -406,6 +563,7 @@ impl CacheDb {
                     aim_type: row.get(3)?,
                     popularity_trend: row.get(4)?,
                     new_entries_24h: row.get(5)?,
+                    plays: row.get::<_, i64>(6).unwrap_or(0),
                 })
             })?;
             for r in rows {
@@ -689,8 +847,13 @@ impl CacheDb {
                     recorded_at, lid, scenario_name, trigger,
                     entries_before, entries_after, rank_before, rank_after,
                     score_before, score_after, climb_points_delta, net_points_delta,
-                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs,
+                    profile_hash, breakdown_before_json, run_filename, achieved_score,
+                    run_duration_secs, overhead_secs, queue_rank_before, selection_mode
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+                 )",
             )?;
             let mut upsert = tx.prepare(
                 "INSERT INTO scores(lid, user_rank, user_score, user_date, friends_json)
@@ -772,6 +935,14 @@ impl CacheDb {
                         let recent_duration_secs = ctx.and_then(|c| c.recent_duration_secs);
                         let potential_before = ctx.and_then(|c| c.potential_before);
                         let expected_pct_before = ctx.and_then(|c| c.expected_pct_before);
+                        let profile_hash = ctx.and_then(|c| c.profile_hash.clone());
+                        let breakdown_before_json = ctx.and_then(|c| c.breakdown_before_json.clone());
+                        let run_filename = ctx.and_then(|c| c.run_filename.clone());
+                        let achieved_score = ctx.and_then(|c| c.achieved_score);
+                        let run_duration_secs = ctx.and_then(|c| c.run_duration_secs);
+                        let overhead_secs = ctx.and_then(|c| c.overhead_secs);
+                        let queue_rank_before = ctx.and_then(|c| c.queue_rank_before);
+                        let selection_mode = ctx.and_then(|c| c.selection_mode.clone());
                         insert_event.execute(params![
                             checked_at,
                             lid,
@@ -789,6 +960,14 @@ impl CacheDb {
                             expected_pct_before,
                             recent_runs_count as i64,
                             recent_duration_secs,
+                            profile_hash,
+                            breakdown_before_json,
+                            run_filename,
+                            achieved_score,
+                            run_duration_secs,
+                            overhead_secs,
+                            queue_rank_before.map(|r| r as i64),
+                            selection_mode,
                         ])?;
                         if is_local_run {
                             recorded_events.push(ScoreEventRecord {
@@ -808,6 +987,14 @@ impl CacheDb {
                                 expected_pct_before,
                                 recent_runs_count,
                                 recent_duration_secs,
+                                profile_hash,
+                                breakdown_before_json,
+                                run_filename,
+                                achieved_score,
+                                run_duration_secs,
+                                overhead_secs,
+                                queue_rank_before,
+                                selection_mode,
                             });
                         }
                     }
@@ -873,17 +1060,7 @@ impl CacheDb {
     /// Load the most recent `score_events` rows (newest first).
     pub fn load_recent_score_events(&self, limit: usize) -> rusqlite::Result<Vec<ScoreEventRecord>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            "SELECT recorded_at, lid, scenario_name, trigger,
-                    entries_before, entries_after, rank_before, rank_after,
-                    score_before, score_after, climb_points_delta, net_points_delta,
-                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs
-             FROM score_events
-             ORDER BY id DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([limit as i64], map_score_event_row)?;
-        rows.collect()
+        Self::load_score_events_on_conn(&conn, None, limit)
     }
 
     /// Load recent `local_run` score events (newest first) for Calibration & Live Gains Feed.
@@ -892,18 +1069,262 @@ impl CacheDb {
         limit: usize,
     ) -> rusqlite::Result<Vec<ScoreEventRecord>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
+        Self::load_score_events_on_conn(&conn, Some("local_run"), limit)
+    }
+
+    /// Strictly read-only loader for `local_run` events (handles older schemas without new columns).
+    pub fn load_local_run_score_events_readonly(
+        &self,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ScoreEventRecord>> {
+        let conn = self.connect_readonly()?;
+        Self::load_score_events_on_conn(&conn, Some("local_run"), limit)
+    }
+
+    fn load_score_events_on_conn(
+        conn: &Connection,
+        trigger_filter: Option<&str>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ScoreEventRecord>> {
+        let cols = table_columns(conn, "score_events")?;
+        let sel = |name: &'static str| -> &'static str {
+            if cols.contains(name) {
+                name
+            } else {
+                "NULL"
+            }
+        };
+        let where_clause = if trigger_filter.is_some() {
+            "WHERE trigger = ?2"
+        } else {
+            ""
+        };
+        let sql = format!(
             "SELECT recorded_at, lid, scenario_name, trigger,
                     entries_before, entries_after, rank_before, rank_after,
                     score_before, score_after, climb_points_delta, net_points_delta,
-                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs
+                    potential_before, expected_pct_before, recent_runs_count, recent_duration_secs,
+                    {}, {}, {}, {}, {}, {}, {}, {}
              FROM score_events
-             WHERE trigger = 'local_run'
+             {where_clause}
+             ORDER BY id DESC
+             LIMIT ?1",
+            sel("profile_hash"),
+            sel("breakdown_before_json"),
+            sel("run_filename"),
+            sel("achieved_score"),
+            sel("run_duration_secs"),
+            sel("overhead_secs"),
+            sel("queue_rank_before"),
+            sel("selection_mode"),
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        if let Some(trig) = trigger_filter {
+            let rows = stmt.query_map(params![limit as i64, trig], map_score_event_row)?;
+            rows.collect()
+        } else {
+            let rows = stmt.query_map([limit as i64], map_score_event_row)?;
+            rows.collect()
+        }
+    }
+
+    /// Persist (idempotently) a Potential profile/formula snapshot keyed by `profile_hash`.
+    pub fn upsert_profile_snapshot(&self, rec: &ProfileSnapshotRecord) -> rusqlite::Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO profile_snapshots(profile_hash, created_at, name, note, profile_json, formula_expr)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(profile_hash) DO UPDATE SET
+                name = excluded.name,
+                note = COALESCE(excluded.note, profile_snapshots.note)",
+            params![
+                rec.profile_hash,
+                rec.created_at,
+                rec.name,
+                rec.note,
+                rec.profile_json,
+                rec.formula_expr,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load all stored `profile_snapshots` (read-only safe; returns empty vec if table doesn't exist yet).
+    pub fn load_profile_snapshots_readonly(&self) -> rusqlite::Result<Vec<ProfileSnapshotRecord>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "profile_snapshots")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT profile_hash, created_at, name, note, profile_json, formula_expr
+             FROM profile_snapshots
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProfileSnapshotRecord {
+                profile_hash: r.get(0)?,
+                created_at: r.get(1)?,
+                name: r.get(2)?,
+                note: r.get(3)?,
+                profile_json: r.get(4)?,
+                formula_expr: r.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Append a `user_actions` implicit feedback row (skip, hide, launch_auto, launch_manual, revert, etc.).
+    pub fn log_user_action(&self, rec: &UserActionRecord) -> rusqlite::Result<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO user_actions(
+                recorded_at, action, lid, scenario_name,
+                queue_rank, potential_val, profile_hash, detail
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.recorded_at,
+                rec.action,
+                rec.lid,
+                rec.scenario_name,
+                rec.queue_rank.map(|r| r as i64),
+                rec.potential_val,
+                rec.profile_hash,
+                rec.detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load recent `user_actions` rows (newest first; read-only safe on older DBs).
+    pub fn load_recent_user_actions_readonly(
+        &self,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<UserActionRecord>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "user_actions")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT recorded_at, action, lid, scenario_name,
+                    queue_rank, potential_val, profile_hash, detail
+             FROM user_actions
              ORDER BY id DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map([limit as i64], map_score_event_row)?;
+        let rows = stmt.query_map([limit as i64], |r| {
+            Ok(UserActionRecord {
+                recorded_at: r.get(0)?,
+                action: r.get(1)?,
+                lid: r.get(2)?,
+                scenario_name: r.get(3)?,
+                queue_rank: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+                potential_val: r.get(5)?,
+                profile_hash: r.get(6)?,
+                detail: r.get(7)?,
+            })
+        })?;
         rows.collect()
+    }
+
+    /// Strictly read-only loader for `local_stats` records (for headless CLI evaluation).
+    pub fn load_local_stats_readonly(&self) -> rusqlite::Result<HashMap<String, LocalStatRecord>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "local_stats")? {
+            return Ok(HashMap::new());
+        }
+        let cols = table_columns(&conn, "local_stats")?;
+        let dur_col = if cols.contains("recent_durations_json") {
+            "recent_durations_json"
+        } else {
+            "'[]'"
+        };
+        let med_col = if cols.contains("recent_median_score") {
+            "recent_median_score"
+        } else {
+            "NULL"
+        };
+        let ab_col = if cols.contains("aborted_count") {
+            "aborted_count"
+        } else {
+            "0"
+        };
+        let sql = format!(
+            "SELECT scenario_name, count, last_played, recent_scores_json, trend,
+                    runs_since_recent_pb, best_score, best_score_file,
+                    runs_since_pb, pb_observations, recent_sample_count,
+                    {dur_col}, {med_col}, {ab_col}
+             FROM local_stats"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut map = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            let sname: String = r.get(0)?;
+            let scores_json: String = r.get(3)?;
+            let durs_json: String = r.get(11)?;
+            Ok(LocalStatRecord {
+                scenario_name: sname,
+                count: r.get::<_, i64>(1)?.max(0) as u32,
+                last_played: r.get(2)?,
+                recent_scores: serde_json::from_str(&scores_json).unwrap_or_default(),
+                trend: r.get(4)?,
+                runs_since_recent_pb: r.get::<_, i64>(5)?.max(0) as u32,
+                best_score: r.get(6)?,
+                best_score_file: r.get(7)?,
+                runs_since_pb: r.get::<_, i64>(8)?.max(0) as u32,
+                pb_observations: r.get::<_, i64>(9)?.max(0) as u32,
+                recent_sample_count: r.get::<_, i64>(10)?.max(0) as u32,
+                recent_durations: serde_json::from_str(&durs_json).unwrap_or_default(),
+                recent_median_score: r.get(12)?,
+                aborted_count: r.get::<_, i64>(13)?.max(0) as u32,
+            })
+        })?;
+        for r in rows {
+            let rec = r?;
+            map.insert(rec.scenario_name.clone(), rec);
+        }
+        Ok(map)
+    }
+
+    /// Strictly read-only loader for `zombies` & unverified `user_played_lids` (for headless CLI evaluation).
+    pub fn load_zombies_and_unverified_played_readonly(
+        &self,
+    ) -> rusqlite::Result<(HashSet<String>, HashSet<String>)> {
+        let conn = self.connect_readonly()?;
+        let mut zombies = HashSet::new();
+        if table_exists(&conn, "zombies")? {
+            let mut stmt = conn.prepare("SELECT norm_name FROM zombies")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                zombies.insert(r?);
+            }
+        }
+        let mut unverified = HashSet::new();
+        if table_exists(&conn, "user_played_lids")? {
+            let has_ver = table_columns(&conn, "user_played_lids")?.contains("verified_score");
+            let sql = if has_ver {
+                "SELECT lid, last_score, verified_score FROM user_played_lids"
+            } else {
+                "SELECT lid, last_score, NULL FROM user_played_lids"
+            };
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (lid, last_s, ver_s) = r?;
+                let verified = ver_s
+                    .as_deref()
+                    .is_some_and(|v| scores_str_equivalent(v, &last_s));
+                if !verified {
+                    unverified.insert(lid);
+                }
+            }
+        }
+        Ok((zombies, unverified))
     }
 
     /// Summarize total clean runs and non-overlapping active duration from `run_history` since `since_iso`.
@@ -1611,6 +2032,27 @@ fn prune_pairs_in_place(pairs: &mut Vec<(String, u32)>, cutoff: NaiveDateTime, l
     });
 }
 
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut existing = HashSet::new();
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    for r in rows {
+        existing.insert(r?);
+    }
+    Ok(existing)
+}
+
 fn map_score_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScoreEventRecord> {
     Ok(ScoreEventRecord {
         recorded_at: r.get(0)?,
@@ -1629,6 +2071,14 @@ fn map_score_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScoreEventReco
         expected_pct_before: r.get(13)?,
         recent_runs_count: r.get::<_, i64>(14)?.max(0) as u32,
         recent_duration_secs: r.get(15)?,
+        profile_hash: r.get(16)?,
+        breakdown_before_json: r.get(17)?,
+        run_filename: r.get(18)?,
+        achieved_score: r.get(19)?,
+        run_duration_secs: r.get(20)?,
+        overhead_secs: r.get(21)?,
+        queue_rank_before: r.get::<_, Option<i64>>(22)?.map(|v| v.max(0) as u32),
+        selection_mode: r.get(23)?,
     })
 }
 

@@ -3,14 +3,17 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Local, TimeZone};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
 
 use crate::api::{
     ApiError, DatasetDownload, download_and_merge_history_to_db, download_scenarios_to_db,
@@ -23,21 +26,257 @@ use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
 use crate::credentials::{CredentialStorage, CredentialStore, NativeCredentialStore};
 use crate::db::{
-    CacheDb, CachedNextRank, ScenarioRecord, ScoreCheck, ScoreCheckBatchItem, ScoreEventContext,
-    ScoreEventRecord, ScoreRecord,
+    CacheDb, CachedNextRank, ProfileSnapshotRecord, ScenarioRecord, ScoreCheck,
+    ScoreCheckBatchItem, ScoreEventContext, ScoreEventRecord, ScoreRecord, UserActionRecord,
 };
+use crate::formula_expr::{CompiledFormula, POTENTIAL_FORMULA_FILENAME, load_formula_file};
 use crate::logging::{log_memory, release_unused_memory};
 use crate::paths::expand_user_path;
-use crate::potential::{PotentialProfile, load_potential_profile};
+use crate::potential::{
+    AutoplayPolicy, FittedCurveSummary, POTENTIAL_RULES_FILENAME, PotentialBreakdown,
+    PotentialProfile, PotentialRules, load_potential_profile, load_potential_rules,
+};
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{
     LocalScenarioStats, is_aborted_run, list_stats_files, parse_local_stats_incremental,
     parse_stats_filename, read_run_metrics_from_csv, read_score_from_csv,
 };
 
-/// Shared O(1) snapshot of `(potential_before, expected_pct_before)` per `lid` for passive
-/// ground-truth logging when local runs trigger score updates.
-pub type SharedPotentialSnapshot = Arc<RwLock<HashMap<String, (i64, f64)>>>;
+pub const LIVE_STATE_FILENAME: &str = "live_state.json";
+pub const EXPERIMENTS_LEDGER_FILENAME: &str = "experiments.jsonl";
+
+/// Pre-play feature & attribution snapshot captured per `lid` for passive ground-truth logging.
+#[derive(Debug, Clone)]
+pub struct PrePlaySnapshot {
+    pub potential_before: i64,
+    pub expected_pct_before: f64,
+    pub queue_rank: Option<u32>,
+    pub profile_hash: String,
+    pub breakdown: PotentialBreakdown,
+}
+
+/// Shared O(1) snapshot of pre-play breakdowns & queue rank per `lid`.
+pub type SharedPotentialSnapshot = Arc<RwLock<HashMap<String, PrePlaySnapshot>>>;
+
+/// Tracks the most recently launched scenario & timestamp so `local_run` telemetry
+/// captures wall-clock overhead (launch/load/restarts) and selection mode.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchContext {
+    pub scenario_name: String,
+    pub launched_at_unix: i64,
+    pub selection_mode: String,
+}
+
+pub type SharedLaunchTracker = Arc<RwLock<Option<LaunchContext>>>;
+
+/// Compact representation of a top-ranked row exported in `data/live_state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTopScenario {
+    pub queue_rank: usize,
+    pub lid: String,
+    pub scenario_name: String,
+    pub entries: i64,
+    pub my_rank: Option<i64>,
+    pub potential: i64,
+    pub breakdown: PotentialBreakdown,
+}
+
+/// Active filter snapshot exported in `data/live_state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveFiltersSnapshot {
+    pub search: String,
+    pub losing: bool,
+    pub played: bool,
+    pub unplayed: bool,
+    pub zombies: bool,
+    pub hidden: bool,
+}
+
+/// Active Autoplay state exported in `data/live_state.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveAutoplaySnapshot {
+    pub active: bool,
+    pub mode: String,
+    pub current_scenario: Option<String>,
+    pub runs_on_current: u32,
+    pub dry_runs_on_current: u32,
+    pub effective_max_dry_runs: u32,
+    pub recently_finished: Vec<String>,
+    pub last_decision: Option<String>,
+    pub policy: AutoplayPolicy,
+}
+
+/// Atomic live GUI state bridge (`data/live_state.json`) for external agents / scripts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveStateSnapshot {
+    pub updated_at: i64,
+    pub profile_hash: String,
+    pub profile_name: String,
+    pub profile_note: Option<String>,
+    pub has_custom_formula: bool,
+    pub formula_error: Option<String>,
+    pub custom_rules_count: usize,
+    pub sort_col: String,
+    pub sort_asc: bool,
+    pub filters: LiveFiltersSnapshot,
+    pub autoplay: LiveAutoplaySnapshot,
+    pub fitted_curve: FittedCurveSummary,
+    pub total_visible_rows: usize,
+    pub global_points: i64,
+    pub top_scenarios: Vec<LiveTopScenario>,
+}
+
+/// Append-only entry recorded to `data/experiments.jsonl` on profile/formula reloads or reverts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExperimentLedgerEntry {
+    pub timestamp: i64,
+    pub event: String,
+    pub profile_hash: String,
+    pub profile_name: String,
+    pub note: Option<String>,
+    pub has_custom_formula: bool,
+    pub detail: Option<String>,
+}
+
+enum TelemetryCmd {
+    WriteLiveState(Box<LiveStateSnapshot>),
+    UpsertProfileSnapshot(ProfileSnapshotRecord),
+    LogUserAction(UserActionRecord),
+    AppendExperiment(ExperimentLedgerEntry),
+    Shutdown,
+}
+
+/// Single serialized background telemetry/state writer so GUI actions never block on disk/SQLite.
+#[derive(Clone)]
+pub struct TelemetryWorker {
+    tx: Sender<TelemetryCmd>,
+}
+
+impl TelemetryWorker {
+    pub fn spawn(db: CacheDb, data_dir: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<TelemetryCmd>();
+        let live_path = data_dir.join(LIVE_STATE_FILENAME);
+        let ledger_path = data_dir.join(EXPERIMENTS_LEDGER_FILENAME);
+        let _ = std::thread::Builder::new()
+            .name("kovaaks-telemetry".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut batch = vec![first];
+                    while let Ok(more) = rx.try_recv() {
+                        batch.push(more);
+                    }
+                    let mut latest_live: Option<Box<LiveStateSnapshot>> = None;
+                    let mut should_exit = false;
+                    for cmd in batch {
+                        match cmd {
+                            TelemetryCmd::WriteLiveState(snap) => {
+                                latest_live = Some(snap);
+                            }
+                            TelemetryCmd::UpsertProfileSnapshot(rec) => {
+                                if let Err(err) = db.upsert_profile_snapshot(&rec) {
+                                    log::debug!("Could not persist profile_snapshot: {err}");
+                                }
+                            }
+                            TelemetryCmd::LogUserAction(rec) => {
+                                if let Err(err) = db.log_user_action(&rec) {
+                                    log::debug!("Could not log user_action: {err}");
+                                }
+                            }
+                            TelemetryCmd::AppendExperiment(entry) => {
+                                if let Err(err) = append_experiment_ledger(&ledger_path, &entry) {
+                                    log::debug!("Could not append experiments.jsonl: {err}");
+                                }
+                            }
+                            TelemetryCmd::Shutdown => {
+                                should_exit = true;
+                            }
+                        }
+                    }
+                    if let Some(snap) = latest_live
+                        && let Err(err) = write_live_state_atomic(&live_path, &snap)
+                    {
+                        log::debug!("Could not write live_state.json: {err}");
+                    }
+                    if should_exit {
+                        break;
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    pub fn write_live_state(&self, snap: LiveStateSnapshot) {
+        let _ = self.tx.send(TelemetryCmd::WriteLiveState(Box::new(snap)));
+    }
+
+    pub fn upsert_profile_snapshot(&self, rec: ProfileSnapshotRecord) {
+        let _ = self.tx.send(TelemetryCmd::UpsertProfileSnapshot(rec));
+    }
+
+    pub fn log_user_action(&self, rec: UserActionRecord) {
+        let _ = self.tx.send(TelemetryCmd::LogUserAction(rec));
+    }
+
+    pub fn append_experiment(&self, entry: ExperimentLedgerEntry) {
+        let _ = self.tx.send(TelemetryCmd::AppendExperiment(entry));
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.tx.send(TelemetryCmd::Shutdown);
+    }
+}
+
+pub fn write_live_state_atomic(path: &Path, snap: &LiveStateSnapshot) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".{LIVE_STATE_FILENAME}.{}.tmp", std::process::id()));
+    let serialized = serde_json::to_string_pretty(snap)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        f.write_all(serialized.as_bytes())?;
+        f.write_all(b"\n")?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(_) => {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            fs::rename(&tmp, path).inspect_err(|_| {
+                let _ = fs::remove_file(&tmp);
+            })
+        }
+        #[cfg(not(windows))]
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+pub fn append_experiment_ledger(path: &Path, entry: &ExperimentLedgerEntry) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let line = serde_json::to_string(entry)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+    writeln!(f, "{line}")?;
+    Ok(())
+}
 
 /// Background-loaded snapshot of local-run telemetry for the Analytics & Calibration tab.
 #[derive(Debug, Clone, Default)]
@@ -74,6 +313,15 @@ pub enum WorkerEvent {
     },
     PotentialProfileReloaded {
         profile: PotentialProfile,
+        message: String,
+    },
+    PotentialFormulaReloaded {
+        formula: Option<Arc<CompiledFormula>>,
+        message: String,
+        error: Option<String>,
+    },
+    PotentialRulesReloaded {
+        rules: PotentialRules,
         message: String,
     },
     AnalyticsUpdated(AnalyticsSnapshot),
@@ -222,6 +470,26 @@ impl CoalescedQueueState {
                         e,
                         QueuedEvent::Single(ev)
                             if matches!(ev.as_ref(), WorkerEvent::PotentialProfileReloaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::PotentialFormulaReloaded { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::PotentialFormulaReloaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::PotentialRulesReloaded { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::PotentialRulesReloaded { .. })
                     )
                 });
                 self.events.push_back(QueuedEvent::Single(Box::new(event)));
@@ -540,24 +808,62 @@ pub fn spawn_reload_data(db: CacheDb, min_entries: u32, stats_dir: PathBuf, noti
         .ok();
 }
 
-/// Watch `data/potential_profile.json` and emit `PotentialProfileReloaded` on live edits.
+/// Backward-compatible wrapper watching `potential_profile.json` (plus sibling formula & rules).
 pub fn spawn_profile_watcher(
     profile_path: PathBuf,
     initial: PotentialProfile,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
+    let parent = profile_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    spawn_live_config_watcher(
+        profile_path,
+        parent.join(POTENTIAL_FORMULA_FILENAME),
+        parent.join(POTENTIAL_RULES_FILENAME),
+        initial,
+        None,
+        PotentialRules::default(),
+        stop,
+        notifier,
+    );
+}
+
+/// Watch `potential_profile.json`, `potential_formula.expr`, and `potential_rules.json` in `data/`
+/// and emit coalesced hot-reload events after compiling/validating off the GUI thread.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_live_config_watcher(
+    profile_path: PathBuf,
+    formula_path: PathBuf,
+    rules_path: PathBuf,
+    initial_profile: PotentialProfile,
+    initial_formula: Option<Arc<CompiledFormula>>,
+    initial_rules: PotentialRules,
+    stop: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
     std::thread::Builder::new()
         .name("kovaaks-profile-watcher".to_string())
         .spawn(move || {
-            let mut last_profile = initial;
-            let target_name = profile_path
+            let mut last_profile = initial_profile;
+            let mut last_formula = initial_formula;
+            let mut last_rules = initial_rules;
+            let profile_name = profile_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+            let formula_name = formula_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+            let rules_name = rules_path
                 .file_name()
                 .map(|n| n.to_os_string())
                 .unwrap_or_default();
 
-            let try_reload = |last: &mut PotentialProfile| {
-                // Brief debounce so atomic renames / two-step editor saves finish flushing.
+            let try_reload_profile = |last: &mut PotentialProfile| {
                 std::thread::sleep(Duration::from_millis(80));
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -565,10 +871,14 @@ pub fn spawn_profile_watcher(
                 match load_potential_profile(&profile_path) {
                     Ok(loaded) => {
                         if loaded != *last {
-                            let msg = format!(
-                                "Reloaded potential_profile.json ({})",
-                                loaded.name
-                            );
+                            let msg = match loaded.note.as_deref() {
+                                Some(note) => {
+                                    format!("Reloaded {} — {note}", loaded.name)
+                                }
+                                None => {
+                                    format!("Reloaded potential_profile.json ({})", loaded.name)
+                                }
+                            };
                             log::info!("{msg}");
                             *last = loaded.clone();
                             notifier.send(WorkerEvent::PotentialProfileReloaded {
@@ -586,6 +896,77 @@ pub fn spawn_profile_watcher(
                 }
             };
 
+            let try_reload_formula = |last: &mut Option<Arc<CompiledFormula>>| {
+                std::thread::sleep(Duration::from_millis(80));
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match load_formula_file(&formula_path) {
+                    Ok(loaded_opt) => {
+                        let new_arc = loaded_opt.map(Arc::new);
+                        let changed = match (&new_arc, &*last) {
+                            (Some(a), Some(b)) => a.source() != b.source(),
+                            (None, None) => false,
+                            _ => true,
+                        };
+                        if changed {
+                            let msg = if new_arc.is_some() {
+                                "Reloaded custom potential_formula.expr".to_string()
+                            } else {
+                                "Cleared custom potential_formula.expr (using built-in engine)"
+                                    .to_string()
+                            };
+                            log::info!("{msg}");
+                            *last = new_arc.clone();
+                            notifier.send(WorkerEvent::PotentialFormulaReloaded {
+                                formula: new_arc,
+                                message: msg,
+                                error: None,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("{err}");
+                        notifier.send(WorkerEvent::PotentialFormulaReloaded {
+                            formula: last.clone(),
+                            message: "potential_formula.expr error - keeping previous formula"
+                                .to_string(),
+                            error: Some(err),
+                        });
+                    }
+                }
+            };
+
+            let try_reload_rules = |last: &mut PotentialRules| {
+                std::thread::sleep(Duration::from_millis(80));
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match load_potential_rules(&rules_path) {
+                    Ok(loaded) => {
+                        if loaded != *last {
+                            let msg = format!(
+                                "Reloaded potential_rules.json ({} subtags, {} overrides)",
+                                loaded.custom_subtags.len(),
+                                loaded.scenario_overrides.len()
+                            );
+                            log::info!("{msg}");
+                            *last = loaded.clone();
+                            notifier.send(WorkerEvent::PotentialRulesReloaded {
+                                rules: loaded,
+                                message: msg,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("{err}");
+                        notifier.status(
+                            "potential_rules.json parse error - keeping previous rules",
+                        );
+                    }
+                }
+            };
+
             if let Some(parent) = profile_path.parent()
                 && parent.exists()
             {
@@ -598,19 +979,40 @@ pub fn spawn_profile_watcher(
                 ) && watcher.watch(parent, RecursiveMode::NonRecursive).is_ok()
                 {
                     log::info!(
-                        "Profile watcher: watching '{}'",
-                        profile_path.display()
+                        "Live config watcher: watching '{}' (profile, formula, rules)",
+                        parent.display()
                     );
                     while !stop.load(Ordering::Relaxed) {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
-                            Ok(Ok(event)) => {
-                                let matches = event.paths.iter().any(|p| {
-                                    p.file_name().is_some_and(|n| n == target_name)
-                                });
-                                if matches {
-                                    // Drain burst events before reloading once.
-                                    while ev_rx.try_recv().is_ok() {}
-                                    try_reload(&mut last_profile);
+                            Ok(Ok(first_event)) => {
+                                let mut hit_profile = false;
+                                let mut hit_formula = false;
+                                let mut hit_rules = false;
+                                let mut check_event = |ev: Event| {
+                                    for p in ev.paths {
+                                        if let Some(n) = p.file_name() {
+                                            if n == profile_name {
+                                                hit_profile = true;
+                                            } else if n == formula_name {
+                                                hit_formula = true;
+                                            } else if n == rules_name {
+                                                hit_rules = true;
+                                            }
+                                        }
+                                    }
+                                };
+                                check_event(first_event);
+                                while let Ok(Ok(more)) = ev_rx.try_recv() {
+                                    check_event(more);
+                                }
+                                if hit_profile {
+                                    try_reload_profile(&mut last_profile);
+                                }
+                                if hit_formula {
+                                    try_reload_formula(&mut last_formula);
+                                }
+                                if hit_rules {
+                                    try_reload_rules(&mut last_rules);
                                 }
                             }
                             Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -621,21 +1023,30 @@ pub fn spawn_profile_watcher(
                 }
             }
 
-            // Fallback: 500ms mtime polling loop.
-            let mut last_mtime = std::fs::metadata(&profile_path)
-                .and_then(|m| m.modified())
-                .ok();
+            // Fallback: 500ms mtime polling loop across all three files.
+            let mtime_of = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            let mut last_p_mt = mtime_of(&profile_path);
+            let mut last_f_mt = mtime_of(&formula_path);
+            let mut last_r_mt = mtime_of(&rules_path);
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let mtime = std::fs::metadata(&profile_path)
-                    .and_then(|m| m.modified())
-                    .ok();
-                if mtime != last_mtime {
-                    last_mtime = mtime;
-                    try_reload(&mut last_profile);
+                let p_mt = mtime_of(&profile_path);
+                if p_mt != last_p_mt {
+                    last_p_mt = p_mt;
+                    try_reload_profile(&mut last_profile);
+                }
+                let f_mt = mtime_of(&formula_path);
+                if f_mt != last_f_mt {
+                    last_f_mt = f_mt;
+                    try_reload_formula(&mut last_formula);
+                }
+                let r_mt = mtime_of(&rules_path);
+                if r_mt != last_r_mt {
+                    last_r_mt = r_mt;
+                    try_reload_rules(&mut last_rules);
                 }
             }
         })
@@ -2033,11 +2444,13 @@ impl Default for SharedAuth {
 }
 
 /// Start a native OS file watcher (`notify`: inotify / ReadDirectoryChangesW) with 250ms polling fallback.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_stats_watcher(
     db: CacheDb,
     stats_dir: PathBuf,
     auth: Arc<Mutex<SharedAuth>>,
     potential_snapshot: SharedPotentialSnapshot,
+    launch_tracker: SharedLaunchTracker,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
@@ -2061,6 +2474,7 @@ pub fn spawn_stats_watcher(
                     initial_new,
                     Arc::clone(&auth),
                     Arc::clone(&potential_snapshot),
+                    Arc::clone(&launch_tracker),
                     Arc::clone(&stop),
                     notifier.clone(),
                 );
@@ -2102,6 +2516,7 @@ pub fn spawn_stats_watcher(
                                         newly_seen,
                                         Arc::clone(&auth),
                                         Arc::clone(&potential_snapshot),
+                                        Arc::clone(&launch_tracker),
                                         Arc::clone(&stop),
                                         notifier.clone(),
                                     );
@@ -2142,6 +2557,7 @@ pub fn spawn_stats_watcher(
                                 new_files,
                                 Arc::clone(&auth),
                                 Arc::clone(&potential_snapshot),
+                                Arc::clone(&launch_tracker),
                                 Arc::clone(&stop),
                                 notifier.clone(),
                             );
@@ -2153,12 +2569,14 @@ pub fn spawn_stats_watcher(
         .ok();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_handle_new_stats_files(
     db: CacheDb,
     stats_dir: PathBuf,
     new_files: Vec<String>,
     auth: Arc<Mutex<SharedAuth>>,
     potential_snapshot: SharedPotentialSnapshot,
+    launch_tracker: SharedLaunchTracker,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
@@ -2168,6 +2586,7 @@ fn spawn_handle_new_stats_files(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let detected_unix = now_unix_secs_i64();
             // 1. Latency-critical autoplay notification directly from filenames (zero file I/O).
             let mut snames = HashSet::new();
             for fname in &new_files {
@@ -2184,8 +2603,15 @@ fn spawn_handle_new_stats_files(
             // 2. Parse metrics from new CSVs with short retries for in-progress writes
             //    so `refresh_local_stats_in_db` sees complete files, then filter out
             //    aborted restarts before syncing scores to KovaaK's API.
-            let mut parsed_new: Vec<(String, String, i64, chrono::NaiveDateTime, Option<crate::stats::CsvRunMetrics>)> =
-                Vec::new();
+            struct ParsedNewRun {
+                lid: String,
+                sname: String,
+                entries: i64,
+                fname: String,
+                dt: chrono::NaiveDateTime,
+                metrics: Option<crate::stats::CsvRunMetrics>,
+            }
+            let mut parsed_new: Vec<ParsedNewRun> = Vec::new();
             for fname in &new_files {
                 let Some((sname, _, dt)) = parse_stats_filename(fname) else {
                     continue;
@@ -2202,7 +2628,14 @@ fn spawn_handle_new_stats_files(
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                parsed_new.push((lid, sname, entries, dt, metrics_opt));
+                parsed_new.push(ParsedNewRun {
+                    lid,
+                    sname,
+                    entries,
+                    fname: fname.clone(),
+                    dt,
+                    metrics: metrics_opt,
+                });
             }
 
             let min_entries = auth
@@ -2211,32 +2644,63 @@ fn spawn_handle_new_stats_files(
                 .unwrap_or(crate::constants::MIN_ENTRIES);
             let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
 
-            let mut lids_to_update: HashMap<String, (String, i64, f64)> = HashMap::new();
-            for (lid, sname, entries, dt, metrics_opt) in parsed_new {
-                if let Some(ref metrics) = metrics_opt {
-                    let known_best = local_stats.get(&sname).and_then(|s| s.best_score);
-                    if is_aborted_run(metrics, None, dt, known_best) {
-                        log::debug!("Auto-sync: skipping aborted restart for '{sname}'");
+            struct PendingSyncTarget {
+                sname: String,
+                entries: i64,
+                expected_score: f64,
+                run_filename: String,
+                achieved_score: Option<f64>,
+                run_duration_secs: Option<f64>,
+            }
+            let mut lids_to_update: HashMap<String, PendingSyncTarget> = HashMap::new();
+            for item in parsed_new {
+                if let Some(ref metrics) = item.metrics {
+                    let known_best = local_stats.get(&item.sname).and_then(|s| s.best_score);
+                    if is_aborted_run(metrics, None, item.dt, known_best) {
+                        log::debug!("Auto-sync: skipping aborted restart for '{}'", item.sname);
                         continue;
                     }
                 }
-                let expected = metrics_opt.map(|m| m.score).unwrap_or(-999_999.0);
+                let expected = item.metrics.as_ref().map(|m| m.score).unwrap_or(-999_999.0);
+                let achieved = item
+                    .metrics
+                    .as_ref()
+                    .map(|m| m.score)
+                    .filter(|v| v.is_finite());
+                let run_dur = item.metrics.as_ref().and_then(|m| m.duration_secs);
                 lids_to_update
-                    .entry(lid)
-                    .and_modify(|(_, _, prev)| *prev = prev.max(expected))
-                    .or_insert((sname, entries, expected));
+                    .entry(item.lid)
+                    .and_modify(|prev| {
+                        if expected >= prev.expected_score {
+                            prev.expected_score = expected;
+                            prev.run_filename = item.fname.clone();
+                            prev.achieved_score = achieved;
+                            prev.run_duration_secs = run_dur;
+                        }
+                    })
+                    .or_insert(PendingSyncTarget {
+                        sname: item.sname,
+                        entries: item.entries,
+                        expected_score: expected,
+                        run_filename: item.fname,
+                        achieved_score: achieved,
+                        run_duration_secs: run_dur,
+                    });
             }
 
-            // Capture pre-update Potential & expected percentile snapshot before pushing DataReloaded.
-            let pre_play_map: HashMap<String, (i64, f64)> = potential_snapshot
+            // Capture pre-update Potential & breakdown snapshot before pushing DataReloaded.
+            let pre_play_map: HashMap<String, PrePlaySnapshot> = potential_snapshot
                 .read()
                 .map(|snap| {
                     lids_to_update
                         .keys()
-                        .filter_map(|lid| snap.get(lid).copied().map(|v| (lid.clone(), v)))
+                        .filter_map(|lid| snap.get(lid).cloned().map(|v| (lid.clone(), v)))
                         .collect()
                 })
                 .unwrap_or_default();
+
+            let launch_snap: Option<LaunchContext> =
+                launch_tracker.read().ok().and_then(|g| g.clone());
 
             let (scenarios, scores) = db
                 .load_filtered_scenarios_and_scores(min_entries)
@@ -2293,7 +2757,10 @@ fn spawn_handle_new_stats_files(
 
             let mut updated = false;
             let mut latest_feedback_event = None;
-            for (lid, (sname, entries, expected_score)) in lids_to_update {
+            for (lid, target) in lids_to_update {
+                let sname = target.sname;
+                let entries = target.entries;
+                let expected_score = target.expected_score;
                 let max_attempts = 5;
                 for attempt in 0..max_attempts {
                     if stop.load(Ordering::Relaxed) {
@@ -2330,15 +2797,54 @@ fn spawn_handle_new_stats_files(
                                 let (burst_runs, burst_dur) = db
                                     .summarize_recent_burst(&sname, &burst_since)
                                     .unwrap_or((1, None));
-                                let pre = pre_play_map.get(&lid).copied();
+                                let pre = pre_play_map.get(&lid);
+                                let matched_launch = launch_snap
+                                    .as_ref()
+                                    .filter(|l| l.scenario_name == sname);
+                                let overhead_secs = matched_launch.and_then(|l| {
+                                    let wall = (detected_unix - l.launched_at_unix) as f64;
+                                    if (1.0..=1800.0).contains(&wall) {
+                                        let run_d = target.run_duration_secs.unwrap_or(60.0);
+                                        Some((wall - run_d).max(0.0))
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let selection_mode = matched_launch
+                                    .map(|l| l.selection_mode.clone())
+                                    .or_else(|| Some("external".to_string()));
+                                // Advance launch timestamp for back-to-back runs on the same map.
+                                if matched_launch.is_some()
+                                    && let Ok(mut guard) = launch_tracker.write()
+                                    && let Some(ref mut cur) = *guard
+                                    && cur.scenario_name == sname
+                                {
+                                    cur.launched_at_unix = detected_unix;
+                                    if cur.selection_mode == "auto_top"
+                                        || cur.selection_mode == "explore"
+                                    {
+                                        cur.selection_mode = "auto_stay".to_string();
+                                    }
+                                }
+
                                 let mut ctx_map = HashMap::with_capacity(1);
                                 ctx_map.insert(
                                     lid.clone(),
                                     ScoreEventContext {
-                                        potential_before: pre.map(|(p, _)| p),
-                                        expected_pct_before: pre.map(|(_, e)| e),
+                                        potential_before: pre.map(|p| p.potential_before),
+                                        expected_pct_before: pre.map(|p| p.expected_pct_before),
                                         recent_runs_count: burst_runs.max(1),
                                         recent_duration_secs: burst_dur,
+                                        profile_hash: pre.map(|p| p.profile_hash.clone()),
+                                        breakdown_before_json: pre.and_then(|p| {
+                                            serde_json::to_string(&p.breakdown).ok()
+                                        }),
+                                        run_filename: Some(target.run_filename.clone()),
+                                        achieved_score: target.achieved_score,
+                                        run_duration_secs: target.run_duration_secs,
+                                        overhead_secs,
+                                        queue_rank_before: pre.and_then(|p| p.queue_rank),
+                                        selection_mode,
                                     },
                                 );
                                 if let Ok(recorded) = db.upsert_scores_and_checks_batch_logged(

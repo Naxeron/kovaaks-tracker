@@ -1,11 +1,13 @@
 //! Pure table row model, global statistics, filtering, and natural sorting.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::constants::ALL_COLUMNS;
 use crate::db::{ScenarioRecord, ScoreRecord};
+use crate::formula_expr::CompiledFormula;
 use crate::potential::{
-    FittedCurveSummary, PotentialBreakdown, PotentialModel, PotentialProfile,
+    FittedCurveSummary, PotentialBreakdown, PotentialModel, PotentialProfile, PotentialRules,
 };
 use crate::scoring::{
     NaturalSortKey, calculate_rank_percentile, competition_multiplier, format_with_commas,
@@ -107,13 +109,44 @@ pub fn build_table_rows_with_profile(
     profile: &PotentialProfile,
     user_played_lids: &HashSet<String>,
 ) -> (Vec<TableRow>, GlobalStats) {
+    build_table_rows_with_extras(
+        scenarios,
+        scores,
+        local_stats,
+        zombies,
+        hidden,
+        show_hidden,
+        global_points_sum,
+        profile,
+        None,
+        None,
+        user_played_lids,
+    )
+}
+
+/// Build display rows and global stats using a live-editable `PotentialProfile`, optional
+/// hot-reloaded `CompiledFormula` script & `PotentialRules`, and `user_played_lids` guard set.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_rows_with_extras(
+    scenarios: &[ScenarioRecord],
+    scores: &HashMap<String, ScoreRecord>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    zombies: &HashSet<String>,
+    hidden: &HashSet<String>,
+    show_hidden: bool,
+    global_points_sum: i64,
+    profile: &PotentialProfile,
+    formula: Option<Arc<CompiledFormula>>,
+    rules: Option<Arc<PotentialRules>>,
+    user_played_lids: &HashSet<String>,
+) -> (Vec<TableRow>, GlobalStats) {
     let mut stats = GlobalStats {
         points: global_points_sum,
         ..Default::default()
     };
 
     // Pass 1: fit the self-calibrating Potential v2 model & compute global average percentile.
-    let model = PotentialModel::fit(scenarios, scores, profile.clone());
+    let model = PotentialModel::fit_with_extras(scenarios, scores, profile.clone(), formula, rules);
     stats.fitted_curve = model.curve.clone();
 
     let mut total_pct = 0.0f64;

@@ -15,24 +15,30 @@ use egui_extras::{Column, TableBuilder};
 use crate::config::{AppConfig, AutoplayMode, load_config, save_config};
 use crate::constants::{ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX};
 use crate::credentials::CredentialStorage;
-use crate::db::{CacheDb, ScenarioRecord, ScoreEventRecord, ScoreRecord};
+use crate::db::{
+    CacheDb, ProfileSnapshotRecord, ScenarioRecord, ScoreEventRecord, ScoreRecord, UserActionRecord,
+};
+use crate::formula_expr::{CompiledFormula, POTENTIAL_FORMULA_FILENAME, load_formula_file};
 use crate::logging::{clear_logs, get_logs_snapshot, log_revision};
 use crate::paths::{expand_user_path, resolve_data_dir};
 use crate::potential::{
-    ClimbPreset, POTENTIAL_PROFILE_FILENAME, PotentialProfile, calibrate_profile_from_events,
-    load_potential_profile, save_potential_profile,
+    AutoplayPolicy, ClimbPreset, POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME,
+    PotentialProfile, PotentialRules, calibrate_profile_from_events, load_potential_profile,
+    load_potential_rules, save_potential_profile,
 };
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::LocalScenarioStats;
 use crate::table::{
-    FilterState, GlobalStats, NextRankBreakdown, TableRow, build_table_rows_with_profile,
+    FilterState, GlobalStats, NextRankBreakdown, TableRow, build_table_rows_with_extras,
     compute_auto_hidden_columns, compute_filtered_point_totals, compute_next_rank_breakdown,
     filter_and_sort_indices,
 };
 use crate::worker::{
-    AnalyticsSnapshot, FetchMode, SharedAuth, SharedPotentialSnapshot, UiEventReceiver, UiNotifier,
-    WorkerEvent, spawn_fetch_all, spawn_forget_credentials, spawn_load_scenario_history,
-    spawn_next_rank_lookup, spawn_profile_watcher, spawn_reload_data,
+    AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
+    LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, SharedAuth,
+    SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver, UiNotifier,
+    WorkerEvent, spawn_fetch_all, spawn_forget_credentials, spawn_live_config_watcher,
+    spawn_load_scenario_history, spawn_next_rank_lookup, spawn_reload_data,
     spawn_save_credentials_and_settings, spawn_startup_load, spawn_stats_watcher,
     spawn_zombie_check,
 };
@@ -74,7 +80,38 @@ pub fn pick_next_smart_candidate(
         .map(|(name, pot, _)| (name.clone(), *pot))
 }
 
-/// Pure Smart Autoplay rotation decision after a synced clean run finishes.
+/// Pick an exploration candidate from the mid-rank window `[rank_min, rank_max]` (1-based)
+/// to gather unbiased calibration data outside the pure #1 greedy slot.
+pub fn pick_exploration_candidate(
+    current_name: &str,
+    candidates: &[(String, i64, bool)],
+    recently_rotated: &VecDeque<String>,
+    rank_min: usize,
+    rank_max: usize,
+    rotation_idx: u32,
+) -> Option<(String, i64)> {
+    let start = rank_min.saturating_sub(1);
+    let end = rank_max.min(candidates.len());
+    if start >= end {
+        return None;
+    }
+    let window: Vec<&(String, i64, bool)> = candidates[start..end]
+        .iter()
+        .filter(|(name, pot, is_zombie)| {
+            !*is_zombie
+                && *pot > 0
+                && name != current_name
+                && !recently_rotated.iter().any(|r| r == name)
+        })
+        .collect();
+    if window.is_empty() {
+        return None;
+    }
+    let chosen = window[(rotation_idx as usize) % window.len()];
+    Some((chosen.0.clone(), chosen.1))
+}
+
+/// Pure Smart Autoplay rotation decision using default policy thresholds (backward-compatible).
 #[allow(clippy::too_many_arguments)]
 pub fn decide_smart_autoplay_step(
     current_name: &str,
@@ -86,66 +123,139 @@ pub fn decide_smart_autoplay_step(
     candidates: &[(String, i64, bool)],
     recently_rotated: &VecDeque<String>,
 ) -> SmartAutoplayDecision {
-    let Some((next_name, next_pot)) =
+    decide_smart_autoplay_step_with_policy(
+        current_name,
+        climb_points_delta,
+        runs_on_current_after,
+        dry_runs_after,
+        max_dry_runs,
+        current_potential_after,
+        candidates,
+        recently_rotated,
+        &AutoplayPolicy::default(),
+        0,
+    )
+    .0
+}
+
+/// Pure Smart Autoplay rotation decision honoring hot-reloaded `AutoplayPolicy` thresholds
+/// and optional periodic exploration slots. Returns `(decision, is_exploration)`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_smart_autoplay_step_with_policy(
+    current_name: &str,
+    climb_points_delta: i64,
+    runs_on_current_after: u32,
+    dry_runs_after: u32,
+    max_dry_runs: u32,
+    current_potential_after: i64,
+    candidates: &[(String, i64, bool)],
+    recently_rotated: &VecDeque<String>,
+    policy: &AutoplayPolicy,
+    next_rotation_idx: u32,
+) -> (SmartAutoplayDecision, bool) {
+    let Some((top_name, top_pot)) =
         pick_next_smart_candidate(current_name, candidates, recently_rotated)
     else {
-        return SmartAutoplayDecision::Stay {
-            reason: format!("Autoplay: staying on {current_name} (no other candidate in view)"),
-        };
+        return (
+            SmartAutoplayDecision::Stay {
+                reason: format!("Autoplay: staying on {current_name} (no other candidate in view)"),
+            },
+            false,
+        );
+    };
+
+    let choose_rotate_target = || -> (String, i64, bool) {
+        if policy.explore_every_n > 0
+            && next_rotation_idx > 0
+            && next_rotation_idx.is_multiple_of(policy.explore_every_n)
+            && let Some((exp_name, exp_pot)) = pick_exploration_candidate(
+                current_name,
+                candidates,
+                recently_rotated,
+                policy.explore_rank_min,
+                policy.explore_rank_max,
+                next_rotation_idx,
+            )
+        {
+            return (exp_name, exp_pot, true);
+        }
+        (top_name.clone(), top_pot, false)
     };
 
     if climb_points_delta > 0 {
-        let stay_threshold = ((next_pot as f64) * 0.75).round() as i64;
-        if runs_on_current_after < 8
-            && current_potential_after >= 500
+        let stay_threshold = ((top_pot as f64) * policy.stay_potential_ratio).round() as i64;
+        if runs_on_current_after < policy.max_runs_per_scenario
+            && current_potential_after >= policy.min_stay_potential
             && current_potential_after >= stay_threshold
         {
-            return SmartAutoplayDecision::Stay {
-                reason: format!(
-                    "Autoplay: +{} pts! Staying on {current_name} ({} pot left)",
-                    format_with_commas(climb_points_delta),
-                    format_with_commas(current_potential_after),
-                ),
-            };
+            return (
+                SmartAutoplayDecision::Stay {
+                    reason: format!(
+                        "Autoplay: +{} pts! Staying on {current_name} ({} pot left)",
+                        format_with_commas(climb_points_delta),
+                        format_with_commas(current_potential_after),
+                    ),
+                },
+                false,
+            );
         }
-        return SmartAutoplayDecision::RotateTo {
-            reason: format!(
-                "Autoplay: +{} pts captured! Rotating to {next_name} ({} pot)",
-                format_with_commas(climb_points_delta),
-                format_with_commas(next_pot),
-            ),
-            next_scenario: next_name,
-        };
+        let (next_name, next_pot, is_explore) = choose_rotate_target();
+        let tag = if is_explore { " [Explore]" } else { "" };
+        return (
+            SmartAutoplayDecision::RotateTo {
+                reason: format!(
+                    "Autoplay{tag}: +{} pts captured! Rotating to {next_name} ({} pot)",
+                    format_with_commas(climb_points_delta),
+                    format_with_commas(next_pot),
+                ),
+                next_scenario: next_name,
+            },
+            is_explore,
+        );
     }
 
-    let limit = max_dry_runs.max(1);
+    let limit = policy.max_dry_runs.unwrap_or(max_dry_runs).max(1);
     if dry_runs_after >= limit {
-        return SmartAutoplayDecision::RotateTo {
-            reason: format!(
-                "Autoplay: {dry_runs_after}/{limit} dry runs on {current_name} — rotating to {next_name}"
-            ),
-            next_scenario: next_name,
-        };
+        let (next_name, next_pot, is_explore) = choose_rotate_target();
+        let tag = if is_explore { " [Explore]" } else { "" };
+        return (
+            SmartAutoplayDecision::RotateTo {
+                reason: format!(
+                    "Autoplay{tag}: {dry_runs_after}/{limit} dry runs on {current_name} — rotating to {next_name} ({} pot)",
+                    format_with_commas(next_pot),
+                ),
+                next_scenario: next_name,
+            },
+            is_explore,
+        );
     }
 
-    let decay_threshold = ((next_pot as f64) * 0.55).round() as i64;
+    let decay_threshold = ((top_pot as f64) * policy.decay_potential_ratio).round() as i64;
     if current_potential_after < decay_threshold {
-        return SmartAutoplayDecision::RotateTo {
-            reason: format!(
-                "Autoplay: {current_name} ({} pot) fell behind {next_name} ({}) — rotating",
-                format_with_commas(current_potential_after),
-                format_with_commas(next_pot),
-            ),
-            next_scenario: next_name,
-        };
+        let (next_name, next_pot, is_explore) = choose_rotate_target();
+        let tag = if is_explore { " [Explore]" } else { "" };
+        return (
+            SmartAutoplayDecision::RotateTo {
+                reason: format!(
+                    "Autoplay{tag}: {current_name} ({} pot) fell behind {next_name} ({}) — rotating",
+                    format_with_commas(current_potential_after),
+                    format_with_commas(next_pot),
+                ),
+                next_scenario: next_name,
+            },
+            is_explore,
+        );
     }
 
-    SmartAutoplayDecision::Stay {
-        reason: format!(
-            "Autoplay: dry run {dry_runs_after}/{limit} on {current_name} ({} pot) — retry or Skip",
-            format_with_commas(current_potential_after),
-        ),
-    }
+    (
+        SmartAutoplayDecision::Stay {
+            reason: format!(
+                "Autoplay: dry run {dry_runs_after}/{limit} on {current_name} ({} pot) — retry or Skip",
+                format_with_commas(current_potential_after),
+            ),
+        },
+        false,
+    )
 }
 
 #[derive(Default)]
@@ -180,8 +290,17 @@ pub struct KovaaksApp {
     config: AppConfig,
     config_path: PathBuf,
     profile_path: PathBuf,
+    formula_path: PathBuf,
     potential_profile: PotentialProfile,
+    potential_formula: Option<Arc<CompiledFormula>>,
+    formula_error: Option<String>,
+    potential_rules: PotentialRules,
+    active_profile_hash: String,
+    previous_profile_state: Option<(PotentialProfile, Option<String>)>,
+    external_reload_banner: Option<String>,
     potential_snapshot: SharedPotentialSnapshot,
+    launch_tracker: SharedLaunchTracker,
+    telemetry: TelemetryWorker,
     hidden_scenarios: HashSet<String>,
 
     // Auth & credentials state
@@ -220,6 +339,8 @@ pub struct KovaaksApp {
     autoplay_runs_on_current: u32,
     autoplay_dry_runs_on_current: u32,
     autoplay_recently_finished: VecDeque<String>,
+    autoplay_rotation_count: u32,
+    last_autoplay_decision: Option<String>,
 
     // Next rank header display
     next_rank_display: String,
@@ -442,6 +563,8 @@ impl KovaaksApp {
         let db = CacheDb::open_at(data_dir.join("cache.sqlite"))
             .expect("Could not initialize SQLite cache");
         let profile_path = data_dir.join(POTENTIAL_PROFILE_FILENAME);
+        let formula_path = data_dir.join(POTENTIAL_FORMULA_FILENAME);
+        let rules_path = data_dir.join(POTENTIAL_RULES_FILENAME);
         let potential_profile = match load_potential_profile(&profile_path) {
             Ok(p) => p,
             Err(err) => {
@@ -449,7 +572,27 @@ impl KovaaksApp {
                 PotentialProfile::default()
             }
         };
+        let (potential_formula, formula_error) = match load_formula_file(&formula_path) {
+            Ok(opt) => (opt.map(Arc::new), None),
+            Err(err) => {
+                log::warn!("{err}");
+                (None, Some(err))
+            }
+        };
+        let potential_rules = match load_potential_rules(&rules_path) {
+            Ok(r) => r,
+            Err(err) => {
+                log::warn!("{err}; using empty custom rules");
+                PotentialRules::default()
+            }
+        };
+        let active_profile_hash = potential_profile.content_hash(
+            potential_formula.as_deref().map(CompiledFormula::source),
+            (!potential_rules.is_empty()).then_some(&potential_rules),
+        );
         let potential_snapshot: SharedPotentialSnapshot = Arc::new(RwLock::new(HashMap::new()));
+        let launch_tracker: SharedLaunchTracker = Arc::new(RwLock::new(None));
+        let telemetry = TelemetryWorker::spawn(db.clone(), data_dir.clone());
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let ctx_clone = cc.egui_ctx.clone();
@@ -463,9 +606,13 @@ impl KovaaksApp {
             login_lock: Arc::new(Mutex::new(())),
         }));
 
-        spawn_profile_watcher(
+        spawn_live_config_watcher(
             profile_path.clone(),
+            formula_path.clone(),
+            rules_path,
             potential_profile.clone(),
+            potential_formula.clone(),
+            potential_rules.clone(),
             Arc::clone(&shutdown),
             notifier.clone(),
         );
@@ -478,13 +625,22 @@ impl KovaaksApp {
             notifier.clone(),
         );
 
-        Self {
+        let app = Self {
             db,
             config,
             config_path,
             profile_path,
+            formula_path,
             potential_profile,
+            potential_formula,
+            formula_error,
+            potential_rules,
+            active_profile_hash,
+            previous_profile_state: None,
+            external_reload_banner: None,
             potential_snapshot,
+            launch_tracker,
+            telemetry,
             hidden_scenarios,
             password: String::new(),
             jwt_token: None,
@@ -514,6 +670,8 @@ impl KovaaksApp {
             autoplay_runs_on_current: 0,
             autoplay_dry_runs_on_current: 0,
             autoplay_recently_finished: VecDeque::new(),
+            autoplay_rotation_count: 0,
+            last_autoplay_decision: None,
             next_rank_display: "Loading...".to_string(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),
@@ -546,7 +704,9 @@ impl KovaaksApp {
             column_menu_pos: None,
             prev_header_widths: HashMap::new(),
             pending_width_save_at: None,
-        }
+        };
+        app.record_active_profile_snapshot();
+        app
     }
 
     fn sync_shared_auth(&self) {
@@ -586,13 +746,196 @@ impl KovaaksApp {
             stats_dir,
             Arc::clone(&self.shared_auth),
             Arc::clone(&self.potential_snapshot),
+            Arc::clone(&self.launch_tracker),
             Arc::clone(&self.watcher_stop),
             self.notifier.clone(),
         );
     }
 
+    fn current_unix_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn effective_max_dry_runs(&self) -> u32 {
+        self.potential_profile
+            .autoplay
+            .max_dry_runs
+            .unwrap_or(self.config.autoplay_max_dry_runs)
+            .max(1)
+    }
+
+    fn recompute_profile_hash(&mut self) -> bool {
+        let new_hash = self.potential_profile.content_hash(
+            self.potential_formula.as_deref().map(CompiledFormula::source),
+            (!self.potential_rules.is_empty()).then_some(&self.potential_rules),
+        );
+        if new_hash != self.active_profile_hash {
+            self.active_profile_hash = new_hash;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_active_profile_snapshot(&self) {
+        if let Ok(profile_json) = serde_json::to_string(&self.potential_profile) {
+            self.telemetry.upsert_profile_snapshot(ProfileSnapshotRecord {
+                profile_hash: self.active_profile_hash.clone(),
+                created_at: Self::current_unix_secs(),
+                name: self.potential_profile.name.clone(),
+                note: self.potential_profile.note.clone(),
+                profile_json,
+                formula_expr: self
+                    .potential_formula
+                    .as_deref()
+                    .map(|f| f.source().to_string()),
+            });
+        }
+    }
+
+    fn log_action(
+        &self,
+        action: &str,
+        lid: Option<String>,
+        scenario_name: Option<String>,
+        queue_rank: Option<u32>,
+        potential_val: Option<i64>,
+        detail: Option<String>,
+    ) {
+        self.telemetry.log_user_action(UserActionRecord {
+            recorded_at: Self::current_unix_secs(),
+            action: action.to_string(),
+            lid,
+            scenario_name,
+            queue_rank,
+            potential_val,
+            profile_hash: Some(self.active_profile_hash.clone()),
+            detail,
+        });
+    }
+
+    fn lookup_row_context(&self, scenario_name: &str) -> (Option<String>, Option<u32>, Option<i64>) {
+        let vis_pos = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.all_rows[idx].scenario_name == scenario_name);
+        if let Some(pos) = vis_pos {
+            let r = &self.all_rows[self.filtered_indices[pos]];
+            return (
+                Some(r.lid.clone()),
+                Some((pos + 1) as u32),
+                Some(r.potential_breakdown.final_potential),
+            );
+        }
+        if let Some(r) = self.all_rows.iter().find(|r| r.scenario_name == scenario_name) {
+            return (
+                Some(r.lid.clone()),
+                None,
+                Some(r.potential_breakdown.final_potential),
+            );
+        }
+        (None, None, None)
+    }
+
+    fn sync_potential_snapshot_and_live_state(&self) {
+        let mut vis_rank_by_idx: HashMap<usize, u32> = HashMap::with_capacity(self.filtered_indices.len());
+        for (pos, &row_idx) in self.filtered_indices.iter().enumerate() {
+            vis_rank_by_idx.insert(row_idx, (pos + 1) as u32);
+        }
+
+        let snap: HashMap<String, PrePlaySnapshot> = self
+            .all_rows
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                (
+                    r.lid.clone(),
+                    PrePlaySnapshot {
+                        potential_before: r.potential_breakdown.final_potential,
+                        expected_pct_before: r.potential_breakdown.expected_pct,
+                        queue_rank: vis_rank_by_idx.get(&idx).copied(),
+                        profile_hash: self.active_profile_hash.clone(),
+                        breakdown: r.potential_breakdown.clone(),
+                    },
+                )
+            })
+            .collect();
+        if let Ok(mut guard) = self.potential_snapshot.write() {
+            *guard = snap;
+        }
+
+        let top_scenarios: Vec<LiveTopScenario> = self
+            .filtered_indices
+            .iter()
+            .take(25)
+            .enumerate()
+            .map(|(pos, &idx)| {
+                let r = &self.all_rows[idx];
+                LiveTopScenario {
+                    queue_rank: pos + 1,
+                    lid: r.lid.clone(),
+                    scenario_name: r.scenario_name.clone(),
+                    entries: r.entries,
+                    my_rank: r.my_rank,
+                    potential: r.potential_breakdown.final_potential,
+                    breakdown: r.potential_breakdown.clone(),
+                }
+            })
+            .collect();
+
+        let live = LiveStateSnapshot {
+            updated_at: Self::current_unix_secs(),
+            profile_hash: self.active_profile_hash.clone(),
+            profile_name: self.potential_profile.name.clone(),
+            profile_note: self.potential_profile.note.clone(),
+            has_custom_formula: self.potential_formula.is_some(),
+            formula_error: self.formula_error.clone(),
+            custom_rules_count: self.potential_rules.custom_subtags.len()
+                + self.potential_rules.scenario_overrides.len()
+                + self.potential_profile.custom_subtags.len()
+                + self.potential_profile.scenario_overrides.len(),
+            sort_col: ALL_COLUMNS
+                .get(self.sort_col)
+                .copied()
+                .unwrap_or("Entry Count")
+                .to_string(),
+            sort_asc: self.sort_asc,
+            filters: LiveFiltersSnapshot {
+                search: self.filters.search.clone(),
+                losing: self.filters.losing,
+                played: self.filters.played,
+                unplayed: self.filters.unplayed,
+                zombies: self.filters.zombies,
+                hidden: self.filters.hidden,
+            },
+            autoplay: LiveAutoplaySnapshot {
+                active: self.autoplay_active,
+                mode: self.config.autoplay_mode.label().to_string(),
+                current_scenario: self.autoplay_current_scenario.clone(),
+                runs_on_current: self.autoplay_runs_on_current,
+                dry_runs_on_current: self.autoplay_dry_runs_on_current,
+                effective_max_dry_runs: self.effective_max_dry_runs(),
+                recently_finished: self.autoplay_recently_finished.iter().cloned().collect(),
+                last_decision: self.last_autoplay_decision.clone(),
+                policy: self.potential_profile.autoplay.clone(),
+            },
+            fitted_curve: self.global_stats.fitted_curve.clone(),
+            total_visible_rows: self.filtered_indices.len(),
+            global_points: self.global_stats.points,
+            top_scenarios,
+        };
+        self.telemetry.write_live_state(live);
+    }
+
     fn rebuild_rows(&mut self) {
-        let (rows, stats) = build_table_rows_with_profile(
+        if self.recompute_profile_hash() {
+            self.record_active_profile_snapshot();
+        }
+        let rules_arc = (!self.potential_rules.is_empty()).then(|| Arc::new(self.potential_rules.clone()));
+        let (rows, stats) = build_table_rows_with_extras(
             &self.scenarios,
             &self.scores,
             &self.local_stats,
@@ -601,23 +944,10 @@ impl KovaaksApp {
             self.filters.hidden,
             self.global_points_sum,
             &self.potential_profile,
+            self.potential_formula.clone(),
+            rules_arc,
             &self.user_played_lids,
         );
-        let snap: HashMap<String, (i64, f64)> = rows
-            .iter()
-            .map(|r| {
-                (
-                    r.lid.clone(),
-                    (
-                        r.potential_breakdown.final_potential,
-                        r.potential_breakdown.expected_pct,
-                    ),
-                )
-            })
-            .collect();
-        if let Ok(mut guard) = self.potential_snapshot.write() {
-            *guard = snap;
-        }
         self.all_rows = rows;
         self.global_stats = stats;
         self.reapply_filter_and_sort();
@@ -635,6 +965,7 @@ impl KovaaksApp {
         );
         self.auto_hidden_cols =
             compute_auto_hidden_columns(&self.all_rows, &self.filtered_indices);
+        self.sync_potential_snapshot_and_live_state();
     }
 
     fn trigger_next_rank_refresh(&mut self) {
@@ -731,6 +1062,10 @@ impl KovaaksApp {
     }
 
     fn play_scenario(&mut self, name: &str) {
+        self.play_scenario_with_mode(name, "manual");
+    }
+
+    fn play_scenario_with_mode(&mut self, name: &str, selection_mode: &str) {
         if name.trim().is_empty() {
             return;
         }
@@ -743,6 +1078,29 @@ impl KovaaksApp {
             return;
         }
 
+        if let Ok(mut guard) = self.launch_tracker.write() {
+            *guard = Some(LaunchContext {
+                scenario_name: name.to_string(),
+                launched_at_unix: Self::current_unix_secs(),
+                selection_mode: selection_mode.to_string(),
+            });
+        }
+
+        let (lid, q_rank, pot_val) = self.lookup_row_context(name);
+        let action_name = match selection_mode {
+            "auto_top" => "launch_auto",
+            "explore" => "launch_explore",
+            _ => "launch_manual",
+        };
+        self.log_action(
+            action_name,
+            lid,
+            Some(name.to_string()),
+            q_rank,
+            pot_val,
+            Some(selection_mode.to_string()),
+        );
+
         if self.autoplay_active {
             if self.autoplay_current_scenario.as_deref() != Some(name) {
                 self.autoplay_runs_on_current = 0;
@@ -754,6 +1112,7 @@ impl KovaaksApp {
             self.status_text = format!("Launching: {name}");
         }
         log::info!("{}", self.status_text);
+        self.sync_potential_snapshot_and_live_state();
 
         let uri = format!("{STEAM_LAUNCH_URI_PREFIX}{}", urlencoding::encode(name));
         if let Err(err) = open::that(&uri) {
@@ -790,15 +1149,75 @@ impl KovaaksApp {
     }
 
     fn toggle_hide_scenario(&mut self, lid: &str) {
-        if self.hidden_scenarios.contains(lid) {
-            self.hidden_scenarios.remove(lid);
-        } else {
+        let sname = self
+            .all_rows
+            .iter()
+            .find(|r| r.lid == lid)
+            .map(|r| r.scenario_name.clone());
+        let hiding = !self.hidden_scenarios.contains(lid);
+        if hiding {
             self.hidden_scenarios.insert(lid.to_string());
+        } else {
+            self.hidden_scenarios.remove(lid);
         }
+        self.log_action(
+            if hiding { "hide" } else { "unhide" },
+            Some(lid.to_string()),
+            sname,
+            None,
+            None,
+            None,
+        );
         self.config.hidden_scenarios = self.hidden_scenarios.iter().cloned().collect();
         self.config.hidden_scenarios.sort();
         self.persist_config();
         self.rebuild_rows();
+    }
+
+    fn revert_last_external_reload(&mut self) {
+        let Some((prev_profile, prev_formula_src)) = self.previous_profile_state.take() else {
+            self.external_reload_banner = None;
+            return;
+        };
+        let reverted_from = self.active_profile_hash.clone();
+        if let Err(err) = save_potential_profile(&self.profile_path, &prev_profile) {
+            log::warn!("Could not restore previous potential_profile.json: {err}");
+        }
+        if let Some(src) = prev_formula_src {
+            let _ = std::fs::write(&self.formula_path, &src);
+            self.potential_formula = CompiledFormula::compile_optional(&src)
+                .ok()
+                .flatten()
+                .map(Arc::new);
+        } else if self.formula_path.exists() && self.potential_formula.is_some() {
+            let _ = std::fs::write(&self.formula_path, "");
+            self.potential_formula = None;
+        }
+        self.formula_error = None;
+        self.potential_profile = prev_profile;
+        self.external_reload_banner = None;
+        self.rebuild_rows();
+        self.status_text = format!(
+            "Reverted Potential profile to {} ({})",
+            self.potential_profile.name, self.active_profile_hash
+        );
+        self.log_action(
+            "revert_profile",
+            None,
+            None,
+            None,
+            None,
+            Some(format!("reverted from {reverted_from}")),
+        );
+        self.telemetry.append_experiment(ExperimentLedgerEntry {
+            timestamp: Self::current_unix_secs(),
+            event: "revert".to_string(),
+            profile_hash: self.active_profile_hash.clone(),
+            profile_name: self.potential_profile.name.clone(),
+            note: self.potential_profile.note.clone(),
+            has_custom_formula: self.potential_formula.is_some(),
+            detail: Some(format!("reverted from {reverted_from}")),
+        });
     }
 
     fn apply_climb_preset(&mut self, preset: ClimbPreset) {
@@ -839,9 +1258,10 @@ impl KovaaksApp {
     }
 
     fn record_recently_finished(&mut self, name: &str) {
+        let cap = self.potential_profile.autoplay.cooldown_len.max(1);
         self.autoplay_recently_finished.retain(|s| s != name);
         self.autoplay_recently_finished.push_back(name.to_string());
-        while self.autoplay_recently_finished.len() > 12 {
+        while self.autoplay_recently_finished.len() > cap {
             self.autoplay_recently_finished.pop_front();
         }
     }
@@ -860,7 +1280,12 @@ impl KovaaksApp {
             .collect()
     }
 
-    fn launch_autoplay_target(&mut self, next_name: String, status_msg: Option<String>) {
+    fn launch_autoplay_target(
+        &mut self,
+        next_name: String,
+        status_msg: Option<String>,
+        selection_mode: &str,
+    ) {
         self.autoplay_current_scenario = Some(next_name.clone());
         self.autoplay_runs_on_current = 0;
         self.autoplay_dry_runs_on_current = 0;
@@ -872,9 +1297,11 @@ impl KovaaksApp {
         {
             self.scroll_to_row_idx = Some(vis_pos);
         }
-        self.play_scenario(&next_name);
+        self.play_scenario_with_mode(&next_name, selection_mode);
         if let Some(msg) = status_msg {
+            self.last_autoplay_decision = Some(msg.clone());
             self.status_text = msg;
+            self.sync_potential_snapshot_and_live_state();
         }
     }
 
@@ -883,6 +1310,18 @@ impl KovaaksApp {
             return;
         }
         if let Some(cur) = self.autoplay_current_scenario.clone() {
+            let (lid, q_rank, pot_val) = self.lookup_row_context(&cur);
+            self.log_action(
+                "skip",
+                lid,
+                Some(cur.clone()),
+                q_rank,
+                pot_val,
+                Some(format!(
+                    "runs={} dry={}",
+                    self.autoplay_runs_on_current, self.autoplay_dry_runs_on_current
+                )),
+            );
             self.record_recently_finished(&cur);
         }
         match self.config.autoplay_mode {
@@ -896,7 +1335,7 @@ impl KovaaksApp {
                         "Autoplay: skipped to {next_name} ({} pot)",
                         format_with_commas(next_pot)
                     );
-                    self.launch_autoplay_target(next_name, Some(msg));
+                    self.launch_autoplay_target(next_name, Some(msg), "auto_top");
                 } else {
                     self.status_text = "Autoplay: no other scenario available to skip to".to_string();
                 }
@@ -930,7 +1369,8 @@ impl KovaaksApp {
             .map(|r| r.potential_breakdown.final_potential)
             .unwrap_or(0);
         let candidates = self.current_autoplay_candidates();
-        let decision = decide_smart_autoplay_step(
+        let next_rot_idx = self.autoplay_rotation_count.saturating_add(1);
+        let (decision, is_explore) = decide_smart_autoplay_step_with_policy(
             &cur,
             ev.climb_points_delta,
             self.autoplay_runs_on_current,
@@ -939,20 +1379,44 @@ impl KovaaksApp {
             current_pot_after,
             &candidates,
             &self.autoplay_recently_finished,
+            &self.potential_profile.autoplay,
+            next_rot_idx,
         );
 
         match decision {
             SmartAutoplayDecision::Stay { reason } => {
-                self.status_text = reason;
+                self.last_autoplay_decision = Some(reason.clone());
+                self.status_text = reason.clone();
                 log::info!("{}", self.status_text);
+                let (lid, q_rank, _) = self.lookup_row_context(&cur);
+                self.log_action(
+                    "stay",
+                    lid,
+                    Some(cur),
+                    q_rank,
+                    Some(current_pot_after),
+                    Some(reason),
+                );
+                self.sync_potential_snapshot_and_live_state();
             }
             SmartAutoplayDecision::RotateTo {
                 next_scenario,
                 reason,
             } => {
+                self.autoplay_rotation_count = next_rot_idx;
+                let (lid, q_rank, _) = self.lookup_row_context(&cur);
+                self.log_action(
+                    "rotate",
+                    lid,
+                    Some(cur.clone()),
+                    q_rank,
+                    Some(current_pot_after),
+                    Some(reason.clone()),
+                );
                 self.record_recently_finished(&cur);
                 log::info!("{reason}");
-                self.launch_autoplay_target(next_scenario, Some(reason));
+                let mode = if is_explore { "explore" } else { "auto_top" };
+                self.launch_autoplay_target(next_scenario, Some(reason), mode);
             }
         }
     }
@@ -1187,7 +1651,78 @@ impl KovaaksApp {
                     needs_next_rank = true;
                 }
                 WorkerEvent::PotentialProfileReloaded { profile, message } => {
-                    self.potential_profile = profile;
+                    if profile != self.potential_profile {
+                        self.previous_profile_state = Some((
+                            self.potential_profile.clone(),
+                            self.potential_formula
+                                .as_deref()
+                                .map(|f| f.source().to_string()),
+                        ));
+                        self.external_reload_banner = Some(message.clone());
+                        self.potential_profile = profile;
+                        let changed = self.recompute_profile_hash();
+                        if changed {
+                            self.record_active_profile_snapshot();
+                        }
+                        self.telemetry.append_experiment(ExperimentLedgerEntry {
+                            timestamp: Self::current_unix_secs(),
+                            event: "profile_reload".to_string(),
+                            profile_hash: self.active_profile_hash.clone(),
+                            profile_name: self.potential_profile.name.clone(),
+                            note: self.potential_profile.note.clone(),
+                            has_custom_formula: self.potential_formula.is_some(),
+                            detail: Some(message.clone()),
+                        });
+                        self.log_action(
+                            "profile_reload",
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(message.clone()),
+                        );
+                    }
+                    self.status_text = message;
+                    needs_rebuild = true;
+                }
+                WorkerEvent::PotentialFormulaReloaded {
+                    formula,
+                    message,
+                    error,
+                } => {
+                    self.formula_error = error.clone();
+                    if error.is_none() {
+                        self.previous_profile_state = Some((
+                            self.potential_profile.clone(),
+                            self.potential_formula
+                                .as_deref()
+                                .map(|f| f.source().to_string()),
+                        ));
+                        self.potential_formula = formula;
+                        self.external_reload_banner = Some(message.clone());
+                        if self.recompute_profile_hash() {
+                            self.record_active_profile_snapshot();
+                        }
+                        self.telemetry.append_experiment(ExperimentLedgerEntry {
+                            timestamp: Self::current_unix_secs(),
+                            event: "formula_reload".to_string(),
+                            profile_hash: self.active_profile_hash.clone(),
+                            profile_name: self.potential_profile.name.clone(),
+                            note: self.potential_profile.note.clone(),
+                            has_custom_formula: self.potential_formula.is_some(),
+                            detail: Some(message.clone()),
+                        });
+                        needs_rebuild = true;
+                    } else {
+                        self.sync_potential_snapshot_and_live_state();
+                    }
+                    self.status_text = message;
+                }
+                WorkerEvent::PotentialRulesReloaded { rules, message } => {
+                    self.potential_rules = rules;
+                    if self.recompute_profile_hash() {
+                        self.record_active_profile_snapshot();
+                    }
                     self.status_text = message;
                     needs_rebuild = true;
                 }
@@ -1969,7 +2504,46 @@ impl KovaaksApp {
         let autoplay_active = self.autoplay_active;
         let autoplay_mode = self.config.autoplay_mode;
         let dry_runs = self.autoplay_dry_runs_on_current;
-        let max_dry = self.config.autoplay_max_dry_runs;
+        let max_dry = self.effective_max_dry_runs();
+        let mut revert_clicked = false;
+        let mut dismiss_banner = false;
+
+        if let Some(banner_msg) = self.external_reload_banner.clone() {
+            Frame::new()
+                .fill(theme::INPUT_BG)
+                .stroke(Stroke::new(1.0_f32, theme::LOG_TEXT))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_min_width((avail_w - 18.0).max(120.0));
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold_text("Live Reload:", 11.0, theme::LOG_TEXT));
+                        ui.label(
+                            RichText::new(&banner_msg)
+                                .color(theme::TEXT_PRIMARY)
+                                .size(11.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::secondary_button(ui, "Dismiss", true).clicked() {
+                                dismiss_banner = true;
+                            }
+                            if self.previous_profile_state.is_some()
+                                && theme::secondary_button(ui, "Revert", true)
+                                    .on_hover_text("Restore the previous Potential profile/formula")
+                                    .clicked()
+                            {
+                                revert_clicked = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if revert_clicked {
+            self.revert_last_external_reload();
+        } else if dismiss_banner {
+            self.external_reload_banner = None;
+        }
 
         Frame::new()
             .fill(theme::INPUT_BG)
@@ -3728,6 +4302,9 @@ impl KovaaksApp {
                                             );
                                         }
                                         let dur_str = match bd.duration_secs {
+                                            Some(d) if bd.duration_inferred => {
+                                                format!("~{d:.0}s name (x{:.2}/m)", bd.duration_factor)
+                                            }
                                             Some(d) => format!("{d:.0}s (x{:.2}/m)", bd.duration_factor),
                                             None => "Unknown (60s est)".to_string(),
                                         };
@@ -3741,6 +4318,62 @@ impl KovaaksApp {
                                                 theme::TEXT_SECONDARY
                                             },
                                         );
+                                        if let Some(age) = bd.pb_age_days
+                                            && age >= 14.0
+                                        {
+                                            inspector_kv(
+                                                ui,
+                                                "PB Age",
+                                                &format!("{age:.0}d (x{:.2})", bd.pb_age_factor),
+                                                if bd.pb_age_factor > 1.02 {
+                                                    theme::AUTOPLAY_GREEN
+                                                } else {
+                                                    theme::TEXT_SECONDARY
+                                                },
+                                            );
+                                        }
+                                        if let Some(prob) = bd.empirical_pb_prob {
+                                            let z_txt = bd
+                                                .pb_zscore
+                                                .map(|z| format!(" (z={z:+.2})"))
+                                                .unwrap_or_default();
+                                            inspector_kv(
+                                                ui,
+                                                "Score PB Odds",
+                                                &format!("{:.0}%{z_txt}", prob * 100.0),
+                                                if prob >= 0.25 {
+                                                    theme::AUTOPLAY_GREEN
+                                                } else {
+                                                    theme::TEXT_PRIMARY
+                                                },
+                                            );
+                                        }
+                                        if bd.popularity_factor > 1.005 {
+                                            inspector_kv(
+                                                ui,
+                                                "Pop Growth",
+                                                &format!("x{:.2}", bd.popularity_factor),
+                                                theme::AUTOPLAY_GREEN,
+                                            );
+                                        }
+                                        if let Some(ar) = bd.abort_rate
+                                            && bd.abort_factor < 0.995
+                                        {
+                                            inspector_kv(
+                                                ui,
+                                                "Abort Friction",
+                                                &format!("{:.0}% (x{:.2})", ar * 100.0, bd.abort_factor),
+                                                theme::ORANGE,
+                                            );
+                                        }
+                                        if bd.used_custom_formula {
+                                            inspector_kv(
+                                                ui,
+                                                "Formula Script",
+                                                "potential_formula.expr",
+                                                theme::LOG_TEXT,
+                                            );
+                                        }
                                         if let Some(ratio) = bd.readiness_ratio {
                                             let r_color = if bd.readiness_factor > 1.02 {
                                                 theme::AUTOPLAY_GREEN
@@ -4306,6 +4939,7 @@ impl eframe::App for KovaaksApp {
         self.shutdown.store(true, Ordering::Relaxed);
         self.fetch_cancel.store(true, Ordering::Relaxed);
         self.watcher_stop.store(true, Ordering::Relaxed);
+        self.telemetry.shutdown();
         if self.pending_width_save_at.is_some() {
             self.pending_width_save_at = None;
             self.persist_config();
@@ -4329,13 +4963,26 @@ mod tests {
         };
         let shared_auth = Arc::new(Mutex::new(SharedAuth::default()));
 
+        let telemetry = TelemetryWorker::spawn(db.clone(), data_dir.to_path_buf());
+        let profile = PotentialProfile::default();
+        let active_profile_hash = profile.content_hash(None, None);
+
         KovaaksApp {
             db,
             config,
             config_path: data_dir.join("config.json"),
             profile_path: data_dir.join(POTENTIAL_PROFILE_FILENAME),
-            potential_profile: PotentialProfile::default(),
+            formula_path: data_dir.join(POTENTIAL_FORMULA_FILENAME),
+            potential_profile: profile,
+            potential_formula: None,
+            formula_error: None,
+            potential_rules: PotentialRules::default(),
+            active_profile_hash,
+            previous_profile_state: None,
+            external_reload_banner: None,
             potential_snapshot: Arc::new(RwLock::new(HashMap::new())),
+            launch_tracker: Arc::new(RwLock::new(None)),
+            telemetry,
             hidden_scenarios: HashSet::new(),
             password: String::new(),
             jwt_token: None,
@@ -4365,6 +5012,8 @@ mod tests {
             autoplay_runs_on_current: 0,
             autoplay_dry_runs_on_current: 0,
             autoplay_recently_finished: VecDeque::new(),
+            autoplay_rotation_count: 0,
+            last_autoplay_decision: None,
             next_rank_display: String::new(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),
@@ -4408,6 +5057,7 @@ mod tests {
             aim_type: Some("Clicking".to_string()),
             popularity_trend: 0.0,
             new_entries_24h: 0,
+            plays: 0,
         }
     }
 
@@ -4573,5 +5223,73 @@ mod tests {
                 });
             });
         }
+        app.telemetry.shutdown();
+    }
+
+    #[test]
+    fn external_reload_shows_revert_banner_and_restores_previous_profile_and_formula() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.scenarios = vec![
+            make_scenario("1", "VT voxTS Novice S5", 8_300),
+            make_scenario("2", "beanTS", 100_000),
+        ];
+        app.scores.insert("2".to_string(), make_score(9_500, "133.95"));
+        app.rebuild_rows();
+        let orig_profile = app.potential_profile.clone();
+        let orig_hash = app.active_profile_hash.clone();
+
+        // Simulate an agent hot-reloading a modified profile with a note.
+        let mut agent_prof = PotentialProfile {
+            name: "Agent Exp 1".to_string(),
+            note: Some("Boost PB age weight".to_string()),
+            pb_age_weight: 0.45,
+            ..PotentialProfile::default()
+        };
+        agent_prof = agent_prof.sanitized();
+        app.notifier.send(WorkerEvent::PotentialProfileReloaded {
+            profile: agent_prof.clone(),
+            message: "Reloaded Agent Exp 1 — Boost PB age weight".to_string(),
+        });
+        let events = app.rx.drain();
+        let rebuilds = app.drain_worker_events(events);
+        assert_eq!(rebuilds, 1);
+        assert_eq!(app.potential_profile.name, "Agent Exp 1");
+        assert!(app.external_reload_banner.is_some());
+        assert_ne!(app.active_profile_hash, orig_hash);
+
+        // Render headlessly with the revert toast banner active.
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1000.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                app.render_session_assistant_bar(ui);
+            });
+        });
+
+        // Clicking Revert restores previous profile, clears banner, and persists to TempDir.
+        app.revert_last_external_reload();
+        assert_eq!(app.potential_profile, orig_profile);
+        assert!(app.external_reload_banner.is_none());
+        assert_eq!(app.active_profile_hash, orig_hash);
+        let disk_prof = load_potential_profile(&app.profile_path).unwrap();
+        assert_eq!(disk_prof, orig_profile);
+
+        // Clean shutdown flushes live_state.json + experiments.jsonl into TempDir.
+        app.telemetry.shutdown();
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(dir.path().join(crate::worker::LIVE_STATE_FILENAME).exists());
+        assert!(
+            dir.path()
+                .join(crate::worker::EXPERIMENTS_LEDGER_FILENAME)
+                .exists()
+        );
     }
 }
