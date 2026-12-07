@@ -37,7 +37,8 @@ use crate::worker::{
     AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
     LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, SharedAuth,
     SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver, UiNotifier,
-    WorkerEvent, spawn_fetch_all, spawn_forget_credentials, spawn_live_config_watcher,
+    WorkerEvent, record_launch_context, spawn_fetch_all, spawn_forget_credentials,
+    spawn_live_config_watcher,
     spawn_load_scenario_history, spawn_next_rank_lookup, spawn_reload_data,
     spawn_save_credentials_and_settings, spawn_startup_load, spawn_stats_watcher,
     spawn_zombie_check,
@@ -591,7 +592,7 @@ impl KovaaksApp {
             (!potential_rules.is_empty()).then_some(&potential_rules),
         );
         let potential_snapshot: SharedPotentialSnapshot = Arc::new(RwLock::new(HashMap::new()));
-        let launch_tracker: SharedLaunchTracker = Arc::new(RwLock::new(None));
+        let launch_tracker: SharedLaunchTracker = Arc::new(RwLock::new(HashMap::new()));
         let telemetry = TelemetryWorker::spawn(db.clone(), data_dir.clone());
         let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -1078,17 +1079,18 @@ impl KovaaksApp {
             return;
         }
 
-        if let Ok(mut guard) = self.launch_tracker.write() {
-            *guard = Some(LaunchContext {
+        record_launch_context(
+            &self.launch_tracker,
+            LaunchContext {
                 scenario_name: name.to_string(),
                 launched_at_unix: Self::current_unix_secs(),
                 selection_mode: selection_mode.to_string(),
-            });
-        }
+            },
+        );
 
         let (lid, q_rank, pot_val) = self.lookup_row_context(name);
         let action_name = match selection_mode {
-            "auto_top" => "launch_auto",
+            "auto_top" | "auto_every" => "launch_auto",
             "explore" => "launch_explore",
             _ => "launch_manual",
         };
@@ -1509,7 +1511,7 @@ impl KovaaksApp {
         {
             self.scroll_to_row_idx = Some(vis_pos);
         }
-        self.play_scenario(&next_name);
+        self.play_scenario_with_mode(&next_name, "auto_every");
     }
 
     fn visible_column_indices(&self) -> Vec<usize> {
@@ -5000,7 +5002,7 @@ mod tests {
             previous_profile_state: None,
             external_reload_banner: None,
             potential_snapshot: Arc::new(RwLock::new(HashMap::new())),
-            launch_tracker: Arc::new(RwLock::new(None)),
+            launch_tracker: Arc::new(RwLock::new(HashMap::new())),
             telemetry,
             hidden_scenarios: HashSet::new(),
             password: String::new(),

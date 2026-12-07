@@ -3882,3 +3882,55 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
     );
     assert!(base_rep.loo.r2_logit > 0.50, "strict LOO R^2 should be strong, got {}", base_rep.loo.r2_logit);
 }
+
+#[test]
+fn test_launch_tracker_preserves_every_run_overhead_and_selection_mode() {
+    use kovaaks_tracker::worker::{
+        LaunchContext, SharedLaunchTracker, record_launch_context, resolve_and_advance_launch,
+    };
+    use std::sync::{Arc, RwLock};
+
+    let tracker: SharedLaunchTracker = Arc::new(RwLock::new(HashMap::new()));
+    // 1. Autoplay launches Map A at t = 1000.
+    record_launch_context(
+        &tracker,
+        LaunchContext {
+            scenario_name: "Map A".to_string(),
+            launched_at_unix: 1_000,
+            selection_mode: "auto_every".to_string(),
+        },
+    );
+
+    // 2. Map A finishes at t = 1078 (60s run + 18s launch overhead).
+    //    Snapshot taken before `LocalScoreDetected`, then EveryRun immediately launches Map B at t = 1078.
+    let snap = tracker.read().unwrap().clone();
+    record_launch_context(
+        &tracker,
+        LaunchContext {
+            scenario_name: "Map B".to_string(),
+            launched_at_unix: 1_078,
+            selection_mode: "auto_every".to_string(),
+        },
+    );
+
+    // 3. Map A's background API sync finishes 2s later: must still resolve Map A's 18s overhead
+    //    and `auto_every` selection mode without being clobbered by Map B!
+    let (ovh_a, mode_a) =
+        resolve_and_advance_launch(&tracker, &snap, "Map A", 1_078, Some(60.0));
+    assert_eq!(ovh_a, Some(18.0));
+    assert_eq!(mode_a.as_deref(), Some("auto_every"));
+
+    // 4. Map B finishes 72s later (60s run + 12s overhead): its entry is intact!
+    let snap_b = tracker.read().unwrap().clone();
+    let (ovh_b, mode_b) =
+        resolve_and_advance_launch(&tracker, &snap_b, "Map B", 1_150, Some(60.0));
+    assert_eq!(ovh_b, Some(12.0));
+    assert_eq!(mode_b.as_deref(), Some("auto_every"));
+
+    // 5. Back-to-back replay on Map B advances timestamp to 1150 and marks `auto_stay`!
+    let snap_b2 = tracker.read().unwrap().clone();
+    let (ovh_b2, mode_b2) =
+        resolve_and_advance_launch(&tracker, &snap_b2, "Map B", 1_214, Some(60.0));
+    assert_eq!(ovh_b2, Some(4.0));
+    assert_eq!(mode_b2.as_deref(), Some("auto_stay"));
+}

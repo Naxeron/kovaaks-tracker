@@ -58,8 +58,9 @@ pub struct PrePlaySnapshot {
 /// Shared O(1) snapshot of pre-play breakdowns & queue rank per `lid`.
 pub type SharedPotentialSnapshot = Arc<RwLock<HashMap<String, PrePlaySnapshot>>>;
 
-/// Tracks the most recently launched scenario & timestamp so `local_run` telemetry
-/// captures wall-clock overhead (launch/load/restarts) and selection mode.
+/// Tracks recently launched scenarios & timestamps keyed by scenario name so `local_run`
+/// telemetry captures wall-clock overhead (launch/load/restarts) and selection mode even when
+/// `EveryRun` Autoplay or the user launches the next scenario before the previous run finishes syncing.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchContext {
     pub scenario_name: String,
@@ -67,7 +68,69 @@ pub struct LaunchContext {
     pub selection_mode: String,
 }
 
-pub type SharedLaunchTracker = Arc<RwLock<Option<LaunchContext>>>;
+pub type SharedLaunchTracker = Arc<RwLock<HashMap<String, LaunchContext>>>;
+
+const MAX_TRACKED_LAUNCHES: usize = 32;
+
+/// Record a scenario launch in `tracker`, keeping the map bounded to `MAX_TRACKED_LAUNCHES`.
+pub fn record_launch_context(tracker: &SharedLaunchTracker, ctx: LaunchContext) {
+    if let Ok(mut guard) = tracker.write() {
+        guard.insert(ctx.scenario_name.clone(), ctx);
+        while guard.len() > MAX_TRACKED_LAUNCHES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.launched_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Resolve `(overhead_secs, selection_mode)` for a completed run from a pre-notification launch
+/// snapshot, and advance the scenario's stored timestamp for back-to-back runs on the same map.
+pub fn resolve_and_advance_launch(
+    tracker: &SharedLaunchTracker,
+    launch_snap: &HashMap<String, LaunchContext>,
+    scenario_name: &str,
+    detected_unix: i64,
+    run_duration_secs: Option<f64>,
+) -> (Option<f64>, Option<String>) {
+    let matched = launch_snap.get(scenario_name);
+    let overhead_secs = matched.and_then(|l| {
+        let wall = (detected_unix - l.launched_at_unix) as f64;
+        if (1.0..=1800.0).contains(&wall) {
+            let run_d = run_duration_secs.unwrap_or(60.0);
+            Some((wall - run_d).max(0.0))
+        } else {
+            None
+        }
+    });
+    let selection_mode = matched
+        .map(|l| l.selection_mode.clone())
+        .or_else(|| Some("external".to_string()));
+
+    // Advance launch timestamp for back-to-back runs on the same map without clobbering
+    // a newer explicit re-launch or another scenario launched concurrently (e.g. EveryRun mode).
+    if let Some(prev) = matched
+        && let Ok(mut guard) = tracker.write()
+        && let Some(cur) = guard.get_mut(scenario_name)
+        && cur.launched_at_unix == prev.launched_at_unix
+    {
+        cur.launched_at_unix = detected_unix;
+        if matches!(
+            cur.selection_mode.as_str(),
+            "auto_top" | "auto_every" | "explore"
+        ) {
+            cur.selection_mode = "auto_stay".to_string();
+        }
+    }
+
+    (overhead_secs, selection_mode)
+}
 
 /// Compact representation of a top-ranked row exported in `data/live_state.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2587,6 +2650,12 @@ fn spawn_handle_new_stats_files(
                 return;
             }
             let detected_unix = now_unix_secs_i64();
+            // Snapshot launch contexts BEFORE notifying GUI (`LocalScoreDetected`), because
+            // `EveryRun` Autoplay immediately launches the next scenario upon receiving that event.
+            let launch_snap: HashMap<String, LaunchContext> = launch_tracker
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             // 1. Latency-critical autoplay notification directly from filenames (zero file I/O).
             let mut snames = HashSet::new();
             for fname in &new_files {
@@ -2699,9 +2768,6 @@ fn spawn_handle_new_stats_files(
                 })
                 .unwrap_or_default();
 
-            let launch_snap: Option<LaunchContext> =
-                launch_tracker.read().ok().and_then(|g| g.clone());
-
             let (scenarios, scores) = db
                 .load_filtered_scenarios_and_scores(min_entries)
                 .unwrap_or_default();
@@ -2798,34 +2864,13 @@ fn spawn_handle_new_stats_files(
                                     .summarize_recent_burst(&sname, &burst_since)
                                     .unwrap_or((1, None));
                                 let pre = pre_play_map.get(&lid);
-                                let matched_launch = launch_snap
-                                    .as_ref()
-                                    .filter(|l| l.scenario_name == sname);
-                                let overhead_secs = matched_launch.and_then(|l| {
-                                    let wall = (detected_unix - l.launched_at_unix) as f64;
-                                    if (1.0..=1800.0).contains(&wall) {
-                                        let run_d = target.run_duration_secs.unwrap_or(60.0);
-                                        Some((wall - run_d).max(0.0))
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let selection_mode = matched_launch
-                                    .map(|l| l.selection_mode.clone())
-                                    .or_else(|| Some("external".to_string()));
-                                // Advance launch timestamp for back-to-back runs on the same map.
-                                if matched_launch.is_some()
-                                    && let Ok(mut guard) = launch_tracker.write()
-                                    && let Some(ref mut cur) = *guard
-                                    && cur.scenario_name == sname
-                                {
-                                    cur.launched_at_unix = detected_unix;
-                                    if cur.selection_mode == "auto_top"
-                                        || cur.selection_mode == "explore"
-                                    {
-                                        cur.selection_mode = "auto_stay".to_string();
-                                    }
-                                }
+                                let (overhead_secs, selection_mode) = resolve_and_advance_launch(
+                                    &launch_tracker,
+                                    &launch_snap,
+                                    &sname,
+                                    detected_unix,
+                                    target.run_duration_secs,
+                                );
 
                                 let mut ctx_map = HashMap::with_capacity(1);
                                 ctx_map.insert(
