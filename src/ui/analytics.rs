@@ -34,7 +34,11 @@ pub struct AnalyticsActions {
     pub select_scenario: Option<String>,
     pub play_scenario: Option<String>,
     pub jump_to_table: Option<String>,
+    pub calibrate_profile: bool,
 }
+
+/// Rolling inactivity timeout (45 min) separating distinct playing sessions.
+pub const SESSION_INACTIVITY_GAP_SECS: i64 = 45 * 60;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CalibrationMetrics {
@@ -43,6 +47,11 @@ pub struct CalibrationMetrics {
     pub session_clean_runs_24h: u32,
     pub session_duration_secs_24h: f64,
     pub pts_per_hour_24h: Option<f64>,
+    pub active_session_climb: i64,
+    pub active_session_runs: usize,
+    pub active_session_hits: usize,
+    pub active_session_span_secs: i64,
+    pub active_session_pts_per_hour: Option<f64>,
     pub total_logged_events: usize,
     pub total_climb_pts: i64,
     pub played_attempts: usize,
@@ -111,6 +120,39 @@ pub fn compute_calibration_metrics(
     }
     if pos_pred_sum > 0.0 {
         m.positive_realization_pct = Some(pos_act_sum / pos_pred_sum * 100.0);
+    }
+
+    // Active rolling session: contiguous newest-first local_run events within 45 min of now / each other.
+    let mut session_newest: Option<i64> = None;
+    let mut session_oldest: Option<i64> = None;
+    let mut prev_ts: Option<i64> = None;
+    for ev in &snapshot.local_run_events {
+        let ts = ev.recorded_at;
+        if let Some(prev) = prev_ts {
+            if (prev - ts) > SESSION_INACTIVITY_GAP_SECS || ts > prev + 300 {
+                break;
+            }
+        } else if (now_unix - ts) > SESSION_INACTIVITY_GAP_SECS || (ts - now_unix) > 300 {
+            break;
+        }
+        session_newest.get_or_insert(ts);
+        session_oldest = Some(ts);
+        prev_ts = Some(ts);
+        m.active_session_climb += ev.climb_points_delta;
+        m.active_session_runs += 1;
+        if ev.climb_points_delta > 0 {
+            m.active_session_hits += 1;
+        }
+    }
+    if let (Some(newest), Some(oldest)) = (session_newest, session_oldest)
+        && m.active_session_runs > 0
+    {
+        let span = ((newest - oldest).max(0) + 60).max((m.active_session_runs as i64) * 45);
+        m.active_session_span_secs = span;
+        if m.active_session_runs >= 2 && span >= 60 {
+            m.active_session_pts_per_hour =
+                Some(m.active_session_climb as f64 / (span as f64 / 3600.0));
+        }
     }
     m
 }
@@ -865,9 +907,20 @@ fn render_calibration_card(
                     theme::TEXT_PRIMARY,
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_cal = metrics.total_logged_events >= 10;
+                    let cal_btn = theme::secondary_button(ui, "Calibrate", can_cal).on_hover_text(
+                        if can_cal {
+                            "Auto-fit unplayed & played capture rates from your logged runs"
+                        } else {
+                            "Log at least 10 local runs to auto-calibrate Potential"
+                        },
+                    );
+                    if cal_btn.clicked() {
+                        actions.calibrate_profile = true;
+                    }
                     let note = match metrics.positive_realization_pct {
-                        Some(r) => format!("Avg gain = {r:.0}% of predicted"),
-                        None => "Diagonal = 100% calibration".to_string(),
+                        Some(r) => format!("Avg gain = {r:.0}% of pred"),
+                        None => "Diagonal = 100%".to_string(),
                     };
                     ui.label(RichText::new(note).color(theme::TEXT_SECONDARY).size(10.8));
                 });

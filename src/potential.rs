@@ -12,14 +12,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::db::{FriendScore, ScenarioRecord, ScoreRecord};
+use crate::db::{FriendScore, ScenarioRecord, ScoreEventRecord, ScoreRecord};
 use crate::scoring::{calculate_rank_percentile, clean_aim_type};
 use crate::stats::LocalScenarioStats;
 
 pub const POTENTIAL_PROFILE_FILENAME: &str = "potential_profile.json";
 
 fn default_profile_name() -> String {
-    "Global Rank Climb".to_string()
+    "Balanced Climb".to_string()
 }
 fn default_one() -> f64 {
     1.0
@@ -62,6 +62,91 @@ fn default_readiness_weight() -> f64 {
 }
 fn default_trend_weight() -> f64 {
     0.10
+}
+fn default_unplayed_capture_rate() -> f64 {
+    0.75
+}
+fn default_capture_logit_center() -> f64 {
+    1.55
+}
+
+/// Built-in 1-click climbing presets for `PotentialProfile`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClimbPreset {
+    Balanced,
+    MaxVelocity,
+    PbPush,
+}
+
+impl ClimbPreset {
+    pub const ALL: [ClimbPreset; 3] = [
+        ClimbPreset::Balanced,
+        ClimbPreset::MaxVelocity,
+        ClimbPreset::PbPush,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClimbPreset::Balanced => "Balanced",
+            ClimbPreset::MaxVelocity => "Velocity",
+            ClimbPreset::PbPush => "PB Push",
+        }
+    }
+
+    pub fn profile_name(self) -> &'static str {
+        match self {
+            ClimbPreset::Balanced => "Balanced Climb",
+            ClimbPreset::MaxVelocity => "Max Velocity",
+            ClimbPreset::PbPush => "PB Push",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ClimbPreset::Balanced => {
+                "Expected pts/min with single-run capture odds and 3-run plateau rotation"
+            }
+            ClimbPreset::MaxVelocity => {
+                "Favor 1-run unplayed wins and fast 2-run rotation for maximum pts/hr"
+            }
+            ClimbPreset::PbPush => {
+                "Focus on high-headroom played scenarios, tie walls, and friend snipes"
+            }
+        }
+    }
+
+    pub fn to_profile(self) -> PotentialProfile {
+        match self {
+            ClimbPreset::Balanced => PotentialProfile::default(),
+            ClimbPreset::MaxVelocity => PotentialProfile {
+                name: self.profile_name().to_string(),
+                unplayed_multiplier: 1.35,
+                played_capture_weight: 1.0,
+                unplayed_capture_rate: 0.80,
+                capture_logit_center: 1.90,
+                tie_wall_weight: 0.80,
+                leverage_weight: 0.30,
+                plateau_start_runs: 2,
+                plateau_decay_runs: 4.0,
+                plateau_max_penalty: 0.75,
+                ..PotentialProfile::default()
+            },
+            ClimbPreset::PbPush => PotentialProfile {
+                name: self.profile_name().to_string(),
+                friend_anchor_weight: 1.25,
+                unplayed_multiplier: 0.65,
+                played_capture_weight: 0.35,
+                unplayed_capture_rate: 0.75,
+                capture_logit_center: 1.30,
+                tie_wall_weight: 1.0,
+                leverage_weight: 0.40,
+                plateau_start_runs: 5,
+                plateau_decay_runs: 10.0,
+                plateau_max_penalty: 0.50,
+                ..PotentialProfile::default()
+            },
+        }
+    }
 }
 
 /// Live-editable configuration for the Potential v2 formula (`data/potential_profile.json`).
@@ -141,6 +226,18 @@ pub struct PotentialProfile {
     /// Guard against treating unsynced `user_played_lids` entries as unplayed jackpots.
     #[serde(default = "default_true")]
     pub guard_unsynced_played: bool,
+
+    /// Weight (0.0..=1.0) of single-run `E[pts/run]` capture probability vs raw target gap.
+    #[serde(default = "default_one")]
+    pub played_capture_weight: f64,
+
+    /// Expected first-run capture fraction on unplayed scenarios (default 0.75).
+    #[serde(default = "default_unplayed_capture_rate")]
+    pub unplayed_capture_rate: f64,
+
+    /// Logit gap `dL = expected_logit - current_logit` at the midpoint of played capture odds.
+    #[serde(default = "default_capture_logit_center")]
+    pub capture_logit_center: f64,
 }
 
 impl Default for PotentialProfile {
@@ -165,6 +262,9 @@ impl Default for PotentialProfile {
             readiness_weight: default_readiness_weight(),
             trend_weight: default_trend_weight(),
             guard_unsynced_played: default_true(),
+            played_capture_weight: default_one(),
+            unplayed_capture_rate: default_unplayed_capture_rate(),
+            capture_logit_center: default_capture_logit_center(),
         }
     }
 }
@@ -191,8 +291,170 @@ impl PotentialProfile {
         self.plateau_max_penalty = clean_clamp(self.plateau_max_penalty, 0.0, 0.85, 0.65);
         self.readiness_weight = clean_clamp(self.readiness_weight, 0.0, 0.5, 0.15);
         self.trend_weight = clean_clamp(self.trend_weight, 0.0, 0.3, 0.10);
+        self.played_capture_weight = clean_clamp(self.played_capture_weight, 0.0, 1.0, 1.0);
+        self.unplayed_capture_rate = clean_clamp(self.unplayed_capture_rate, 0.25, 1.25, 0.75);
+        self.capture_logit_center = clean_clamp(self.capture_logit_center, 0.40, 2.80, 1.55);
         self
     }
+
+    /// Return the matching built-in preset if this profile corresponds to one.
+    pub fn matching_preset(&self) -> Option<ClimbPreset> {
+        for preset in ClimbPreset::ALL {
+            let p = preset.to_profile();
+            let same_params = (self.unplayed_multiplier - p.unplayed_multiplier).abs() < 1e-6
+                && (self.played_capture_weight - p.played_capture_weight).abs() < 1e-6
+                && (self.unplayed_capture_rate - p.unplayed_capture_rate).abs() < 1e-6
+                && (self.capture_logit_center - p.capture_logit_center).abs() < 1e-6
+                && self.plateau_start_runs == p.plateau_start_runs
+                && (self.plateau_decay_runs - p.plateau_decay_runs).abs() < 1e-6
+                && (self.plateau_max_penalty - p.plateau_max_penalty).abs() < 1e-6
+                && (self.friend_anchor_weight - p.friend_anchor_weight).abs() < 1e-6;
+            if same_params {
+                return Some(preset);
+            }
+        }
+        None
+    }
+}
+
+/// Result of Bayesian empirical calibration against logged `local_run` `score_events`.
+#[derive(Debug, Clone)]
+pub struct CalibrationResult {
+    pub profile: PotentialProfile,
+    pub total_runs: usize,
+    pub unplayed_runs: usize,
+    pub played_runs: usize,
+    pub old_mae: f64,
+    pub new_mae: f64,
+}
+
+/// Expected fraction of a played scenario's target gap captured on a single clean run.
+pub fn played_capture_probability(logit_gap: f64, center: f64) -> f64 {
+    0.10 + 0.65 * sigmoid((logit_gap - center) / 0.45)
+}
+
+/// Fit `unplayed_capture_rate` and `capture_logit_center` directly from logged `local_run`
+/// `score_events` with Bayesian shrinkage toward the prior defaults so small sample sizes stay stable.
+pub fn calibrate_profile_from_events(
+    base: &PotentialProfile,
+    events: &[ScoreEventRecord],
+) -> Result<CalibrationResult, String> {
+    let mut unpl_gap = 0.0f64;
+    let mut unpl_gain = 0.0f64;
+    let mut unplayed_runs = 0usize;
+    let mut played_obs: Vec<(f64, f64, f64)> = Vec::new(); // (raw_gap, dL, gain)
+    let mut old_ae_sum = 0.0f64;
+    let mut valid_rows: Vec<(bool, f64, f64, f64)> = Vec::new(); // (is_unpl, raw_gap, dL, gain)
+
+    for ev in events {
+        if ev.trigger != "local_run" || ev.entries_after <= 0 {
+            continue;
+        }
+        let (Some(pred_before), Some(exp_pct)) = (ev.potential_before, ev.expected_pct_before)
+        else {
+            continue;
+        };
+        if !exp_pct.is_finite() || exp_pct <= 0.0 || exp_pct >= 100.0 {
+            continue;
+        }
+        let ent = ev.entries_after as f64;
+        let target_rank = (ent * ((100.0 - exp_pct) / 100.0) - 1e-9).ceil().max(1.0);
+        let gain = ev.climb_points_delta.max(0) as f64;
+
+        if let Some(rb) = ev.rank_before {
+            if rb < 1 || rb > ev.entries_after {
+                continue;
+            }
+            let Some(cur_pct) = calculate_rank_percentile(rb, ev.entries_after) else {
+                continue;
+            };
+            let dl = logit(exp_pct / 100.0) - logit(cur_pct / 100.0);
+            let raw_gap = (rb as f64 - target_rank).max(1.0);
+            played_obs.push((raw_gap, dl, gain));
+            valid_rows.push((false, raw_gap, dl, gain));
+        } else {
+            let raw_gap = ((ent + 1.0) - target_rank).max(1.0);
+            unpl_gap += raw_gap;
+            unpl_gain += gain;
+            unplayed_runs += 1;
+            valid_rows.push((true, raw_gap, 0.0, gain));
+        }
+        old_ae_sum += (gain - pred_before.max(0) as f64).abs();
+    }
+
+    let total_runs = valid_rows.len();
+    if total_runs < 10 {
+        return Err(format!(
+            "Need at least 10 logged runs to calibrate (currently {total_runs}). Keep playing!"
+        ));
+    }
+
+    // 1. Bayesian-shrunk unplayed capture rate (prior 0.75 with pseudo-count 5 runs).
+    let cal_unpl = if unplayed_runs > 0 && unpl_gap > 0.0 {
+        let emp = (unpl_gain / unpl_gap).clamp(0.25, 1.15);
+        let n = unplayed_runs as f64;
+        ((n * emp + 5.0 * default_unplayed_capture_rate()) / (n + 5.0)).clamp(0.35, 1.05)
+    } else {
+        base.unplayed_capture_rate
+    };
+
+    // 2. Regularized grid-search for `capture_logit_center` on played runs (prior 1.55).
+    let played_runs = played_obs.len();
+    let cal_center = if played_runs >= 4 {
+        let avg_g2 = played_obs.iter().map(|(g, _, _)| g * g).sum::<f64>() / played_runs as f64;
+        let reg_scale = (5.0 / (played_runs as f64 + 5.0)) * avg_g2 * 0.04;
+        let mut best_c = default_capture_logit_center();
+        let mut best_loss = f64::INFINITY;
+        for step in 0..=40 {
+            let c = 0.60 + step as f64 * 0.05; // 0.60 ..= 2.60
+            let mse = played_obs
+                .iter()
+                .map(|&(gap, dl, gain)| {
+                    let pred = gap * played_capture_probability(dl, c);
+                    let err = pred - gain;
+                    err * err
+                })
+                .sum::<f64>()
+                / played_runs as f64;
+            let reg = reg_scale * (c - default_capture_logit_center()).powi(2);
+            let loss = mse + reg;
+            if loss < best_loss {
+                best_loss = loss;
+                best_c = c;
+            }
+        }
+        (best_c * 100.0).round() / 100.0
+    } else {
+        base.capture_logit_center
+    };
+
+    let new_ae_sum: f64 = valid_rows
+        .iter()
+        .map(|&(is_unpl, raw_gap, dl, gain)| {
+            let pred = if is_unpl {
+                raw_gap * cal_unpl
+            } else {
+                raw_gap * played_capture_probability(dl, cal_center)
+            };
+            (gain - pred).abs()
+        })
+        .sum();
+
+    let mut calibrated = base.clone();
+    calibrated.name = "Calibrated Climb".to_string();
+    calibrated.played_capture_weight = 1.0;
+    calibrated.unplayed_capture_rate = (cal_unpl * 1000.0).round() / 1000.0;
+    calibrated.capture_logit_center = cal_center;
+    calibrated = calibrated.sanitized();
+
+    Ok(CalibrationResult {
+        profile: calibrated,
+        total_runs,
+        unplayed_runs,
+        played_runs,
+        old_mae: old_ae_sum / total_runs as f64,
+        new_mae: new_ae_sum / total_runs as f64,
+    })
 }
 
 fn clean_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
@@ -297,6 +559,8 @@ pub struct PotentialBreakdown {
     pub target_rank: i64,
     pub base_gain_pts: i64,
     pub used_stretch_floor: bool,
+    pub logit_gap: Option<f64>,
+    pub capture_factor: f64,
     pub tie_wall_ranks: i64,
     pub tie_wall_bonus: i64,
     pub leverage_pts_per_1pct: Option<f64>,
@@ -324,6 +588,9 @@ impl PotentialBreakdown {
             "Target {:.1}% (#{})",
             self.expected_pct, self.target_rank
         ));
+        if self.capture_factor < 0.95 {
+            parts.push(format!("Capture {:.0}%", self.capture_factor * 100.0));
+        }
         if self.friend_anchor_count > 0 {
             parts.push(format!("{} friends", self.friend_anchor_count));
         }
@@ -537,6 +804,7 @@ impl PotentialModel {
         user_played_lids: &HashSet<String>,
     ) -> PotentialBreakdown {
         let mut bd = PotentialBreakdown {
+            capture_factor: 1.0,
             leverage_factor: 1.0,
             duration_factor: 1.0,
             readiness_factor: 1.0,
@@ -707,6 +975,21 @@ impl PotentialModel {
             }
         };
         bd.base_gain_pts = base_potential.round_ties_even() as i64;
+
+        // 5b. Single-run capture probability (`E[pts/run]`) in logit space.
+        // Scales target gap by the expected fraction captured on a single clean run so
+        // guaranteed 1-run unplayed wins and severely underperformed played maps rank ahead
+        // of high-entry played grinds with low per-run PB odds.
+        let cap_w = self.profile.played_capture_weight;
+        if unplayed {
+            bd.capture_factor = 1.0 - cap_w + cap_w * self.profile.unplayed_capture_rate;
+        } else if let Some(cur_pct) = bd.current_pct {
+            let d_logit = final_logit - logit(cur_pct / 100.0);
+            bd.logit_gap = Some(d_logit);
+            let raw_cap = played_capture_probability(d_logit, self.profile.capture_logit_center);
+            bd.capture_factor = 1.0 - cap_w + cap_w * raw_cap;
+        }
+        base_potential *= bd.capture_factor;
 
         // 6. Tie-wall & local score-leverage signals from cached friend scores (played only).
         if let Some(u) = valid_user

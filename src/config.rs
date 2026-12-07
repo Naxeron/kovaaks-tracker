@@ -23,6 +23,44 @@ fn default_true() -> bool {
     true
 }
 
+fn default_autoplay_max_dry_runs() -> u32 {
+    3
+}
+
+fn deserialize_autoplay_max_dry_runs<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let parsed = match val {
+        Some(Value::Number(n)) => n.as_u64().map(|v| v as u32).unwrap_or(3),
+        Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(3),
+        _ => 3,
+    };
+    Ok(parsed.clamp(1, 10))
+}
+
+/// Autoplay rotation strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoplayMode {
+    /// Smart Rank-Climb Assistant: stay when a follow-up still has strong Potential,
+    /// and auto-rotate after `autoplay_max_dry_runs` non-PB runs or once Potential drops.
+    #[default]
+    SmartRotate,
+    /// Classic sweep: immediately launch the next row after every local score CSV.
+    EveryRun,
+}
+
+impl AutoplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AutoplayMode::SmartRotate => "Smart Rotate",
+            AutoplayMode::EveryRun => "Every Run",
+        }
+    }
+}
+
 fn deserialize_u32_flexible<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
@@ -79,6 +117,15 @@ pub struct AppConfig {
     pub auto_fit_columns: bool,
 
     #[serde(default)]
+    pub autoplay_mode: AutoplayMode,
+
+    #[serde(
+        default = "default_autoplay_max_dry_runs",
+        deserialize_with = "deserialize_autoplay_max_dry_runs"
+    )]
+    pub autoplay_max_dry_runs: u32,
+
+    #[serde(default)]
     pub visible_columns: Option<Vec<String>>,
 
     #[serde(default)]
@@ -106,6 +153,8 @@ impl Default for AppConfig {
             refresh_interval: 2,
             always_show_total_points: true,
             auto_fit_columns: false,
+            autoplay_mode: AutoplayMode::default(),
+            autoplay_max_dry_runs: default_autoplay_max_dry_runs(),
             visible_columns: None,
             column_widths: HashMap::new(),
             hidden_scenarios: Vec::new(),

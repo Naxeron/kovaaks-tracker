@@ -31,8 +31,8 @@ use crate::paths::expand_user_path;
 use crate::potential::{PotentialProfile, load_potential_profile};
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{
-    LocalScenarioStats, list_stats_files, parse_local_stats_incremental, parse_stats_filename,
-    read_score_from_csv,
+    LocalScenarioStats, is_aborted_run, list_stats_files, parse_local_stats_incremental,
+    parse_stats_filename, read_run_metrics_from_csv, read_score_from_csv,
 };
 
 /// Shared O(1) snapshot of `(potential_before, expected_pct_before)` per `lid` for passive
@@ -2181,26 +2181,46 @@ fn spawn_handle_new_stats_files(
                 });
             }
 
-            // 2. Parse scores from new CSVs with short retries for in-progress writes
-            //    and snapshot pre-play Potential for ground-truth `score_events` logging.
-            let mut lids_to_update: HashMap<String, (String, i64, f64)> = HashMap::new();
+            // 2. Parse metrics from new CSVs with short retries for in-progress writes
+            //    so `refresh_local_stats_in_db` sees complete files, then filter out
+            //    aborted restarts before syncing scores to KovaaK's API.
+            let mut parsed_new: Vec<(String, String, i64, chrono::NaiveDateTime, Option<crate::stats::CsvRunMetrics>)> =
+                Vec::new();
             for fname in &new_files {
-                let Some((sname, _, _)) = parse_stats_filename(fname) else {
+                let Some((sname, _, dt)) = parse_stats_filename(fname) else {
                     continue;
                 };
                 let Ok(Some((lid, entries))) = db.find_lid_and_entries_by_name(&sname) else {
                     continue;
                 };
                 let fpath = stats_dir.join(fname);
-                let mut score_val = None;
+                let mut metrics_opt = None;
                 for _ in 0..3 {
-                    if let Some(v) = read_score_from_csv(&fpath) {
-                        score_val = Some(v);
+                    if let Some(m) = read_run_metrics_from_csv(&fpath) {
+                        metrics_opt = Some(m);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                let expected = score_val.unwrap_or(-999_999.0);
+                parsed_new.push((lid, sname, entries, dt, metrics_opt));
+            }
+
+            let min_entries = auth
+                .lock()
+                .map(|a| a.min_entries)
+                .unwrap_or(crate::constants::MIN_ENTRIES);
+            let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
+
+            let mut lids_to_update: HashMap<String, (String, i64, f64)> = HashMap::new();
+            for (lid, sname, entries, dt, metrics_opt) in parsed_new {
+                if let Some(ref metrics) = metrics_opt {
+                    let known_best = local_stats.get(&sname).and_then(|s| s.best_score);
+                    if is_aborted_run(metrics, None, dt, known_best) {
+                        log::debug!("Auto-sync: skipping aborted restart for '{sname}'");
+                        continue;
+                    }
+                }
+                let expected = metrics_opt.map(|m| m.score).unwrap_or(-999_999.0);
                 lids_to_update
                     .entry(lid)
                     .and_modify(|(_, _, prev)| *prev = prev.max(expected))
@@ -2218,12 +2238,6 @@ fn spawn_handle_new_stats_files(
                 })
                 .unwrap_or_default();
 
-            // Refresh local stats in SQLite & push immediate table update.
-            let min_entries = auth
-                .lock()
-                .map(|a| a.min_entries)
-                .unwrap_or(crate::constants::MIN_ENTRIES);
-            let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
             let (scenarios, scores) = db
                 .load_filtered_scenarios_and_scores(min_entries)
                 .unwrap_or_default();
@@ -2278,6 +2292,7 @@ fn spawn_handle_new_stats_files(
                 .to_string();
 
             let mut updated = false;
+            let mut latest_feedback_event = None;
             for (lid, (sname, entries, expected_score)) in lids_to_update {
                 let max_attempts = 5;
                 for attempt in 0..max_attempts {
@@ -2340,11 +2355,7 @@ fn spawn_handle_new_stats_files(
                                     updated = true;
                                     log::info!("Auto-updated score for {sname}");
                                     if let Some(ev) = recorded.into_iter().last() {
-                                        let analytics = load_analytics_snapshot(&db);
-                                        notifier.send(WorkerEvent::RunSyncedFeedback {
-                                            event: ev,
-                                            analytics,
-                                        });
+                                        latest_feedback_event = Some(ev);
                                     }
                                 }
                                 break;
@@ -2397,6 +2408,15 @@ fn spawn_handle_new_stats_files(
                     user_played_lids,
                     global_points,
                 });
+                // Emit RunSyncedFeedback AFTER DataReloaded so the GUI has rebuilt
+                // fresh Potential & rank rows before Smart Autoplay decides Stay vs Rotate.
+                if let Some(ev) = latest_feedback_event {
+                    let analytics = load_analytics_snapshot(&db);
+                    notifier.send(WorkerEvent::RunSyncedFeedback {
+                        event: ev,
+                        analytics,
+                    });
+                }
             }
         })
         .ok();

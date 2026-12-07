@@ -1364,7 +1364,13 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         &played_lids,
     );
     assert!(bd_big.expected_pct > 95.0, "expected >95%, got {}", bd_big.expected_pct);
-    assert!(bd_big.final_potential > 6_000, "got {}", bd_big.final_potential);
+    assert!(bd_big.base_gain_pts > 6_000, "got {}", bd_big.base_gain_pts);
+    assert!(
+        bd_big.capture_factor > 0.20 && bd_big.capture_factor < 0.85,
+        "got capture_factor {}",
+        bd_big.capture_factor
+    );
+    assert!(bd_big.final_potential > 3_000, "got {}", bd_big.final_potential);
     assert_eq!(bd_big.friend_anchor_count, 1);
 
     // 2. Tie wall detects 400 tied ranks and boosts above pure 10% stretch floor (~90).
@@ -1585,6 +1591,383 @@ fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
     assert_eq!(bd_broke.runs_since_pb, 0);
     assert!((bd_broke.plateau_factor - 1.0).abs() < 1e-9);
     assert!(bd_broke.readiness_factor > 1.0);
+}
+
+#[test]
+fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
+    use kovaaks_tracker::db::ScoreEventRecord;
+    use kovaaks_tracker::potential::{
+        ClimbPreset, PotentialModel, calibrate_profile_from_events, played_capture_probability,
+    };
+
+    // Preset round-tripping and distinction.
+    for preset in ClimbPreset::ALL {
+        let p = preset.to_profile();
+        assert_eq!(p.matching_preset(), Some(preset));
+    }
+    let custom = PotentialProfile {
+        unplayed_multiplier: 1.77,
+        ..PotentialProfile::default()
+    };
+    assert_eq!(custom.matching_preset(), None);
+
+    // Monotonicity of played capture probability with logit gap dL.
+    assert!(played_capture_probability(0.5, 1.55) < played_capture_probability(1.5, 1.55));
+    assert!(played_capture_probability(1.5, 1.55) < played_capture_probability(2.8, 1.55));
+
+    // Compare an unplayed 5k map vs a modest-dL 100k played map vs an underperformed played map.
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    let mut played_lids = HashSet::new();
+    for i in 0..12 {
+        let lid = format!("cal_{i}");
+        let entries = 1_000 + i as i64 * 10_000;
+        let rank = ((entries as f64) * 0.04).round().max(1.0) as i64;
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("1w6ts cal {i}"),
+            entries,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+        });
+        scores.insert(
+            lid.clone(),
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank,
+                    score: "120".to_string(),
+                    date: "2026-05-01".to_string(),
+                }),
+                friends: vec![],
+            },
+        );
+        played_lids.insert(lid);
+    }
+
+    let unpl_sc = ScenarioRecord {
+        lid: "u_5k".to_string(),
+        name: "1w6ts fresh 5k".to_string(),
+        entries: 5_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    };
+    let grind_sc = ScenarioRecord {
+        lid: "p_100k".to_string(),
+        name: "1w6ts legacy 100k".to_string(),
+        entries: 100_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    };
+    let blowout_sc = ScenarioRecord {
+        lid: "p_easy".to_string(),
+        name: "1w6ts easy 10k".to_string(),
+        entries: 10_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+    };
+    scenarios.push(unpl_sc.clone());
+    scenarios.push(grind_sc.clone());
+    scenarios.push(blowout_sc.clone());
+    scores.insert(
+        "p_100k".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 9_000, // 91.0% vs ~96.5% expected -> modest dL ~ +1.0
+                score: "130".to_string(),
+                date: "2026-05-01".to_string(),
+            }),
+            friends: vec![],
+        },
+    );
+    scores.insert(
+        "p_easy".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 5_000, // 50.0% vs ~95% expected -> huge dL ~ +3.0
+                score: "60".to_string(),
+                date: "2026-05-01".to_string(),
+            }),
+            friends: vec![],
+        },
+    );
+    played_lids.insert("p_100k".to_string());
+    played_lids.insert("p_easy".to_string());
+
+    let bal_model = PotentialModel::fit(&scenarios, &scores, ClimbPreset::Balanced.to_profile());
+    let vel_model = PotentialModel::fit(&scenarios, &scores, ClimbPreset::MaxVelocity.to_profile());
+    let push_model = PotentialModel::fit(&scenarios, &scores, ClimbPreset::PbPush.to_profile());
+
+    let bd_unpl = bal_model.evaluate_scenario(&unpl_sc, None, None, &played_lids);
+    let bd_grind = bal_model.evaluate_scenario(&grind_sc, scores.get("p_100k"), None, &played_lids);
+    let bd_blowout =
+        bal_model.evaluate_scenario(&blowout_sc, scores.get("p_easy"), None, &played_lids);
+
+    assert!((bd_unpl.capture_factor - 0.75).abs() < 1e-6);
+    assert!(
+        bd_blowout.capture_factor > bd_grind.capture_factor + 0.25,
+        "huge logit gap ({}) must have much higher capture odds than modest gap ({})",
+        bd_blowout.capture_factor,
+        bd_grind.capture_factor
+    );
+    assert!(
+        bd_unpl.final_potential > bd_grind.final_potential,
+        "guaranteed 5k unplayed ({}) should outrank low-odds 100k grind ({})",
+        bd_unpl.final_potential,
+        bd_grind.final_potential
+    );
+
+    // MaxVelocity boosts unplayed further; PbPush restores priority to high-headroom played map.
+    let vel_unpl = vel_model.evaluate_scenario(&unpl_sc, None, None, &played_lids);
+    let push_grind =
+        push_model.evaluate_scenario(&grind_sc, scores.get("p_100k"), None, &played_lids);
+    let push_unpl = push_model.evaluate_scenario(&unpl_sc, None, None, &played_lids);
+    assert!(vel_unpl.final_potential > bd_unpl.final_potential);
+    assert!(push_grind.final_potential > bd_grind.final_potential);
+    assert!(push_grind.final_potential > push_unpl.final_potential);
+
+    // Bayesian calibration rejects < 10 events cleanly.
+    let sparse_err = calibrate_profile_from_events(&PotentialProfile::default(), &[]).unwrap_err();
+    assert!(sparse_err.contains("at least 10"));
+
+    // Build 18 synthetic local_run events mirroring real session dynamics:
+    // 6 unplayed at ~70% realization, 4 high-dL played hits, 8 modest-dL played stalls.
+    let mut events = Vec::new();
+    for i in 0..6 {
+        events.push(ScoreEventRecord {
+            recorded_at: 1_700_000_000 + i * 60,
+            lid: format!("u{i}"),
+            scenario_name: format!("Unpl {i}"),
+            trigger: "local_run".to_string(),
+            entries_before: Some(6_000),
+            entries_after: 6_000,
+            rank_before: None,
+            rank_after: 1_800,
+            score_before: None,
+            score_after: "100".to_string(),
+            climb_points_delta: 4_200,
+            net_points_delta: 4_200,
+            potential_before: Some(5_400),
+            expected_pct_before: Some(90.0),
+            recent_runs_count: 1,
+            recent_duration_secs: Some(60.0),
+        });
+    }
+    for i in 0..4 {
+        events.push(ScoreEventRecord {
+            recorded_at: 1_700_001_000 + i * 60,
+            lid: format!("hi{i}"),
+            scenario_name: format!("Easy {i}"),
+            trigger: "local_run".to_string(),
+            entries_before: Some(10_000),
+            entries_after: 10_000,
+            rank_before: Some(4_000), // 60% vs 95% -> dL = +2.54
+            rank_after: 1_800,
+            score_before: Some("80".to_string()),
+            score_after: "100".to_string(),
+            climb_points_delta: 2_200,
+            net_points_delta: 2_200,
+            potential_before: Some(3_500),
+            expected_pct_before: Some(95.0),
+            recent_runs_count: 1,
+            recent_duration_secs: Some(60.0),
+        });
+    }
+    for i in 0..8 {
+        events.push(ScoreEventRecord {
+            recorded_at: 1_700_002_000 + i * 60,
+            lid: format!("lo{i}"),
+            scenario_name: format!("Grind {i}"),
+            trigger: "local_run".to_string(),
+            entries_before: Some(80_000),
+            entries_after: 80_000,
+            rank_before: Some(10_000), // 87.5% vs 95.5% -> dL = +1.11
+            rank_after: 10_000,
+            score_before: Some("120".to_string()),
+            score_after: "120".to_string(),
+            climb_points_delta: 0,
+            net_points_delta: 0,
+            potential_before: Some(6_400),
+            expected_pct_before: Some(95.5),
+            recent_runs_count: (i + 1) as u32,
+            recent_duration_secs: Some(60.0),
+        });
+    }
+
+    let cal = calibrate_profile_from_events(&PotentialProfile::default(), &events).unwrap();
+    assert_eq!(cal.total_runs, 18);
+    assert_eq!(cal.unplayed_runs, 6);
+    assert_eq!(cal.played_runs, 12);
+    assert!(
+        cal.new_mae < cal.old_mae * 0.5,
+        "calibration should sharply lower MAE ({} -> {})",
+        cal.old_mae,
+        cal.new_mae
+    );
+    assert!(cal.profile.capture_logit_center > 1.55);
+    assert!(
+        cal.profile.unplayed_capture_rate >= 0.65 && cal.profile.unplayed_capture_rate <= 0.85
+    );
+}
+
+#[test]
+fn test_smart_autoplay_decisions_config_and_rolling_session_metrics() {
+    use std::collections::VecDeque;
+
+    use kovaaks_tracker::config::{AppConfig, AutoplayMode, load_config, save_config};
+    use kovaaks_tracker::db::ScoreEventRecord;
+    use kovaaks_tracker::ui::analytics::{SESSION_INACTIVITY_GAP_SECS, compute_calibration_metrics};
+    use kovaaks_tracker::ui::{SmartAutoplayDecision, decide_smart_autoplay_step};
+    use kovaaks_tracker::worker::AnalyticsSnapshot;
+
+    // 1. Config persistence & clamping for AutoplayMode and autoplay_max_dry_runs.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    assert_eq!(cfg.autoplay_mode, AutoplayMode::SmartRotate);
+    assert_eq!(cfg.autoplay_max_dry_runs, 3);
+    cfg.autoplay_mode = AutoplayMode::EveryRun;
+    cfg.autoplay_max_dry_runs = 5;
+    save_config(&cfg_path, &cfg).unwrap();
+    let reloaded = load_config(dir.path());
+    assert_eq!(reloaded.config.autoplay_mode, AutoplayMode::EveryRun);
+    assert_eq!(reloaded.config.autoplay_max_dry_runs, 5);
+
+    // Out-of-range dry runs clamp safely to 1..=10.
+    fs::write(&cfg_path, r#"{"autoplay_max_dry_runs": 99}"#).unwrap();
+    assert_eq!(load_config(dir.path()).config.autoplay_max_dry_runs, 10);
+    fs::write(&cfg_path, r#"{"autoplay_max_dry_runs": 0}"#).unwrap();
+    assert_eq!(load_config(dir.path()).config.autoplay_max_dry_runs, 1);
+
+    // 2. Smart Autoplay Stay vs Rotate + anti-ping-pong logic.
+    let candidates = vec![
+        ("TopMap".to_string(), 4_000, false),
+        ("ZombieMap".to_string(), 9_000, true),
+        ("SecondMap".to_string(), 3_500, false),
+        ("ThirdMap".to_string(), 2_800, false),
+    ];
+    let mut recent = VecDeque::new();
+
+    // PB hit with strong remaining potential (>= 75% of next candidate): stay for follow-up.
+    let dec_stay_pb = decide_smart_autoplay_step(
+        "TopMap",
+        1_800,
+        1,
+        0,
+        3,
+        3_200, // >= 0.75 * 3,500
+        &candidates,
+        &recent,
+    );
+    assert!(matches!(dec_stay_pb, SmartAutoplayDecision::Stay { .. }));
+
+    // PB hit that captured most of the juice -> rotate to SecondMap (skipping ZombieMap).
+    let dec_rot_pb = decide_smart_autoplay_step(
+        "TopMap",
+        5_000,
+        1,
+        0,
+        3,
+        600,
+        &candidates,
+        &recent,
+    );
+    assert!(matches!(
+        dec_rot_pb,
+        SmartAutoplayDecision::RotateTo { ref next_scenario, .. } if next_scenario == "SecondMap"
+    ));
+
+    // Dry run 1/3 with solid potential -> stay for retry.
+    let dec_stay_dry = decide_smart_autoplay_step(
+        "TopMap",
+        0,
+        1,
+        1,
+        3,
+        3_000,
+        &candidates,
+        &recent,
+    );
+    assert!(matches!(dec_stay_dry, SmartAutoplayDecision::Stay { .. }));
+
+    // Dry run 3/3 hitting max_dry_runs -> rotate, respecting recently_rotated anti-ping-pong.
+    recent.push_back("SecondMap".to_string());
+    let dec_rot_dry = decide_smart_autoplay_step(
+        "TopMap",
+        0,
+        3,
+        3,
+        3,
+        3_000,
+        &candidates,
+        &recent,
+    );
+    assert!(matches!(
+        dec_rot_dry,
+        SmartAutoplayDecision::RotateTo { ref next_scenario, .. } if next_scenario == "ThirdMap"
+    ));
+
+    // Early rotation when potential decayed below 55% of top candidate even on dry run 1/3.
+    recent.clear();
+    let dec_rot_decay = decide_smart_autoplay_step(
+        "TopMap",
+        0,
+        1,
+        1,
+        3,
+        1_200, // < 0.55 * 3,500
+        &candidates,
+        &recent,
+    );
+    assert!(matches!(
+        dec_rot_decay,
+        SmartAutoplayDecision::RotateTo { ref next_scenario, .. } if next_scenario == "SecondMap"
+    ));
+
+    // 3. Rolling active-session metrics split sessions cleanly across the 45-min inactivity gap.
+    let now = 1_700_010_000i64;
+    let mk_ev = |ts: i64, climb: i64| ScoreEventRecord {
+        recorded_at: ts,
+        lid: "1".to_string(),
+        scenario_name: "Map".to_string(),
+        trigger: "local_run".to_string(),
+        entries_before: Some(5_000),
+        entries_after: 5_000,
+        rank_before: Some(1_000),
+        rank_after: 1_000 - climb.max(0),
+        score_before: Some("100".to_string()),
+        score_after: "105".to_string(),
+        climb_points_delta: climb,
+        net_points_delta: climb,
+        potential_before: Some(1_500),
+        expected_pct_before: Some(90.0),
+        recent_runs_count: 1,
+        recent_duration_secs: Some(60.0),
+    };
+    let snap = AnalyticsSnapshot {
+        // Newest-first: 2 recent runs (10m & 15m ago) + 1 older run (2h ago, outside 45m gap).
+        local_run_events: vec![
+            mk_ev(now - 600, 1_500),
+            mk_ev(now - 900, 0),
+            mk_ev(now - SESSION_INACTIVITY_GAP_SECS - 3_600, 4_000),
+        ],
+        session_runs_24h: 3,
+        session_duration_secs_24h: 180.0,
+    };
+    let m = compute_calibration_metrics(&snap, now);
+    assert_eq!(m.climb_24h, 5_500);
+    assert_eq!(m.active_session_runs, 2);
+    assert_eq!(m.active_session_hits, 1);
+    assert_eq!(m.active_session_climb, 1_500);
+    assert!(m.active_session_pts_per_hour.is_some());
+
+    // After >45m of inactivity, active session resets to 0 while 24h climb remains intact.
+    let m_idle = compute_calibration_metrics(&snap, now + SESSION_INACTIVITY_GAP_SECS + 1_000);
+    assert_eq!(m_idle.active_session_runs, 0);
+    assert_eq!(m_idle.climb_24h, 5_500);
 }
 
 #[test]

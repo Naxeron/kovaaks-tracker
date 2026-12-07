@@ -3,23 +3,24 @@
 pub mod analytics;
 pub mod theme;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::config::{AppConfig, load_config, save_config};
+use crate::config::{AppConfig, AutoplayMode, load_config, save_config};
 use crate::constants::{ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX};
 use crate::credentials::CredentialStorage;
-use crate::db::{CacheDb, ScenarioRecord, ScoreRecord};
+use crate::db::{CacheDb, ScenarioRecord, ScoreEventRecord, ScoreRecord};
 use crate::logging::{clear_logs, get_logs_snapshot, log_revision};
 use crate::paths::{expand_user_path, resolve_data_dir};
 use crate::potential::{
-    POTENTIAL_PROFILE_FILENAME, PotentialProfile, load_potential_profile, save_potential_profile,
+    ClimbPreset, POTENTIAL_PROFILE_FILENAME, PotentialProfile, calibrate_profile_from_events,
+    load_potential_profile, save_potential_profile,
 };
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::LocalScenarioStats;
@@ -41,6 +42,110 @@ enum ActiveTab {
     #[default]
     Tracker,
     Analytics,
+}
+
+/// Decision returned by Smart Autoplay after a synced local run completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmartAutoplayDecision {
+    Stay {
+        reason: String,
+    },
+    RotateTo {
+        next_scenario: String,
+        reason: String,
+    },
+}
+
+/// Pick the best next candidate scenario in current view order, avoiding zombies,
+/// the current scenario, and recently rotated-off scenarios (unless no fresh ones remain).
+pub fn pick_next_smart_candidate(
+    current_name: &str,
+    candidates: &[(String, i64, bool)],
+    recently_rotated: &VecDeque<String>,
+) -> Option<(String, i64)> {
+    if let Some((name, pot, _)) = candidates.iter().find(|(name, _, is_zombie)| {
+        !*is_zombie && name != current_name && !recently_rotated.iter().any(|r| r == name)
+    }) {
+        return Some((name.clone(), *pot));
+    }
+    candidates
+        .iter()
+        .find(|(name, _, is_zombie)| !*is_zombie && name != current_name)
+        .map(|(name, pot, _)| (name.clone(), *pot))
+}
+
+/// Pure Smart Autoplay rotation decision after a synced clean run finishes.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_smart_autoplay_step(
+    current_name: &str,
+    climb_points_delta: i64,
+    runs_on_current_after: u32,
+    dry_runs_after: u32,
+    max_dry_runs: u32,
+    current_potential_after: i64,
+    candidates: &[(String, i64, bool)],
+    recently_rotated: &VecDeque<String>,
+) -> SmartAutoplayDecision {
+    let Some((next_name, next_pot)) =
+        pick_next_smart_candidate(current_name, candidates, recently_rotated)
+    else {
+        return SmartAutoplayDecision::Stay {
+            reason: format!("Autoplay: staying on {current_name} (no other candidate in view)"),
+        };
+    };
+
+    if climb_points_delta > 0 {
+        let stay_threshold = ((next_pot as f64) * 0.75).round() as i64;
+        if runs_on_current_after < 8
+            && current_potential_after >= 500
+            && current_potential_after >= stay_threshold
+        {
+            return SmartAutoplayDecision::Stay {
+                reason: format!(
+                    "Autoplay: +{} pts! Staying on {current_name} ({} pot left)",
+                    format_with_commas(climb_points_delta),
+                    format_with_commas(current_potential_after),
+                ),
+            };
+        }
+        return SmartAutoplayDecision::RotateTo {
+            reason: format!(
+                "Autoplay: +{} pts captured! Rotating to {next_name} ({} pot)",
+                format_with_commas(climb_points_delta),
+                format_with_commas(next_pot),
+            ),
+            next_scenario: next_name,
+        };
+    }
+
+    let limit = max_dry_runs.max(1);
+    if dry_runs_after >= limit {
+        return SmartAutoplayDecision::RotateTo {
+            reason: format!(
+                "Autoplay: {dry_runs_after}/{limit} dry runs on {current_name} — rotating to {next_name}"
+            ),
+            next_scenario: next_name,
+        };
+    }
+
+    let decay_threshold = ((next_pot as f64) * 0.55).round() as i64;
+    if current_potential_after < decay_threshold {
+        return SmartAutoplayDecision::RotateTo {
+            reason: format!(
+                "Autoplay: {current_name} ({} pot) fell behind {next_name} ({}) — rotating",
+                format_with_commas(current_potential_after),
+                format_with_commas(next_pot),
+            ),
+            next_scenario: next_name,
+        };
+    }
+
+    SmartAutoplayDecision::Stay {
+        reason: format!(
+            "Autoplay: dry run {dry_runs_after}/{limit} on {current_name} ({} pot) — retry or Skip",
+            format_with_commas(current_potential_after),
+        ),
+    }
 }
 
 #[derive(Default)]
@@ -112,6 +217,9 @@ pub struct KovaaksApp {
     // Autoplay
     autoplay_active: bool,
     autoplay_current_scenario: Option<String>,
+    autoplay_runs_on_current: u32,
+    autoplay_dry_runs_on_current: u32,
+    autoplay_recently_finished: VecDeque<String>,
 
     // Next rank header display
     next_rank_display: String,
@@ -403,6 +511,9 @@ impl KovaaksApp {
             scroll_to_row_idx: None,
             autoplay_active: false,
             autoplay_current_scenario: None,
+            autoplay_runs_on_current: 0,
+            autoplay_dry_runs_on_current: 0,
+            autoplay_recently_finished: VecDeque::new(),
             next_rank_display: "Loading...".to_string(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),
@@ -633,6 +744,10 @@ impl KovaaksApp {
         }
 
         if self.autoplay_active {
+            if self.autoplay_current_scenario.as_deref() != Some(name) {
+                self.autoplay_runs_on_current = 0;
+                self.autoplay_dry_runs_on_current = 0;
+            }
             self.autoplay_current_scenario = Some(name.to_string());
             self.status_text = format!("Autoplay: launching '{name}' - waiting for score...");
         } else {
@@ -686,8 +801,165 @@ impl KovaaksApp {
         self.rebuild_rows();
     }
 
+    fn apply_climb_preset(&mut self, preset: ClimbPreset) {
+        let profile = preset.to_profile();
+        if let Err(err) = save_potential_profile(&self.profile_path, &profile) {
+            log::warn!("Could not save preset potential_profile.json: {err}");
+        }
+        self.potential_profile = profile;
+        self.status_text = format!("Applied climb preset: {}", preset.profile_name());
+        self.rebuild_rows();
+    }
+
+    fn calibrate_profile_from_logged_runs(&mut self) {
+        match calibrate_profile_from_events(&self.potential_profile, &self.analytics.local_run_events)
+        {
+            Ok(res) => {
+                if let Err(err) = save_potential_profile(&self.profile_path, &res.profile) {
+                    log::warn!("Could not save calibrated potential_profile.json: {err}");
+                }
+                self.status_text = format!(
+                    "Calibrated on {} runs ({} unpl, {} played) · MAE {} -> {} pts (unpl {:.0}%, center +{:.2} dL)",
+                    res.total_runs,
+                    res.unplayed_runs,
+                    res.played_runs,
+                    format_with_commas(res.old_mae.round() as i64),
+                    format_with_commas(res.new_mae.round() as i64),
+                    res.profile.unplayed_capture_rate * 100.0,
+                    res.profile.capture_logit_center,
+                );
+                log::info!("{}", self.status_text);
+                self.potential_profile = res.profile;
+                self.rebuild_rows();
+            }
+            Err(msg) => {
+                self.status_text = msg;
+            }
+        }
+    }
+
+    fn record_recently_finished(&mut self, name: &str) {
+        self.autoplay_recently_finished.retain(|s| s != name);
+        self.autoplay_recently_finished.push_back(name.to_string());
+        while self.autoplay_recently_finished.len() > 12 {
+            self.autoplay_recently_finished.pop_front();
+        }
+    }
+
+    fn current_autoplay_candidates(&self) -> Vec<(String, i64, bool)> {
+        self.filtered_indices
+            .iter()
+            .map(|&idx| {
+                let row = &self.all_rows[idx];
+                (
+                    row.scenario_name.clone(),
+                    row.potential_breakdown.final_potential,
+                    row.is_zombie,
+                )
+            })
+            .collect()
+    }
+
+    fn launch_autoplay_target(&mut self, next_name: String, status_msg: Option<String>) {
+        self.autoplay_current_scenario = Some(next_name.clone());
+        self.autoplay_runs_on_current = 0;
+        self.autoplay_dry_runs_on_current = 0;
+        self.select_scenario(next_name.clone());
+        if let Some(vis_pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.all_rows[idx].scenario_name == next_name)
+        {
+            self.scroll_to_row_idx = Some(vis_pos);
+        }
+        self.play_scenario(&next_name);
+        if let Some(msg) = status_msg {
+            self.status_text = msg;
+        }
+    }
+
+    fn autoplay_skip_to_next(&mut self) {
+        if !self.autoplay_active {
+            return;
+        }
+        if let Some(cur) = self.autoplay_current_scenario.clone() {
+            self.record_recently_finished(&cur);
+        }
+        match self.config.autoplay_mode {
+            AutoplayMode::SmartRotate => {
+                let cur = self.autoplay_current_scenario.clone().unwrap_or_default();
+                let candidates = self.current_autoplay_candidates();
+                if let Some((next_name, next_pot)) =
+                    pick_next_smart_candidate(&cur, &candidates, &self.autoplay_recently_finished)
+                {
+                    let msg = format!(
+                        "Autoplay: skipped to {next_name} ({} pot)",
+                        format_with_commas(next_pot)
+                    );
+                    self.launch_autoplay_target(next_name, Some(msg));
+                } else {
+                    self.status_text = "Autoplay: no other scenario available to skip to".to_string();
+                }
+            }
+            AutoplayMode::EveryRun => self.autoplay_advance(),
+        }
+    }
+
+    fn on_smart_autoplay_run_synced(&mut self, ev: &ScoreEventRecord) {
+        if !self.autoplay_active || self.config.autoplay_mode != AutoplayMode::SmartRotate {
+            return;
+        }
+        let Some(cur) = self.autoplay_current_scenario.clone() else {
+            return;
+        };
+        if cur != ev.scenario_name {
+            return;
+        }
+
+        self.autoplay_runs_on_current = self.autoplay_runs_on_current.saturating_add(1);
+        if ev.climb_points_delta > 0 {
+            self.autoplay_dry_runs_on_current = 0;
+        } else {
+            self.autoplay_dry_runs_on_current = self.autoplay_dry_runs_on_current.saturating_add(1);
+        }
+
+        let current_pot_after = self
+            .all_rows
+            .iter()
+            .find(|r| r.scenario_name == cur)
+            .map(|r| r.potential_breakdown.final_potential)
+            .unwrap_or(0);
+        let candidates = self.current_autoplay_candidates();
+        let decision = decide_smart_autoplay_step(
+            &cur,
+            ev.climb_points_delta,
+            self.autoplay_runs_on_current,
+            self.autoplay_dry_runs_on_current,
+            self.config.autoplay_max_dry_runs,
+            current_pot_after,
+            &candidates,
+            &self.autoplay_recently_finished,
+        );
+
+        match decision {
+            SmartAutoplayDecision::Stay { reason } => {
+                self.status_text = reason;
+                log::info!("{}", self.status_text);
+            }
+            SmartAutoplayDecision::RotateTo {
+                next_scenario,
+                reason,
+            } => {
+                self.record_recently_finished(&cur);
+                log::info!("{reason}");
+                self.launch_autoplay_target(next_scenario, Some(reason));
+            }
+        }
+    }
+
     fn on_local_score_detected(&mut self, scenario_name: &str) {
         if self.autoplay_active
+            && self.config.autoplay_mode == AutoplayMode::EveryRun
             && self.autoplay_current_scenario.as_deref() == Some(scenario_name)
         {
             self.status_text =
@@ -707,7 +979,11 @@ impl KovaaksApp {
             self.status_text =
                 format!("Autoplay: '{scenario_name}' is a zombie scenario, advancing...");
             log::info!("{}", self.status_text);
-            self.autoplay_advance();
+            if self.config.autoplay_mode == AutoplayMode::SmartRotate {
+                self.autoplay_skip_to_next();
+            } else {
+                self.autoplay_advance();
+            }
         }
     }
 
@@ -926,6 +1202,18 @@ impl KovaaksApp {
                 WorkerEvent::RunSyncedFeedback { event, analytics } => {
                     self.analytics = analytics;
                     self.last_run_feedback = Some(analytics::format_run_feedback_banner(&event));
+                    if self.autoplay_active
+                        && self.config.autoplay_mode == AutoplayMode::SmartRotate
+                        && self.autoplay_current_scenario.as_deref()
+                            == Some(event.scenario_name.as_str())
+                    {
+                        if needs_rebuild {
+                            self.rebuild_rows();
+                            rebuilds += 1;
+                            needs_rebuild = false;
+                        }
+                        self.on_smart_autoplay_run_synced(&event);
+                    }
                 }
                 WorkerEvent::ScoresBatchUpdated {
                     updates,
@@ -1053,6 +1341,7 @@ impl KovaaksApp {
                 }
                 WorkerEvent::LocalScoreDetected { scenario_name } => {
                     if self.autoplay_active
+                        && self.config.autoplay_mode == AutoplayMode::EveryRun
                         && self.autoplay_current_scenario.as_deref()
                             == Some(scenario_name.as_str())
                     {
@@ -1083,7 +1372,11 @@ impl KovaaksApp {
                         self.status_text =
                             format!("Autoplay: '{scenario_name}' is a zombie scenario, advancing...");
                         log::info!("{}", self.status_text);
-                        self.autoplay_advance();
+                        if self.config.autoplay_mode == AutoplayMode::SmartRotate {
+                            self.autoplay_skip_to_next();
+                        } else {
+                            self.autoplay_advance();
+                        }
                     }
                 }
             }
@@ -1246,19 +1539,35 @@ impl KovaaksApp {
                     theme::ORANGE
                 };
                 let autoplay_lbl = if self.autoplay_active {
-                    "Autoplay: ON"
+                    match self.config.autoplay_mode {
+                        AutoplayMode::SmartRotate => "Autoplay: Smart",
+                        AutoplayMode::EveryRun => "Autoplay: ON",
+                    }
                 } else {
                     "Autoplay"
                 };
-                if theme::icon_button(
+                let autoplay_tip = match self.config.autoplay_mode {
+                    AutoplayMode::SmartRotate => format!(
+                        "Smart Rotate (auto-rotates after {} dry runs or PB drop) — right-click to change mode",
+                        self.config.autoplay_max_dry_runs
+                    ),
+                    AutoplayMode::EveryRun => {
+                        "Every Run (advances after every score CSV) — right-click for Smart Rotate"
+                            .to_string()
+                    }
+                };
+                let autoplay_resp = theme::icon_button(
                     ui,
                     theme::ButtonIcon::Play,
                     Some(autoplay_lbl),
                     theme::ButtonStyle::solid(autoplay_fill),
                 )
-                .clicked()
-                {
+                .on_hover_text(autoplay_tip);
+                if autoplay_resp.clicked() {
                     self.autoplay_active = !self.autoplay_active;
+                    self.autoplay_runs_on_current = 0;
+                    self.autoplay_dry_runs_on_current = 0;
+                    self.autoplay_recently_finished.clear();
                     if self.autoplay_active {
                         let target = self.selected_scenario.clone().or_else(|| {
                             self.filtered_indices
@@ -1268,7 +1577,10 @@ impl KovaaksApp {
                         if let Some(name) = target {
                             self.selected_scenario = Some(name.clone());
                             self.autoplay_current_scenario = Some(name.clone());
-                            self.status_text = format!("Autoplay ON - waiting for score on: {name}");
+                            self.status_text = format!(
+                                "Autoplay ON ({}) - waiting for score on: {name}",
+                                self.config.autoplay_mode.label()
+                            );
                         } else {
                             self.autoplay_current_scenario = None;
                             self.status_text =
@@ -1279,6 +1591,44 @@ impl KovaaksApp {
                         self.status_text = "Autoplay OFF".to_string();
                     }
                 }
+                autoplay_resp.context_menu(|ui| {
+                    ui.label(theme::bold_text("AUTOPLAY MODE", 10.5, theme::TEXT_SECONDARY));
+                    let is_smart = self.config.autoplay_mode == AutoplayMode::SmartRotate;
+                    if ui
+                        .selectable_label(is_smart, "Smart Rotate (recommended)")
+                        .clicked()
+                    {
+                        self.config.autoplay_mode = AutoplayMode::SmartRotate;
+                        self.persist_config();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .selectable_label(!is_smart, "Every Run (classic sweep)")
+                        .clicked()
+                    {
+                        self.config.autoplay_mode = AutoplayMode::EveryRun;
+                        self.persist_config();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.label(theme::bold_text(
+                        "ROTATE AFTER DRY RUNS",
+                        10.5,
+                        theme::TEXT_SECONDARY,
+                    ));
+                    for n in [2u32, 3, 5] {
+                        let sel = self.config.autoplay_max_dry_runs == n;
+                        if ui
+                            .selectable_label(sel, format!("{n} runs without PB"))
+                            .clicked()
+                        {
+                            self.config.autoplay_max_dry_runs = n;
+                            self.config.autoplay_mode = AutoplayMode::SmartRotate;
+                            self.persist_config();
+                            ui.close_menu();
+                        }
+                    }
+                });
             });
             },
         );
@@ -1551,6 +1901,188 @@ impl KovaaksApp {
                     theme::AUTOPLAY_GREEN,
                 );
             });
+        }
+    }
+
+    /// Compact Session Assistant strip showing rolling climb progress, Autoplay status + Skip,
+    /// and 1-click climb presets (stacks cleanly on narrow windows).
+    fn render_session_assistant_bar(&mut self, ui: &mut egui::Ui) {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let metrics = analytics::compute_calibration_metrics(&self.analytics, now_unix);
+        let avail_w = ui.available_width();
+        let active_preset = self.potential_profile.matching_preset();
+
+        let mut preset_clicked: Option<ClimbPreset> = None;
+        let mut skip_clicked = false;
+        let mut toggle_autoplay_mode = false;
+
+        let (lead_lbl, climb_val, climb_col, detail_str) = if metrics.active_session_runs > 0 {
+            let sign = if metrics.active_session_climb >= 0 { "+" } else { "" };
+            let mut detail = format!(
+                "{} run{} ({} hit{})",
+                metrics.active_session_runs,
+                if metrics.active_session_runs == 1 { "" } else { "s" },
+                metrics.active_session_hits,
+                if metrics.active_session_hits == 1 { "" } else { "s" },
+            );
+            if let Some(v) = metrics.active_session_pts_per_hour {
+                detail.push_str(&format!(" · {}/hr", format_with_commas(v.round() as i64)));
+            }
+            (
+                "Session:",
+                format!("{sign}{}", format_with_commas(metrics.active_session_climb)),
+                if metrics.active_session_climb > 0 {
+                    theme::AUTOPLAY_GREEN
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                detail,
+            )
+        } else if metrics.synced_runs_24h > 0 {
+            let sign = if metrics.climb_24h >= 0 { "+" } else { "" };
+            let mut detail = format!("{} runs", metrics.synced_runs_24h);
+            if let Some(v) = metrics.pts_per_hour_24h {
+                detail.push_str(&format!(" · {}/hr", format_with_commas(v.round() as i64)));
+            }
+            (
+                "24h Climb:",
+                format!("{sign}{}", format_with_commas(metrics.climb_24h)),
+                if metrics.climb_24h > 0 {
+                    theme::AUTOPLAY_GREEN
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+                detail,
+            )
+        } else {
+            (
+                "Assistant:",
+                self.potential_profile.name.clone(),
+                theme::TEXT_PRIMARY,
+                "Pick a climb mode or enable Autoplay".to_string(),
+            )
+        };
+
+        let autoplay_active = self.autoplay_active;
+        let autoplay_mode = self.config.autoplay_mode;
+        let dry_runs = self.autoplay_dry_runs_on_current;
+        let max_dry = self.config.autoplay_max_dry_runs;
+
+        Frame::new()
+            .fill(theme::INPUT_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_min_width((avail_w - 18.0).max(120.0));
+                let render_left = |ui: &mut egui::Ui,
+                                   skip_clicked: &mut bool,
+                                   toggle_mode: &mut bool| {
+                    ui.label(RichText::new(lead_lbl).color(theme::TEXT_SECONDARY).size(11.5));
+                    ui.label(theme::bold_text(&climb_val, 11.5, climb_col));
+                    ui.label(RichText::new(&detail_str).color(theme::TEXT_SECONDARY).size(11.0));
+                    if autoplay_active {
+                        ui.label(RichText::new("·").color(theme::TEXT_SECONDARY).size(11.0));
+                        let mode_badge = match autoplay_mode {
+                            AutoplayMode::SmartRotate => {
+                                format!("Smart ({dry_runs}/{max_dry} dry)")
+                            }
+                            AutoplayMode::EveryRun => "Every Run".to_string(),
+                        };
+                        let mode_resp = ui
+                            .add(
+                                egui::Label::new(theme::bold_text(
+                                    mode_badge,
+                                    11.0,
+                                    theme::AUTOPLAY_GREEN,
+                                ))
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_text("Click to toggle Smart Rotate / Every Run");
+                        if mode_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if mode_resp.clicked() {
+                            *toggle_mode = true;
+                        }
+                        if theme::secondary_button(ui, "Skip", true)
+                            .on_hover_text("Rotate immediately to the next top scenario")
+                            .clicked()
+                        {
+                            *skip_clicked = true;
+                        }
+                    }
+                };
+
+                let render_presets =
+                    |ui: &mut egui::Ui, preset_clicked: &mut Option<ClimbPreset>| {
+                        ui.label(RichText::new("Mode:").color(theme::TEXT_SECONDARY).size(11.0));
+                        for preset in ClimbPreset::ALL {
+                            let mut on = active_preset == Some(preset);
+                            let accent = match preset {
+                                ClimbPreset::Balanced => theme::LOG_TEXT,
+                                ClimbPreset::MaxVelocity => theme::AUTOPLAY_GREEN,
+                                ClimbPreset::PbPush => theme::YELLOW,
+                            };
+                            if theme::filter_chip(ui, preset.label(), &mut on, accent) {
+                                *preset_clicked = Some(preset);
+                            }
+                        }
+                    };
+
+                if avail_w >= 820.0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        render_left(ui, &mut skip_clicked, &mut toggle_autoplay_mode);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for preset in ClimbPreset::ALL.into_iter().rev() {
+                                let mut on = active_preset == Some(preset);
+                                let accent = match preset {
+                                    ClimbPreset::Balanced => theme::LOG_TEXT,
+                                    ClimbPreset::MaxVelocity => theme::AUTOPLAY_GREEN,
+                                    ClimbPreset::PbPush => theme::YELLOW,
+                                };
+                                if theme::filter_chip(ui, preset.label(), &mut on, accent) {
+                                    preset_clicked = Some(preset);
+                                }
+                            }
+                            ui.label(
+                                RichText::new("Mode:")
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(11.0),
+                            );
+                        });
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        render_left(ui, &mut skip_clicked, &mut toggle_autoplay_mode);
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        render_presets(ui, &mut preset_clicked);
+                    });
+                }
+            });
+
+        if let Some(preset) = preset_clicked {
+            self.apply_climb_preset(preset);
+        }
+        if toggle_autoplay_mode {
+            self.config.autoplay_mode = match self.config.autoplay_mode {
+                AutoplayMode::SmartRotate => AutoplayMode::EveryRun,
+                AutoplayMode::EveryRun => AutoplayMode::SmartRotate,
+            };
+            self.persist_config();
+            self.status_text = format!("Autoplay mode: {}", self.config.autoplay_mode.label());
+        }
+        if skip_clicked {
+            self.autoplay_skip_to_next();
         }
     }
 
@@ -2077,6 +2609,10 @@ impl KovaaksApp {
         if let Some(name) = select_requested {
             self.select_scenario(name.clone());
             if self.autoplay_active {
+                if self.autoplay_current_scenario.as_deref() != Some(name.as_str()) {
+                    self.autoplay_runs_on_current = 0;
+                    self.autoplay_dry_runs_on_current = 0;
+                }
                 self.autoplay_current_scenario = Some(name.clone());
                 self.status_text = format!("Autoplay ON - waiting for score on: {name}");
             }
@@ -2876,6 +3412,8 @@ impl KovaaksApp {
         let mut reset_profile = false;
         let mut open_profile = false;
         let mut close_panel = false;
+        let mut calibrate_profile = false;
+        let mut preset_clicked: Option<ClimbPreset> = None;
 
         let selected_row_idx = self.selected_scenario.as_deref().and_then(|sel| {
             self.all_rows
@@ -2928,9 +3466,9 @@ impl KovaaksApp {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // Reserve full footer height (separator + 3 text lines + 28px buttons + padding)
-                        // so `Open JSON` and `Reset` never clip even at 800x600.
-                        let footer_h = 128.0;
+                        // Reserve full footer height (separator + preset pills + 3 text lines + action buttons)
+                        // so nothing clips even at 800x600.
+                        let footer_h = 158.0;
                         let scroll_h = (ui.available_height() - footer_h).max(100.0);
 
                         ui.allocate_ui_with_layout(
@@ -3147,6 +3685,24 @@ impl KovaaksApp {
                                             &format!("+{} pts", format_with_commas(bd.base_gain_pts)),
                                             theme::TEXT_PRIMARY,
                                         );
+                                        if self.potential_profile.played_capture_weight > 0.001 {
+                                            let cap_pct = bd.capture_factor * 100.0;
+                                            let cap_str = if bd.is_unplayed {
+                                                format!("{cap_pct:.0}% (1st run)")
+                                            } else if let Some(dl) = bd.logit_gap {
+                                                format!("{cap_pct:.0}% ({dl:+.2} dL)")
+                                            } else {
+                                                format!("{cap_pct:.0}%")
+                                            };
+                                            let cap_col = if bd.capture_factor >= 0.55 {
+                                                theme::AUTOPLAY_GREEN
+                                            } else if bd.capture_factor < 0.35 {
+                                                theme::ORANGE
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            };
+                                            inspector_kv(ui, "Capture Odds", &cap_str, cap_col);
+                                        }
                                         if bd.tie_wall_ranks >= 10 {
                                             inspector_kv(
                                                 ui,
@@ -3348,7 +3904,35 @@ impl KovaaksApp {
                             );
                         }
                         ui.add_space(4.0);
+                        let active_preset = self.potential_profile.matching_preset();
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for preset in ClimbPreset::ALL {
+                                let mut on = active_preset == Some(preset);
+                                let accent = match preset {
+                                    ClimbPreset::Balanced => theme::LOG_TEXT,
+                                    ClimbPreset::MaxVelocity => theme::AUTOPLAY_GREEN,
+                                    ClimbPreset::PbPush => theme::YELLOW,
+                                };
+                                if theme::filter_chip(ui, preset.label(), &mut on, accent) {
+                                    preset_clicked = Some(preset);
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let can_calibrate = self.analytics.local_run_events.len() >= 10;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if theme::secondary_button(ui, "Calibrate", can_calibrate)
+                                .on_hover_text(if can_calibrate {
+                                    "Auto-fit capture rates from your logged local runs"
+                                } else {
+                                    "Log at least 10 local runs to auto-calibrate"
+                                })
+                                .clicked()
+                            {
+                                calibrate_profile = true;
+                            }
                             if theme::secondary_button(ui, "Open JSON", true)
                                 .on_hover_text("Edit data/potential_profile.json to live-tweak")
                                 .clicked()
@@ -3356,7 +3940,7 @@ impl KovaaksApp {
                                 open_profile = true;
                             }
                             if theme::secondary_button(ui, "Reset", true)
-                                .on_hover_text("Reset potential_profile.json to defaults")
+                                .on_hover_text("Reset potential_profile.json to Balanced defaults")
                                 .clicked()
                             {
                                 reset_profile = true;
@@ -3370,6 +3954,12 @@ impl KovaaksApp {
         }
         if let Some(name) = play_requested {
             self.play_scenario(&name);
+        }
+        if let Some(preset) = preset_clicked {
+            self.apply_climb_preset(preset);
+        }
+        if calibrate_profile {
+            self.calibrate_profile_from_logged_runs();
         }
         if open_profile {
             if !self.profile_path.exists() {
@@ -3620,7 +4210,9 @@ impl eframe::App for KovaaksApp {
                         match self.active_tab {
                             ActiveTab::Tracker => {
                                 self.render_top_and_filter_bars(ui);
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
+                                self.render_session_assistant_bar(ui);
+                                ui.add_space(6.0);
                                 if let Some(pos) = self.render_table(ui) {
                                     self.column_menu_pos = Some(pos);
                                     col_menu_just_opened = true;
@@ -3667,6 +4259,9 @@ impl eframe::App for KovaaksApp {
                                     &mut self.opportunity_filter,
                                     &mut self.opportunity_logit_x,
                                 );
+                                if actions.calibrate_profile {
+                                    self.calibrate_profile_from_logged_runs();
+                                }
                                 if let Some(name) = actions.select_scenario {
                                     self.select_scenario(name);
                                 }
@@ -3767,6 +4362,9 @@ mod tests {
             scroll_to_row_idx: None,
             autoplay_active: false,
             autoplay_current_scenario: None,
+            autoplay_runs_on_current: 0,
+            autoplay_dry_runs_on_current: 0,
+            autoplay_recently_finished: VecDeque::new(),
             next_rank_display: String::new(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),
@@ -3929,5 +4527,51 @@ mod tests {
         app.pending_width_save_at = Some(Instant::now() + Duration::from_millis(250));
         let width_delay = app.next_timer_repaint_delay().unwrap();
         assert!(width_delay <= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn session_assistant_bar_and_inspector_render_headlessly_wide_and_narrow() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.scenarios = vec![
+            make_scenario("1", "VT voxTS Novice S5", 8_300),
+            make_scenario("2", "beanTS", 100_000),
+        ];
+        app.scores.insert("2".to_string(), make_score(9_500, "133.95"));
+        app.rebuild_rows();
+        app.selected_scenario = Some("beanTS".to_string());
+        app.inspector_open = true;
+        app.autoplay_active = true;
+        app.autoplay_current_scenario = Some("beanTS".to_string());
+        app.autoplay_dry_runs_on_current = 2;
+
+        // Switching presets persists to the isolated TempDir profile and updates Potential.
+        app.apply_climb_preset(ClimbPreset::MaxVelocity);
+        assert_eq!(app.potential_profile.name, "Max Velocity");
+        assert!(app.profile_path.exists());
+        app.apply_climb_preset(ClimbPreset::Balanced);
+        assert_eq!(app.potential_profile.matching_preset(), Some(ClimbPreset::Balanced));
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        for (w, h) in [(1400.0_f32, 900.0_f32), (800.0_f32, 600.0_f32)] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(w, h),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::TopBottomPanel::top("test_hdr").show(ctx, |ui| {
+                    app.render_header(ui);
+                });
+                app.render_potential_inspector(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_top_and_filter_bars(ui);
+                    app.render_session_assistant_bar(ui);
+                });
+            });
+        }
     }
 }
