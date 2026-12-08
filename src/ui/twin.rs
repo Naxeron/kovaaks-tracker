@@ -42,6 +42,8 @@ pub struct TwinViewState {
     pub global_mode: GlobalHuntMode,
     pub strangers_only: bool,
     pub show_modifiers: bool,
+    pub dna_collapsed: bool,
+    pub friend_filter: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -128,25 +130,20 @@ pub fn render_twin_view(
                 return;
             }
 
-            // 1. User Aiming DNA Card
+            // 1. User Aiming DNA Card (collapsible so twin comparison gets extra room when desired)
             render_user_dna_card(
                 ui,
                 content_w,
                 &friend_report.user_dna,
                 &mut state.show_modifiers,
+                &mut state.dna_collapsed,
             );
             ui.add_space(10.0);
 
-            // 2. Source switcher strip (Friends Offline vs Global Search)
+            // 2. Source & archetype segmented controls
             ui.horizontal_wrapped(|ui| {
-                let mut on_friends = state.source == TwinSourceTab::Friends;
-                let mut on_global = state.source == TwinSourceTab::Global;
+                ui.spacing_mut().item_spacing.x = 10.0;
                 let friends_label = format!("Friends ({})", friend_report.qualified_friends);
-                if theme::filter_chip(ui, &friends_label, &mut on_friends, theme::AUTOPLAY_GREEN)
-                    && on_friends
-                {
-                    state.source = TwinSourceTab::Friends;
-                }
                 let global_label = if global_status.running {
                     "Global Search (Scanning...)".to_string()
                 } else if let Some(rep) = global_report {
@@ -154,33 +151,20 @@ pub fn render_twin_view(
                 } else {
                     "Global Search (2.3M+)".to_string()
                 };
-                if theme::filter_chip(ui, &global_label, &mut on_global, theme::ORANGE)
-                    && on_global
-                {
-                    state.source = TwinSourceTab::Global;
-                }
+                let source_opts: &[(TwinSourceTab, &str, Color32)] = &[
+                    (TwinSourceTab::Friends, &friends_label, theme::AUTOPLAY_GREEN),
+                    (TwinSourceTab::Global, &global_label, theme::ORANGE),
+                ];
+                theme::segmented_control(ui, source_opts, &mut state.source, true);
 
-                ui.add_space(10.0);
                 if state.source == TwinSourceTab::Friends {
-                    let mut is_exact = state.friend_archetype == FriendArchetype::Exact;
-                    let mut is_dna = state.friend_archetype == FriendArchetype::AimDna;
-                    let mut is_nem = state.friend_archetype == FriendArchetype::Nemesis;
-                    if theme::filter_chip(ui, "Exact Twins", &mut is_exact, theme::LOG_TEXT)
-                        && is_exact
-                    {
-                        state.friend_archetype = FriendArchetype::Exact;
-                    }
-                    if theme::filter_chip(ui, "Aim-DNA / Style", &mut is_dna, theme::YELLOW)
-                        && is_dna
-                    {
-                        state.friend_archetype = FriendArchetype::AimDna;
-                    }
                     let nem_label = format!("Evil Twins ({})", friend_report.nemeses.len());
-                    if theme::filter_chip(ui, &nem_label, &mut is_nem, theme::PRIMARY_RED)
-                        && is_nem
-                    {
-                        state.friend_archetype = FriendArchetype::Nemesis;
-                    }
+                    let arch_opts: &[(FriendArchetype, &str, Color32)] = &[
+                        (FriendArchetype::Exact, "Exact Twins", theme::LOG_TEXT),
+                        (FriendArchetype::AimDna, "Aim-DNA / Style", theme::YELLOW),
+                        (FriendArchetype::Nemesis, &nem_label, theme::PRIMARY_RED),
+                    ];
+                    theme::segmented_control(ui, arch_opts, &mut state.friend_archetype, true);
                 }
             });
             ui.add_space(8.0);
@@ -211,6 +195,7 @@ fn render_user_dna_card(
     content_w: f32,
     dna: &UserAimDna,
     show_modifiers: &mut bool,
+    collapsed: &mut bool,
 ) {
     card_frame().show(ui, |ui| {
         let inner_w = (content_w - 22.0).max(200.0);
@@ -218,12 +203,33 @@ fn render_user_dna_card(
         ui.set_max_width(inner_w);
 
         ui.horizontal_wrapped(|ui| {
+            let toggle_icon = if *collapsed { "▶" } else { "▼" };
+            let toggle_resp = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(toggle_icon)
+                            .color(theme::TEXT_SECONDARY)
+                            .size(10.5),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .min_size(Vec2::new(18.0, 18.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if *collapsed {
+                    "Expand Your Aiming DNA chart"
+                } else {
+                    "Collapse Your Aiming DNA chart for more comparison space"
+                });
+            if toggle_resp.clicked() {
+                *collapsed = !*collapsed;
+            }
             ui.label(theme::bold_text(
                 "Your Aiming DNA",
                 13.5,
                 theme::TEXT_PRIMARY,
             ));
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
                     "{} played  ·  Expected: @1k Top {:.1}% · @10k Top {:.1}% · @100k Top {:.2}%",
@@ -235,10 +241,15 @@ fn render_user_dna_card(
                 .color(theme::TEXT_SECONDARY)
                 .size(11.5),
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::styled_checkbox(ui, show_modifiers, "Show modifiers");
-            });
+            if !*collapsed {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::styled_checkbox(ui, show_modifiers, "Show modifiers");
+                });
+            }
         });
+        if *collapsed {
+            return;
+        }
         ui.add_space(6.0);
 
         let visible: Vec<_> = dna
@@ -420,6 +431,7 @@ fn render_friends_section(
                     state.friend_archetype,
                     selected_idx,
                     &mut state.selected_friend,
+                    &mut state.friend_filter,
                 );
             });
             ui.vertical(|ui| {
@@ -442,6 +454,7 @@ fn render_friends_section(
             state.friend_archetype,
             selected_idx,
             &mut state.selected_friend,
+            &mut state.friend_filter,
         );
         ui.add_space(10.0);
         render_friend_spotlight_card(
@@ -595,6 +608,54 @@ impl HeadToHeadCols {
     }
 }
 
+fn add_aligned_row_cell(
+    ui: &mut egui::Ui,
+    w: f32,
+    h: f32,
+    align_right: bool,
+    text: RichText,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::empty());
+    let layout = if align_right {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    cell.add(
+        egui::Label::new(text)
+            .truncate()
+            .selectable(false)
+            .sense(Sense::empty()),
+    );
+}
+
+fn add_aligned_header_cell(
+    ui: &mut egui::Ui,
+    w: f32,
+    h: f32,
+    align_right: bool,
+    text: RichText,
+    tooltip: Option<&str>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let layout = if align_right {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    cell.add(
+        egui::Label::new(text)
+            .truncate()
+            .selectable(false)
+            .sense(Sense::empty()),
+    );
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
+}
+
 fn render_friend_rankings_card(
     ui: &mut egui::Ui,
     outer_w: f32,
@@ -602,21 +663,25 @@ fn render_friend_rankings_card(
     archetype: FriendArchetype,
     selected_idx: usize,
     selected_name: &mut Option<String>,
+    friend_filter: &mut String,
 ) {
-    let (title, score_hdr, accent) = match archetype {
+    let (title, score_hdr, score_tip, accent) = match archetype {
         FriendArchetype::Exact => (
-            "Exact Twins (same skill + same shape)",
+            "Exact Twins",
             "Exact",
+            "Combined skill-proximity and Aim-DNA shape similarity score (higher = closer overall twin).",
             theme::LOG_TEXT,
         ),
         FriendArchetype::AimDna => (
-            "Aim-DNA / Style Twins (same shape, any tier)",
+            "Aim-DNA / Style Twins",
             "DNA",
+            "Relative Aim-DNA shape match regardless of overall skill tier.",
             theme::YELLOW,
         ),
         FriendArchetype::Nemesis => (
-            "Evil Twins / Nemeses (same skill, opposite DNA)",
+            "Evil Twins / Nemeses",
             "Nemesis",
+            "Same skill tier with polar-opposite aiming strengths and weaknesses.",
             theme::PRIMARY_RED,
         ),
     };
@@ -626,8 +691,33 @@ fn render_friend_rankings_card(
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
 
-        ui.label(theme::bold_text(title, 12.5, theme::TEXT_PRIMARY));
-        ui.add_space(6.0);
+        let needle = friend_filter.trim().to_lowercase();
+        let filtered_rows: Vec<(usize, &FriendTwinRow)> = list
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| needle.is_empty() || r.friend.to_lowercase().contains(&needle))
+            .collect();
+
+        ui.horizontal(|ui| {
+            ui.label(theme::bold_text(title, 12.5, theme::TEXT_PRIMARY));
+            let count_txt = if needle.is_empty() {
+                format!("({})", list.len())
+            } else {
+                format!("({}/{})", filtered_rows.len(), list.len())
+            };
+            ui.label(RichText::new(count_txt).color(theme::TEXT_MUTED).size(11.0));
+            if list.len() > 10 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(friend_filter)
+                            .desired_width(120.0)
+                            .margin(Margin::symmetric(6, 2))
+                            .hint_text("Find friend..."),
+                    );
+                });
+            }
+        });
+        ui.add_space(5.0);
 
         // Reserve space for the vertical ScrollArea bar and share exact row width & columns
         // between header and rows so labels align pixel-for-pixel and never exceed the highlight rect.
@@ -643,28 +733,81 @@ fn render_friend_rankings_card(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         hdr.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
-        let hdr_lbl = |text: RichText| {
-            egui::Label::new(text)
-                .truncate()
-                .selectable(false)
-                .sense(Sense::empty())
-        };
-        hdr.add_sized([cols.rank, 16.0], hdr_lbl(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.name, 16.0], hdr_lbl(theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.score, 16.0], hdr_lbl(theme::bold_text(score_hdr, 10.5, accent)));
-        hdr.add_sized([cols.shared, 16.0], hdr_lbl(theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.gap, 16.0], hdr_lbl(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.rmse, 16.0], hdr_lbl(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.dna, 16.0], hdr_lbl(theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY)));
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.rank,
+            16.0,
+            true,
+            theme::bold_text("#", 10.5, theme::TEXT_SECONDARY),
+            None,
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.name,
+            16.0,
+            false,
+            theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY),
+            None,
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.score,
+            16.0,
+            true,
+            theme::bold_text(score_hdr, 10.5, accent),
+            Some(score_tip),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.shared,
+            16.0,
+            true,
+            theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY),
+            Some("Number of leaderboards where both you and this friend have synced ranks."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.gap,
+            16.0,
+            true,
+            theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY),
+            Some("Mean logit rank gap across shared scenarios (+ = you rank higher, - = they rank higher)."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.rmse,
+            16.0,
+            true,
+            theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY),
+            Some("Root-mean-square logit rank difference across shared scenarios (lower = closer head-to-head)."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.dna,
+            16.0,
+            true,
+            theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY),
+            Some("Cosine similarity of relative Aim-DNA shape (+1.0 = identical style, -1.0 = polar opposite)."),
+        );
         ui.separator();
+
+        if filtered_rows.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("No friends match that filter.")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(11.5),
+            );
+            return;
+        }
 
         egui::ScrollArea::vertical()
             .id_salt(("friend_twin_list", archetype as u8))
-            .max_height(430.0)
+            .max_height(460.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                for (i, row) in list.iter().take(25).enumerate() {
-                    let is_sel = i == selected_idx;
+                for (vis_idx, &(orig_idx, row)) in filtered_rows.iter().enumerate() {
+                    let is_sel = orig_idx == selected_idx;
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
                     resp.widget_info(|| {
@@ -682,7 +825,7 @@ fn render_friend_rankings_card(
                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
                     } else if resp.hovered() {
                         theme::SURFACE_HOVER
-                    } else if i % 2 == 1 {
+                    } else if vis_idx % 2 == 1 {
                         theme::ROW_ALT_BG
                     } else {
                         Color32::TRANSPARENT
@@ -720,57 +863,62 @@ fn render_friend_rankings_card(
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     child.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
-                    // Keep row labels inert (`selectable(false)` + `Sense::empty()`) so the
-                    // full clickable row underneath owns hover, cursor, and clicks.
-                    let row_lbl = |text: RichText| {
-                        egui::Label::new(text)
-                            .truncate()
-                            .selectable(false)
-                            .sense(Sense::empty())
-                    };
-                    child.add_sized(
-                        [cols.rank, 20.0],
-                        row_lbl(
-                            RichText::new(format!("{}", i + 1))
-                                .color(theme::TEXT_SECONDARY)
-                                .size(11.0),
-                        ),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.rank,
+                        20.0,
+                        true,
+                        RichText::new(format!("{}", orig_idx + 1))
+                            .color(theme::TEXT_MUTED)
+                            .size(11.0),
                     );
-                    child.add_sized(
-                        [cols.name, 20.0],
-                        row_lbl(theme::bold_text(&row.friend, 11.5, theme::TEXT_PRIMARY)),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.name,
+                        20.0,
+                        false,
+                        theme::bold_text(&row.friend, 11.5, theme::TEXT_PRIMARY),
                     );
-                    child.add_sized(
-                        [cols.score, 20.0],
-                        row_lbl(theme::bold_text(format!("{score_val:.1}"), 11.5, accent)),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.score,
+                        20.0,
+                        true,
+                        theme::bold_text(format!("{score_val:.1}"), 11.5, accent),
                     );
-                    child.add_sized(
-                        [cols.shared, 20.0],
-                        row_lbl(
-                            RichText::new(format_with_commas(row.overlap as i64))
-                                .color(theme::TEXT_SECONDARY)
-                                .size(11.0),
-                        ),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.shared,
+                        20.0,
+                        true,
+                        RichText::new(format_with_commas(row.overlap as i64))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.0),
                     );
-                    child.add_sized(
-                        [cols.gap, 20.0],
-                        row_lbl(
-                            RichText::new(format!("{:+.2}", row.mean_logit_diff))
-                                .color(theme::TEXT_SECONDARY)
-                                .size(11.0),
-                        ),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.gap,
+                        20.0,
+                        true,
+                        RichText::new(format!("{:+.2}", row.mean_logit_diff))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.0),
                     );
-                    child.add_sized(
-                        [cols.rmse, 20.0],
-                        row_lbl(
-                            RichText::new(format!("{:.2}", row.rmse_logit))
-                                .color(theme::TEXT_SECONDARY)
-                                .size(11.0),
-                        ),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.rmse,
+                        20.0,
+                        true,
+                        RichText::new(format!("{:.2}", row.rmse_logit))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.0),
                     );
-                    child.add_sized(
-                        [cols.dna, 20.0],
-                        row_lbl(RichText::new(dna_str).color(dna_col).size(11.2)),
+                    add_aligned_row_cell(
+                        &mut child,
+                        cols.dna,
+                        20.0,
+                        true,
+                        RichText::new(dna_str).color(dna_col).size(11.2),
                     );
 
                     if resp.clicked() {
@@ -833,15 +981,23 @@ fn render_friend_spotlight_card(
 
         let (h2h_title, h2h_rows) = match archetype {
             FriendArchetype::Nemesis => (
-                "Biggest Opposite Swings (click scenario to inspect)",
+                "Biggest Opposite Swings (click scenario to open in Tracker)",
                 row.divergent_scenarios.as_slice(),
             ),
             _ => (
-                "Closest Shared Ranks (click scenario to inspect)",
+                "Closest Shared Ranks (click scenario to open in Tracker)",
                 row.closest_scenarios.as_slice(),
             ),
         };
-        render_head_to_head_table(ui, inner_w, h2h_title, h2h_rows, &row.friend, actions);
+        render_head_to_head_table(
+            ui,
+            inner_w,
+            h2h_title,
+            h2h_rows,
+            &row.friend,
+            other_color,
+            actions,
+        );
     });
 }
 
@@ -861,21 +1017,20 @@ fn render_global_section(
 
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::bold_text("Mode:", 11.5, theme::TEXT_SECONDARY));
-            for mode in [
-                GlobalHuntMode::Exact,
-                GlobalHuntMode::Mentor,
-                GlobalHuntMode::Padawan,
-            ] {
-                let mut active = state.global_mode == mode;
-                let color = match mode {
-                    GlobalHuntMode::Exact => theme::ORANGE,
-                    GlobalHuntMode::Mentor => theme::AUTOPLAY_GREEN,
-                    GlobalHuntMode::Padawan => theme::LOG_TEXT,
-                };
-                if theme::filter_chip(ui, mode.label(), &mut active, color) && active {
-                    state.global_mode = mode;
-                }
-            }
+            let mode_opts: &[(GlobalHuntMode, &str, Color32)] = &[
+                (GlobalHuntMode::Exact, GlobalHuntMode::Exact.label(), theme::ORANGE),
+                (
+                    GlobalHuntMode::Mentor,
+                    GlobalHuntMode::Mentor.label(),
+                    theme::AUTOPLAY_GREEN,
+                ),
+                (
+                    GlobalHuntMode::Padawan,
+                    GlobalHuntMode::Padawan.label(),
+                    theme::LOG_TEXT,
+                ),
+            ];
+            theme::segmented_control(ui, mode_opts, &mut state.global_mode, !status.running);
             ui.add_space(6.0);
             theme::styled_checkbox(ui, &mut state.strangers_only, "Strangers only");
 
@@ -944,9 +1099,22 @@ fn render_global_section(
     });
 
     let Some(rep) = report else {
+        if !status.running {
+            ui.add_space(10.0);
+            render_global_empty_guide(ui, content_w, state.global_mode);
+        }
         return;
     };
     if rep.results.is_empty() {
+        ui.add_space(10.0);
+        card_frame().show(ui, |ui| {
+            ui.set_width((content_w - 22.0).max(200.0));
+            ui.label(
+                RichText::new("No live-verified global matches met the overlap threshold for this scan. Try toggling 'Strangers only' or running another mode.")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            );
+        });
         return;
     }
 
@@ -1023,20 +1191,70 @@ fn render_global_rankings_card(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         hdr.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
-        let hdr_lbl = |text: RichText| {
-            egui::Label::new(text)
-                .truncate()
-                .selectable(false)
-                .sense(Sense::empty())
-        };
-        hdr.add_sized([cols.rank, 16.0], hdr_lbl(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.name, 16.0], hdr_lbl(theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.score, 16.0], hdr_lbl(theme::bold_text("Match", 10.5, theme::ORANGE)));
-        hdr.add_sized([cols.live, 16.0], hdr_lbl(theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.gap, 16.0], hdr_lbl(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.rmse, 16.0], hdr_lbl(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.resid, 16.0], hdr_lbl(theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY)));
-        hdr.add_sized([cols.dna, 16.0], hdr_lbl(theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY)));
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.rank,
+            16.0,
+            true,
+            theme::bold_text("#", 10.5, theme::TEXT_SECONDARY),
+            None,
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.name,
+            16.0,
+            false,
+            theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY),
+            None,
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.score,
+            16.0,
+            true,
+            theme::bold_text("Match", 10.5, theme::ORANGE),
+            Some("Composite live-verified twin match score."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.live,
+            16.0,
+            true,
+            theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY),
+            Some("Number of anchor leaderboards verified live."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.gap,
+            16.0,
+            true,
+            theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY),
+            Some("Mean logit rank gap across live-verified anchors."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.rmse,
+            16.0,
+            true,
+            theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY),
+            Some("Root-mean-square logit rank spread across verified anchors."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.resid,
+            16.0,
+            true,
+            theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY),
+            Some("Correlation of scenario-by-scenario residual strengths."),
+        );
+        add_aligned_header_cell(
+            &mut hdr,
+            cols.dna,
+            16.0,
+            true,
+            theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY),
+            Some("Aim-DNA sub-tag shape cosine similarity."),
+        );
         ui.separator();
 
         for (i, row) in rep.results.iter().enumerate() {
@@ -1085,24 +1303,22 @@ fn render_global_rankings_card(
                     .layout(Layout::left_to_right(Align::Center)),
             );
             child.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
-            let row_lbl = |text: RichText| {
-                egui::Label::new(text)
-                    .truncate()
-                    .selectable(false)
-                    .sense(Sense::empty())
-            };
-            child.add_sized(
-                [cols.rank, 20.0],
-                row_lbl(
-                    RichText::new(format!("{}", i + 1))
-                        .color(theme::TEXT_SECONDARY)
-                        .size(11.0),
-                ),
+            add_aligned_row_cell(
+                &mut child,
+                cols.rank,
+                20.0,
+                true,
+                RichText::new(format!("{}", i + 1))
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
             );
             let tag_suffix = if row.is_friend { " [F]" } else { "" };
-            child.add_sized(
-                [cols.name, 20.0],
-                row_lbl(theme::bold_text(
+            add_aligned_row_cell(
+                &mut child,
+                cols.name,
+                20.0,
+                false,
+                theme::bold_text(
                     format!("{}{tag_suffix}", row.webapp_username),
                     11.5,
                     if row.is_friend {
@@ -1110,59 +1326,62 @@ fn render_global_rankings_card(
                     } else {
                         theme::TEXT_PRIMARY
                     },
-                )),
-            );
-            child.add_sized(
-                [cols.score, 20.0],
-                row_lbl(theme::bold_text(
-                    format!("{:.1}", row.live_exact_score),
-                    11.5,
-                    theme::ORANGE,
-                )),
-            );
-            child.add_sized(
-                [cols.live, 20.0],
-                row_lbl(
-                    RichText::new(format!("{}", row.live_shared))
-                        .color(theme::TEXT_SECONDARY)
-                        .size(11.0),
                 ),
             );
-            child.add_sized(
-                [cols.gap, 20.0],
-                row_lbl(
-                    RichText::new(
-                        row.live_mean_diff
-                            .map(|v| format!("{v:+.2}"))
-                            .unwrap_or_else(|| "—".to_string()),
-                    )
+            add_aligned_row_cell(
+                &mut child,
+                cols.score,
+                20.0,
+                true,
+                theme::bold_text(format!("{:.1}", row.live_exact_score), 11.5, theme::ORANGE),
+            );
+            add_aligned_row_cell(
+                &mut child,
+                cols.live,
+                20.0,
+                true,
+                RichText::new(format!("{}", row.live_shared))
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                ),
             );
-            child.add_sized(
-                [cols.rmse, 20.0],
-                row_lbl(
-                    RichText::new(
-                        row.live_rmse
-                            .map(|v| format!("{v:.2}"))
-                            .unwrap_or_else(|| "—".to_string()),
-                    )
-                    .color(theme::TEXT_SECONDARY)
-                    .size(11.0),
-                ),
+            add_aligned_row_cell(
+                &mut child,
+                cols.gap,
+                20.0,
+                true,
+                RichText::new(
+                    row.live_mean_diff
+                        .map(|v| format!("{v:+.2}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .color(theme::TEXT_SECONDARY)
+                .size(11.0),
             );
-            child.add_sized(
-                [cols.resid, 20.0],
-                row_lbl(
-                    RichText::new(
-                        row.live_resid_corr
-                            .map(|v| format!("{v:+.2}"))
-                            .unwrap_or_else(|| "—".to_string()),
-                    )
-                    .color(theme::TEXT_SECONDARY)
-                    .size(11.0),
-                ),
+            add_aligned_row_cell(
+                &mut child,
+                cols.rmse,
+                20.0,
+                true,
+                RichText::new(
+                    row.live_rmse
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .color(theme::TEXT_SECONDARY)
+                .size(11.0),
+            );
+            add_aligned_row_cell(
+                &mut child,
+                cols.resid,
+                20.0,
+                true,
+                RichText::new(
+                    row.live_resid_corr
+                        .map(|v| format!("{v:+.2}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .color(theme::TEXT_SECONDARY)
+                .size(11.0),
             );
             let best_dna = row.live_dna_cos.or(row.tp_dna_cos);
             let dna_col = match best_dna {
@@ -1170,17 +1389,18 @@ fn render_global_rankings_card(
                 Some(c) if c <= -0.25 => theme::PRIMARY_RED,
                 _ => theme::TEXT_SECONDARY,
             };
-            child.add_sized(
-                [cols.dna, 20.0],
-                row_lbl(
-                    RichText::new(
-                        best_dna
-                            .map(|v| format!("{v:+.2}"))
-                            .unwrap_or_else(|| "—".to_string()),
-                    )
-                    .color(dna_col)
-                    .size(11.2),
-                ),
+            add_aligned_row_cell(
+                &mut child,
+                cols.dna,
+                20.0,
+                true,
+                RichText::new(
+                    best_dna
+                        .map(|v| format!("{v:+.2}"))
+                        .unwrap_or_else(|| "—".to_string()),
+                )
+                .color(dna_col)
+                .size(11.2),
             );
 
             if resp.clicked() {
@@ -1292,9 +1512,10 @@ fn render_global_spotlight_card(
         render_head_to_head_table(
             ui,
             inner_w,
-            "Live-Verified Head-to-Head Ranks (click scenario to jump)",
+            "Live-Verified Head-to-Head Ranks (click scenario to open in Tracker)",
             &row.sample_live_pairs,
             &row.webapp_username,
+            theme::ORANGE,
             actions,
         );
     });
@@ -1436,12 +1657,106 @@ fn paint_subtag_comparison_chart(
     }
 }
 
+fn render_global_empty_guide(ui: &mut egui::Ui, content_w: f32, active_mode: GlobalHuntMode) {
+    let cards: &[(GlobalHuntMode, &str, &str, Color32)] = &[
+        (
+            GlobalHuntMode::Exact,
+            "Exact Twin",
+            "Scans ~26 diverse anchor leaderboards right around your own ranks to find players matching both your skill tier and your Aim-DNA shape.",
+            theme::ORANGE,
+        ),
+        (
+            GlobalHuntMode::Mentor,
+            "Pro Mentor (+1.2)",
+            "Shifts the search window +1.2 logits above your ranks to surface stronger aimers who share your exact style so you can study their playlists & scores.",
+            theme::AUTOPLAY_GREEN,
+        ),
+        (
+            GlobalHuntMode::Padawan,
+            "Padawan (-1.2)",
+            "Shifts the search window -1.2 logits below your ranks to spot rising players developing the same aim profile as yours.",
+            theme::LOG_TEXT,
+        ),
+    ];
+
+    let gap = 10.0;
+    if content_w >= 760.0 {
+        let card_w = ((content_w - gap * 2.0) / 3.0).max(200.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &(mode, title, desc, accent) in cards {
+                let is_active = mode == active_mode;
+                ui.vertical(|ui| {
+                    ui.set_width(card_w);
+                    ui.set_max_width(card_w);
+                    Frame::new()
+                        .fill(theme::INPUT_BG)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_active {
+                                accent.gamma_multiply(0.85)
+                            } else {
+                                theme::BORDER_COLOR
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            let inner_w = (card_w - 26.0).max(160.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height(92.0);
+                            ui.horizontal(|ui| {
+                                ui.label(theme::bold_text(title, 12.5, accent));
+                                if is_active {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new("Selected")
+                                                .color(accent)
+                                                .size(10.0),
+                                        );
+                                    });
+                                }
+                            });
+                            ui.add_space(5.0);
+                            ui.label(RichText::new(desc).color(theme::TEXT_SECONDARY).size(11.3));
+                        });
+                });
+            }
+        });
+    } else {
+        for &(mode, title, desc, accent) in cards {
+            let is_active = mode == active_mode;
+            Frame::new()
+                .fill(theme::INPUT_BG)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if is_active {
+                        accent.gamma_multiply(0.85)
+                    } else {
+                        theme::BORDER_COLOR
+                    },
+                ))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width((content_w - 26.0).max(200.0));
+                    ui.label(theme::bold_text(title, 12.0, accent));
+                    ui.add_space(3.0);
+                    ui.label(RichText::new(desc).color(theme::TEXT_SECONDARY).size(11.2));
+                });
+            ui.add_space(6.0);
+        }
+    }
+}
+
 fn render_head_to_head_table(
     ui: &mut egui::Ui,
     width: f32,
     title: &str,
     rows: &[HeadToHeadRow],
     other_name: &str,
+    other_color: Color32,
     actions: &mut TwinActions,
 ) {
     ui.label(theme::bold_text(title, 11.5, theme::TEXT_PRIMARY));
@@ -1464,24 +1779,30 @@ fn render_head_to_head_table(
             .layout(Layout::left_to_right(Align::Center)),
     );
     hdr.spacing_mut().item_spacing.x = H2H_COL_GAP;
-    let hdr_lbl = |text: RichText| {
-        egui::Label::new(text)
-            .truncate()
-            .selectable(false)
-            .sense(Sense::empty())
-    };
-    hdr.add_sized([cols.play, 16.0], hdr_lbl(RichText::new("")));
-    hdr.add_sized(
-        [cols.name, 16.0],
-        hdr_lbl(theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY)),
+    add_aligned_header_cell(&mut hdr, cols.play, 16.0, false, RichText::new(""), None);
+    add_aligned_header_cell(
+        &mut hdr,
+        cols.name,
+        16.0,
+        false,
+        theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY),
+        None,
     );
-    hdr.add_sized(
-        [cols.rank, 16.0],
-        hdr_lbl(theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT)),
+    add_aligned_header_cell(
+        &mut hdr,
+        cols.rank,
+        16.0,
+        true,
+        theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT),
+        None,
     );
-    hdr.add_sized(
-        [cols.rank, 16.0],
-        hdr_lbl(theme::bold_text(other_name, 10.5, theme::ORANGE)),
+    add_aligned_header_cell(
+        &mut hdr,
+        cols.rank,
+        16.0,
+        true,
+        theme::bold_text(other_name, 10.5, other_color),
+        None,
     );
     ui.separator();
 
@@ -1513,48 +1834,45 @@ fn render_head_to_head_table(
             play_clicked = true;
             actions.play_scenario = Some(r.scenario_name.clone());
         }
-        let row_lbl = |text: RichText| {
-            egui::Label::new(text)
-                .truncate()
-                .selectable(false)
-                .sense(Sense::empty())
-        };
-        child.add_sized(
-            [cols.name, 18.0],
-            row_lbl(
-                RichText::new(&r.scenario_name)
-                    .color(theme::TEXT_PRIMARY)
-                    .size(11.0),
-            ),
-        );
-        child.add_sized(
-            [cols.rank, 18.0],
-            row_lbl(
-                RichText::new(format!(
-                    "#{} ({})",
-                    format_with_commas(r.user_rank),
-                    format_top_pct(r.user_rank, r.entries),
-                ))
+        add_aligned_row_cell(
+            &mut child,
+            cols.name,
+            18.0,
+            false,
+            RichText::new(&r.scenario_name)
                 .color(theme::TEXT_PRIMARY)
-                .size(10.8),
-            ),
+                .size(11.0),
+        );
+        add_aligned_row_cell(
+            &mut child,
+            cols.rank,
+            18.0,
+            true,
+            RichText::new(format!(
+                "#{} ({})",
+                format_with_commas(r.user_rank),
+                format_top_pct(r.user_rank, r.entries),
+            ))
+            .color(theme::TEXT_PRIMARY)
+            .size(10.8),
         );
         let other_better = r.other_rank < r.user_rank;
-        child.add_sized(
-            [cols.rank, 18.0],
-            row_lbl(
-                RichText::new(format!(
-                    "#{} ({})",
-                    format_with_commas(r.other_rank),
-                    format_top_pct(r.other_rank, r.entries),
-                ))
-                .color(if other_better {
-                    theme::ORANGE
-                } else {
-                    theme::AUTOPLAY_GREEN
-                })
-                .size(10.8),
-            ),
+        add_aligned_row_cell(
+            &mut child,
+            cols.rank,
+            18.0,
+            true,
+            RichText::new(format!(
+                "#{} ({})",
+                format_with_commas(r.other_rank),
+                format_top_pct(r.other_rank, r.entries),
+            ))
+            .color(if other_better {
+                other_color
+            } else {
+                theme::AUTOPLAY_GREEN
+            })
+            .size(10.8),
         );
 
         let clicked = resp.clicked();

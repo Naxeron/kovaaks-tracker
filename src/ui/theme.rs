@@ -14,8 +14,10 @@ pub const INPUT_BG: Color32 = Color32::from_rgb(22, 22, 29); // #16161d
 pub const SURFACE_COLOR: Color32 = Color32::from_rgb(36, 37, 48); // #242530
 pub const HEADER_ROW_BG: Color32 = Color32::from_rgb(32, 33, 43); // #20212b
 pub const SURFACE_HOVER: Color32 = Color32::from_rgb(48, 50, 65); // #303241
+pub const SEGMENT_BG: Color32 = Color32::from_rgb(20, 21, 28); // #14151c
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 228, 234); // #e4e4ea
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(168, 170, 182); // #a8aab6
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(126, 129, 148); // #7e8194
 pub const BORDER_COLOR: Color32 = Color32::from_rgb(63, 64, 80); // #3f4050
 pub const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(50, 51, 64, 255);
 pub const PRIMARY_RED: Color32 = Color32::from_rgb(242, 66, 93); // #f2425d
@@ -266,6 +268,9 @@ pub fn apply_theme(ctx: &egui::Context) {
         visuals,
         ..Style::default()
     };
+    // Prevent read-only UI labels (titles, stats, Inspector values, status text) from flashing
+    // a text-selection I-beam cursor on hover. Editable inputs and the Log viewer remain selectable.
+    style.interaction.selectable_labels = false;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.text_edit_width = 240.0;
@@ -310,6 +315,8 @@ pub enum ButtonIcon {
     ChevronRight,
     ChevronDown,
     Close,
+    Columns,
+    Sidebar,
 }
 
 fn draw_vector_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: ButtonIcon, color: Color32) {
@@ -398,6 +405,33 @@ fn draw_vector_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Butt
                 stroke,
             );
         }
+        ButtonIcon::Columns => {
+            let half = size * 0.38;
+            let stroke = Stroke::new(1.3_f32, color);
+            let outer = Rect::from_center_size(center, Vec2::new(half * 2.1, half * 1.8));
+            painter.rect_stroke(outer, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let third = outer.width() / 3.0;
+            for step in [1.0, 2.0] {
+                let x = outer.left() + third * step;
+                painter.line_segment([Pos2::new(x, outer.top() + 1.0), Pos2::new(x, outer.bottom() - 1.0)], stroke);
+            }
+        }
+        ButtonIcon::Sidebar => {
+            let half = size * 0.38;
+            let stroke = Stroke::new(1.3_f32, color);
+            let outer = Rect::from_center_size(center, Vec2::new(half * 2.1, half * 1.8));
+            painter.rect_stroke(outer, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            let split_x = outer.right() - outer.width() * 0.36;
+            painter.line_segment(
+                [Pos2::new(split_x, outer.top() + 1.0), Pos2::new(split_x, outer.bottom() - 1.0)],
+                stroke,
+            );
+            let pane = Rect::from_min_max(
+                Pos2::new(split_x + 1.0, outer.top() + 1.5),
+                Pos2::new(outer.right() - 1.5, outer.bottom() - 1.5),
+            );
+            painter.rect_filled(pane, CornerRadius::ZERO, color.gamma_multiply(0.45));
+        }
     }
 }
 
@@ -438,6 +472,16 @@ impl ButtonStyle {
             border: Stroke::new(1.0_f32, BORDER_COLOR),
             fg: TEXT_PRIMARY,
             bold: false,
+            enabled: true,
+        }
+    }
+
+    pub fn accent_outline(accent: Color32) -> Self {
+        Self {
+            fill: Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
+            border: Stroke::new(1.0_f32, accent.gamma_multiply(0.85)),
+            fg: accent,
+            bold: true,
             enabled: true,
         }
     }
@@ -487,6 +531,8 @@ pub fn icon_button(
             ButtonIcon::Gear => "Settings",
             ButtonIcon::ChevronRight | ButtonIcon::ChevronDown => "Toggle",
             ButtonIcon::Close => "Close",
+            ButtonIcon::Columns => "Columns",
+            ButtonIcon::Sidebar => "Inspector",
         });
         egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible_label)
     });
@@ -637,37 +683,240 @@ pub fn paint_dashed_underline(painter: &egui::Painter, rect: Rect, color: Color3
     }
 }
 
-/// Colored pill toggle button matching the filter bar chips.
+/// Contrast-aware ink color for text painted over a solid `accent` fill.
+pub fn ink_on_accent(accent: Color32) -> Color32 {
+    let luma = 0.299 * f32::from(accent.r())
+        + 0.587 * f32::from(accent.g())
+        + 0.114 * f32::from(accent.b());
+    if luma > 150.0 {
+        Color32::from_rgb(20, 20, 28)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Top-level navigation tab with a clean active underline & soft tint (distinct from filter chips).
+pub fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) -> bool {
+    let font = if active {
+        FontId::new(12.5, bold_family())
+    } else {
+        FontId::proportional(12.5)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let pad_x = 12.0;
+    let total_w = galley.size().x + pad_x * 2.0;
+    let total_h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let bg = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28)
+    } else if resp.hovered() {
+        SURFACE_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        Color32::WHITE
+    } else if resp.hovered() {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    if active {
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.left() + 8.0, rect.bottom() - 2.5),
+            Pos2::new(rect.right() - 8.0, rect.bottom() - 0.5),
+        );
+        painter.rect_filled(bar, CornerRadius::same(1), accent);
+    }
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5 - if active { 1.0 } else { 0.0 },
+    );
+    painter.galley(text_pos, galley, fg);
+
+    resp.clicked()
+}
+
+/// Joined 1-of-N segmented control inside a dark recessed track (for radio modes & sub-views).
+///
+/// Computes its exact intrinsic width upfront and renders options strictly left-to-right so
+/// it hugs its contents tightly even when placed inside a `Layout::right_to_left` toolbar.
+pub fn segmented_control<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    options: &[(T, &str, Color32)],
+    current: &mut T,
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    let pad_x = 9.0;
+    let gap = 2.0;
+    let seg_h = 22.0;
+    let frame_pad = 2.0;
+
+    let items: Vec<(T, &str, Color32, bool, std::sync::Arc<egui::Galley>, f32)> = options
+        .iter()
+        .map(|&(val, label, accent)| {
+            let is_active = *current == val;
+            let font = if is_active {
+                FontId::new(11.5, bold_family())
+            } else {
+                FontId::proportional(11.5)
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+            let w = (galley.size().x + pad_x * 2.0).ceil();
+            (val, label, accent, is_active, galley, w)
+        })
+        .collect();
+
+    let inner_w: f32 = items.iter().map(|i| i.5).sum::<f32>()
+        + gap * items.len().saturating_sub(1) as f32;
+    let outer_size = Vec2::new(inner_w + frame_pad * 2.0, seg_h + frame_pad * 2.0);
+    let (outer_rect, _) = ui.allocate_exact_size(outer_size, Sense::hover());
+
+    ui.painter().rect(
+        outer_rect,
+        CornerRadius::same(5),
+        SEGMENT_BG,
+        Stroke::new(1.0_f32, BORDER_COLOR),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut x = outer_rect.left() + frame_pad;
+    let y = outer_rect.top() + frame_pad;
+    for (idx, (val, label, accent, is_active, galley, w)) in items.into_iter().enumerate() {
+        let rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, seg_h));
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(rect, ui.id().with(("seg_opt", idx, label)), sense);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, is_active, label)
+        });
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let (fill, stroke, fg) = if is_active {
+            if enabled {
+                (
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44),
+                    Stroke::new(1.0_f32, accent.gamma_multiply(0.9)),
+                    Color32::WHITE,
+                )
+            } else {
+                (SURFACE_COLOR, Stroke::new(1.0_f32, BORDER_COLOR), TEXT_MUTED)
+            }
+        } else if enabled && resp.hovered() {
+            (SURFACE_HOVER, Stroke::NONE, TEXT_PRIMARY)
+        } else {
+            (
+                Color32::TRANSPARENT,
+                Stroke::NONE,
+                if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
+            )
+        };
+
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT || stroke != Stroke::NONE {
+            painter.rect(
+                rect,
+                CornerRadius::same(3),
+                fill,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_pos = Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+
+        if enabled && resp.clicked() && !is_active {
+            *current = val;
+            changed = true;
+        }
+        x += w + gap;
+    }
+
+    changed
+}
+
+/// Multi-select filter toggle chip: quiet neutral outline with a subtle accent dot when OFF,
+/// and vivid semantic accent fill when ON so active filters pop cleanly.
 pub fn filter_chip(
     ui: &mut egui::Ui,
     label: &str,
     active: &mut bool,
     accent: Color32,
 ) -> bool {
-    let (fill, text_color) = if *active {
-        let luma = 0.299 * f32::from(accent.r())
-            + 0.587 * f32::from(accent.g())
-            + 0.114 * f32::from(accent.b());
-        let ink = if luma > 150.0 {
-            Color32::from_rgb(20, 20, 28)
-        } else {
-            Color32::WHITE
-        };
-        (accent, ink)
+    let font = if *active {
+        FontId::new(12.0, bold_family())
     } else {
-        (Color32::TRANSPARENT, accent)
+        FontId::proportional(12.0)
     };
-    let stroke_color = if *active {
-        accent
-    } else {
-        accent.gamma_multiply(0.75)
-    };
-    let btn = egui::Button::new(bold_text(label, 12.0, text_color))
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, stroke_color))
-        .corner_radius(CornerRadius::same(4));
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let dot_r = 3.0_f32;
+    let dot_lead = if *active { 0.0 } else { dot_r * 2.0 + 5.0 };
+    let pad_x = 9.0;
+    let total_w = pad_x * 2.0 + dot_lead + galley.size().x;
+    let total_h = 26.0;
 
-    let resp = ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, *active, label)
+    });
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let (fill, stroke_col, fg) = if *active {
+        let base_fill = if hovered {
+            accent.linear_multiply(1.08)
+        } else {
+            accent
+        };
+        (base_fill, accent, ink_on_accent(accent))
+    } else if hovered {
+        (SURFACE_HOVER, accent.gamma_multiply(0.65), TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, BORDER_COLOR, TEXT_SECONDARY)
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+
+    if !*active {
+        let dot_center = Pos2::new(rect.left() + pad_x + dot_r, rect.center().y);
+        painter.circle_filled(dot_center, dot_r, accent.gamma_multiply(0.85));
+    }
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + dot_lead,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+
     if resp.clicked() {
         *active = !*active;
         return true;
@@ -675,36 +924,100 @@ pub fn filter_chip(
     false
 }
 
+/// Compact secondary button (22px tall) for dense toolbars, inspector actions, and chart footers.
+pub fn compact_secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(label)
+            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED })
+            .size(11.5),
+    )
+    .fill(Color32::TRANSPARENT)
+    .stroke(Stroke::new(1.0_f32, BORDER_COLOR))
+    .min_size(Vec2::new(0.0, 23.0))
+    .corner_radius(CornerRadius::same(4));
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Compact solid accent button (22-24px tall) for inline Play/CTA triggers inside cards.
+pub fn compact_action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    enabled: bool,
+) -> egui::Response {
+    let fg = if enabled {
+        ink_on_accent(fill)
+    } else {
+        TEXT_MUTED
+    };
+    let btn = egui::Button::new(bold_text(label, 11.5, fg))
+        .fill(if enabled { fill } else { SURFACE_COLOR })
+        .stroke(Stroke::NONE)
+        .min_size(Vec2::new(0.0, 23.0))
+        .corner_radius(CornerRadius::same(4));
+    let resp = ui.add_enabled(enabled, btn);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
 /// Crisp custom-drawn checkbox with KovaaKs red accent fill and vector checkmark.
 pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
+    styled_checkbox_enabled(ui, checked, label, true)
+}
+
+/// Custom-drawn checkbox that can be visually dimmed and non-interactive when `enabled` is false.
+pub fn styled_checkbox_enabled(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let box_size = 16.0;
-        let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), sense);
         box_resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
         });
+        let label_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
         let lbl_resp = ui.add(
-            egui::Label::new(RichText::new(label).color(TEXT_PRIMARY).size(12.0))
+            egui::Label::new(RichText::new(label).color(label_color).size(12.0))
                 .selectable(false)
-                .sense(Sense::click()),
+                .sense(sense),
         );
         let resp = box_resp.union(lbl_resp);
-        if resp.hovered() {
+        if enabled && resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.clicked() {
+        if enabled && resp.clicked() {
             *checked = !*checked;
         }
 
-        let fill = if *checked {
+        let fill = if !enabled {
+            if *checked {
+                Color32::from_rgb(84, 52, 62)
+            } else {
+                INPUT_BG
+            }
+        } else if *checked {
             PRIMARY_RED
         } else if resp.hovered() {
             SURFACE_HOVER
         } else {
             INPUT_BG
         };
-        let border_color = if *checked {
+        let border_color = if !enabled {
+            BORDER_COLOR.gamma_multiply(0.6)
+        } else if *checked {
             PRIMARY_RED
         } else if resp.hovered() {
             TEXT_SECONDARY
@@ -721,7 +1034,10 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> eg
         );
         if *checked {
             let c = box_rect.center();
-            let check_stroke = Stroke::new(1.8_f32, Color32::WHITE);
+            let check_stroke = Stroke::new(
+                1.8_f32,
+                if enabled { Color32::WHITE } else { TEXT_MUTED },
+            );
             let p1 = Pos2::new(c.x - 4.0, c.y + 0.2);
             let p2 = Pos2::new(c.x - 1.2, c.y + 3.2);
             let p3 = Pos2::new(c.x + 4.2, c.y - 3.0);
@@ -731,6 +1047,73 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> eg
         resp
     })
     .inner
+}
+
+/// Compact 26px toolbar button with a vector icon and label (matches `filter_chip` height).
+pub fn toolbar_toggle_button(
+    ui: &mut egui::Ui,
+    icon: ButtonIcon,
+    label: &str,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    let icon_size = 13.0;
+    let pad_x = 9.0;
+    let gap = 6.0;
+    let font = if active {
+        FontId::new(12.0, bold_family())
+    } else {
+        FontId::proportional(12.0)
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let total_w = pad_x * 2.0 + icon_size + gap + galley.size().x;
+    let total_h = 26.0;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label)
+    });
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let (fill, stroke_col, fg) = if active {
+        (
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+            accent.gamma_multiply(0.9),
+            Color32::WHITE,
+        )
+    } else if hovered {
+        (SURFACE_HOVER, TEXT_SECONDARY, TEXT_PRIMARY)
+    } else {
+        (Color32::TRANSPARENT, BORDER_COLOR, TEXT_SECONDARY)
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+    let icon_center = Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y);
+    draw_vector_icon(
+        painter,
+        icon_center,
+        icon_size,
+        icon,
+        if active { accent } else { fg },
+    );
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + icon_size + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    resp
 }
 
 /// Compact borderless icon button for modal close (`×`).

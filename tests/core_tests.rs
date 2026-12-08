@@ -2436,11 +2436,21 @@ fn test_column_picker_headless_rendering_and_interactions() {
     let minimal = Some(vec!["Scenario".to_string()]);
     assert_eq!(click_picker(&minimal, none_pos), None);
 
+    // Quick preset row right below header: "Climb" and "Friends" presets.
+    let climb_pos = egui::pos2(menu_rect.left() + 72.0, menu_rect.top() + 34.0);
+    assert_eq!(click_picker(&vis, climb_pos), Some(ColumnMenuAction::PresetClimb));
+
+    let friends_pos = egui::pos2(menu_rect.left() + 122.0, menu_rect.top() + 34.0);
+    assert_eq!(
+        click_picker(&vis, friends_pos),
+        Some(ColumnMenuAction::PresetFriends)
+    );
+
     // Clicking the pinned "Scenario" row is a no-op, while clicking "Entry Count" right below it toggles.
-    let scenario_pos = egui::pos2(menu_rect.center().x, menu_rect.top() + 56.0);
+    let scenario_pos = egui::pos2(menu_rect.center().x, menu_rect.top() + 80.0);
     assert_eq!(click_picker(&vis, scenario_pos), None);
 
-    let entry_count_pos = egui::pos2(menu_rect.center().x, menu_rect.top() + 81.0);
+    let entry_count_pos = egui::pos2(menu_rect.center().x, menu_rect.top() + 104.0);
     assert_eq!(
         click_picker(&vis, entry_count_pos),
         Some(ColumnMenuAction::Toggle("Entry Count".to_string()))

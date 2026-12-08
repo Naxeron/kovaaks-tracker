@@ -191,14 +191,44 @@ fn wgpu_supports_hidpi_scaling_and_interactive_tab_clicks() {
     assert_eq!(harness.state().active_tab(), ActiveTab::AimerTwin);
     assert_non_trivial_image(&mut harness, 1200, 900, None);
 
-    // Click the "Inspector" chip inside the Aimer Twin header.
+    // Inspector toggle is scoped exclusively to the Tracker tab (never clutters Analytics or Aimer Twin).
+    assert!(
+        harness.query_all_by_label("Inspector").next().is_none(),
+        "Inspector toggle must not appear on the Aimer Twin tab"
+    );
+
+    // Switch back to Tracker and toggle the Inspector there.
+    harness
+        .query_all_by_label("Tracker")
+        .next()
+        .expect("Tracker tab button should be queryable")
+        .simulate_click();
+    harness.run_steps(3);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
+
     harness
         .query_all_by_label("Inspector")
         .next()
-        .expect("Inspector toggle chip should be queryable")
+        .expect("Inspector toggle should be queryable on Tracker tab")
         .simulate_click();
     harness.run_steps(3);
     assert!(harness.state().is_inspector_open());
+
+    // Switching to Analytics keeps the Inspector hidden from the viewport while preserving user preference.
+    harness
+        .query_all_by_label("Analytics")
+        .next()
+        .expect("Analytics tab button should be queryable")
+        .simulate_click();
+    harness.run_steps(3);
+    assert!(
+        harness.query_all_by_label("Inspector").next().is_none(),
+        "Inspector toggle must not appear on the Analytics tab"
+    );
+    assert!(
+        find_node(&harness, "Potential Inspector").is_none(),
+        "Potential Inspector side panel must stay hidden on Analytics"
+    );
 
     harness.state_mut().shutdown_background();
 }
@@ -561,6 +591,49 @@ fn interactive_tracker_workflows_search_sort_right_click_and_modals() {
     assert!(harness.state().is_settings_modal_open());
     press_key(&mut harness, Key::Escape);
     assert!(!harness.state().is_settings_modal_open());
+
+    // 6. Discoverable "Columns" button toggles the column picker popover cleanly.
+    let cols_btn = find_node(&harness, "Columns (").expect("Columns button should exist");
+    assert_eq!(
+        hover_pos(&mut harness, cols_btn.rect.center(), 2),
+        CursorIcon::PointingHand
+    );
+    click_pos(&mut harness, cols_btn.rect.center());
+    assert!(harness.state().is_column_menu_open());
+    press_key(&mut harness, Key::Escape);
+    assert!(!harness.state().is_column_menu_open());
+
+    // 7. Clear search via inline "Clear" button restores full row count.
+    let clear_btn = find_node(&harness, "Clear").expect("Search Clear button should exist");
+    click_pos(&mut harness, clear_btn.rect.center());
+    assert_eq!(harness.state().search_query(), "");
+    assert_eq!(harness.state().filtered_row_count(), before_count);
+
+    // 8. Keyboard shortcuts: I toggles Inspector on Tracker, 2/3/1 switch tabs, ArrowDown moves row.
+    assert!(!harness.state().is_inspector_open());
+    press_key(&mut harness, Key::I);
+    assert!(harness.state().is_inspector_open());
+    assert!(find_node(&harness, "Potential Inspector").is_some());
+
+    // Tab 2 (Analytics) hides the Inspector panel and shows the inline "Inspect in Tracker" action.
+    press_key(&mut harness, Key::Num2);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Analytics);
+    assert!(find_node(&harness, "Potential Inspector").is_none());
+
+    let inspect_btn = find_node(&harness, "Inspect in Tracker")
+        .expect("Analytics inline Selected Scenario bar should show Inspect in Tracker");
+    click_pos(&mut harness, inspect_btn.rect.center());
+    assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
+    assert!(harness.state().is_inspector_open());
+    assert!(find_node(&harness, "Potential Inspector").is_some());
+
+    // ArrowDown navigates selection to the next filtered row.
+    let sel_before = harness.state().selected_scenario_name().map(str::to_owned);
+    press_key(&mut harness, Key::ArrowDown);
+    assert_ne!(
+        harness.state().selected_scenario_name().map(str::to_owned),
+        sel_before
+    );
 
     harness.state_mut().shutdown_background();
 }

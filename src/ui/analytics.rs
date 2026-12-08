@@ -33,6 +33,7 @@ pub enum OpportunityFilter {
 pub struct AnalyticsActions {
     pub select_scenario: Option<String>,
     pub play_scenario: Option<String>,
+    pub inspect_in_tracker: Option<String>,
     pub jump_to_table: Option<String>,
     pub calibrate_profile: bool,
 }
@@ -210,14 +211,15 @@ pub fn render_analytics_view(
         .unwrap_or(0);
     let metrics = compute_calibration_metrics(snapshot, now_unix);
 
-    // Dynamically allocate vertical space so tall monitors fill edge-to-edge cleanly,
-    // while smaller windows scroll cleanly without squashing charts.
+    // Dynamically allocate vertical space so 1200x800 fits all 3 dashboard tiers cleanly
+    // without micro-scrolling, while smaller viewports scroll smoothly without squashing charts.
     let total_avail_h = ui.available_height();
     let content_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(240.0);
-    let kpi_rows_h = if content_w >= 640.0 { 92.0 } else { 164.0 };
-    let charts_budget_h = (total_avail_h - kpi_rows_h).max(480.0);
-    let opp_plot_h = (charts_budget_h * 0.54 - 58.0).clamp(220.0, 480.0);
-    let bottom_card_h = (charts_budget_h - (opp_plot_h + 62.0)).clamp(220.0, 420.0);
+    let kpi_rows_h = if content_w >= 640.0 { 68.0 } else { 138.0 };
+    let opp_chrome_h = if selected_scenario.is_some() { 118.0 } else { 82.0 };
+    let charts_budget_h = (total_avail_h - kpi_rows_h - 14.0).max(420.0);
+    let opp_plot_h = ((charts_budget_h - opp_chrome_h) * 0.42).clamp(155.0, 380.0);
+    let bottom_card_h = (charts_budget_h - (opp_plot_h + opp_chrome_h + 38.0)).clamp(178.0, 360.0);
 
     egui::ScrollArea::vertical()
         .id_salt("analytics_main_scroll")
@@ -228,9 +230,9 @@ pub fn render_analytics_view(
 
             // 1. Full-width responsive KPI strip (4x1 wide, 2x2 narrow)
             render_kpi_strip(ui, content_w, &metrics);
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
-            // 2. Interactive Opportunity Map
+            // 2. Interactive Opportunity Map (with inline Selected Scenario bar)
             render_opportunity_map_card(
                 ui,
                 content_w,
@@ -242,7 +244,7 @@ pub fn render_analytics_view(
                 opp_plot_h,
                 &mut actions,
             );
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             // 3. Bottom row: Calibration scatter (left) + Live synced gains feed (right)
             let gap = 10.0;
@@ -268,6 +270,7 @@ pub fn render_analytics_view(
                         render_recent_gains_card(
                             ui,
                             &snapshot.local_run_events,
+                            selected_scenario,
                             now_unix,
                             bottom_card_h,
                             &mut actions,
@@ -279,13 +282,14 @@ pub fn render_analytics_view(
                     ui,
                     &snapshot.local_run_events,
                     &metrics,
-                    240.0,
+                    230.0,
                     &mut actions,
                 );
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 render_recent_gains_card(
                     ui,
                     &snapshot.local_run_events,
+                    selected_scenario,
                     now_unix,
                     220.0,
                     &mut actions,
@@ -382,32 +386,32 @@ fn kpi_card(
     val_color: Color32,
 ) {
     ui.allocate_ui_with_layout(
-        Vec2::new(outer_width, 64.0),
+        Vec2::new(outer_width, 60.0),
         Layout::top_down(Align::LEFT),
         |ui| {
             Frame::new()
                 .fill(theme::INPUT_BG)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
                 .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(10, 7))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     let inner_w = (outer_width - 22.0).max(80.0);
                     ui.set_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = 1.5;
                         ui.add(
-                            egui::Label::new(theme::bold_text(label, 10.0, theme::TEXT_SECONDARY))
+                            egui::Label::new(theme::bold_text(label, 9.8, theme::TEXT_MUTED))
                                 .truncate(),
                         );
                         ui.add(
-                            egui::Label::new(theme::bold_text(value, 16.0, val_color)).truncate(),
+                            egui::Label::new(theme::bold_text(value, 15.5, val_color)).truncate(),
                         );
                         ui.add(
                             egui::Label::new(
                                 RichText::new(subtitle)
                                     .color(theme::TEXT_SECONDARY)
-                                    .size(10.8),
+                                    .size(10.5),
                             )
                             .truncate(),
                         );
@@ -439,23 +443,11 @@ fn render_opportunity_map_card(
             ui.set_width(inner_w);
             ui.set_max_width(inner_w);
 
-            let render_chips = |ui: &mut egui::Ui,
-                                opp_filter: &mut OpportunityFilter,
-                                opp_logit_x: &mut bool| {
-                theme::filter_chip(ui, "Logit X", opp_logit_x, theme::LOG_TEXT);
-                let mut all = *opp_filter == OpportunityFilter::All;
-                let mut played = *opp_filter == OpportunityFilter::Played;
-                let mut unpl = *opp_filter == OpportunityFilter::Unplayed;
-                if theme::filter_chip(ui, "All", &mut all, theme::AUTOPLAY_GREEN) && all {
-                    *opp_filter = OpportunityFilter::All;
-                }
-                if theme::filter_chip(ui, "Played", &mut played, theme::YELLOW) && played {
-                    *opp_filter = OpportunityFilter::Played;
-                }
-                if theme::filter_chip(ui, "Unplayed", &mut unpl, theme::PRIMARY_RED) && unpl {
-                    *opp_filter = OpportunityFilter::Unplayed;
-                }
-            };
+            let opp_seg_opts: &[(OpportunityFilter, &str, Color32)] = &[
+                (OpportunityFilter::All, "All", theme::AUTOPLAY_GREEN),
+                (OpportunityFilter::Played, "Played", theme::YELLOW),
+                (OpportunityFilter::Unplayed, "Unplayed", theme::PRIMARY_RED),
+            ];
 
             if inner_w >= 760.0 {
                 ui.horizontal(|ui| {
@@ -470,23 +462,12 @@ fn render_opportunity_map_card(
                                 "Entries (log) vs. Percentile · Left of green curve = underperformed quick wins",
                             )
                             .color(theme::TEXT_SECONDARY)
-                            .size(11.2),
+                            .size(11.0),
                         )
                         .truncate(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let mut unpl = *opp_filter == OpportunityFilter::Unplayed;
-                        let mut played = *opp_filter == OpportunityFilter::Played;
-                        let mut all = *opp_filter == OpportunityFilter::All;
-                        if theme::filter_chip(ui, "Unplayed", &mut unpl, theme::PRIMARY_RED) && unpl {
-                            *opp_filter = OpportunityFilter::Unplayed;
-                        }
-                        if theme::filter_chip(ui, "Played", &mut played, theme::YELLOW) && played {
-                            *opp_filter = OpportunityFilter::Played;
-                        }
-                        if theme::filter_chip(ui, "All", &mut all, theme::AUTOPLAY_GREEN) && all {
-                            *opp_filter = OpportunityFilter::All;
-                        }
+                        theme::segmented_control(ui, opp_seg_opts, opp_filter, true);
                         ui.add_space(6.0);
                         theme::filter_chip(ui, "Logit X", opp_logit_x, theme::LOG_TEXT);
                     });
@@ -498,7 +479,8 @@ fn render_opportunity_map_card(
                         13.0,
                         theme::TEXT_PRIMARY,
                     ));
-                    render_chips(ui, opp_filter, opp_logit_x);
+                    theme::filter_chip(ui, "Logit X", opp_logit_x, theme::LOG_TEXT);
+                    theme::segmented_control(ui, opp_seg_opts, opp_filter, true);
                 });
             }
             ui.add_space(6.0);
@@ -865,15 +847,88 @@ fn render_opportunity_map_card(
                         format_with_commas(candidates.len() as i64),
                         format_with_commas(total_matching as i64)
                     ))
-                    .color(theme::TEXT_SECONDARY)
-                    .size(10.8),
+                    .color(theme::TEXT_MUTED)
+                    .size(10.5),
                 );
-                if let Some(sel) = selected_scenario
-                    && theme::secondary_button(ui, "Show Selected in Table", true).clicked()
-                {
-                    actions.jump_to_table = Some(sel.to_string());
-                }
             });
+
+            // Inline Selected Scenario bar (replaces the need for the side Inspector on Analytics).
+            if let Some(sel_name) = selected_scenario
+                && let Some(sel_row) = all_rows.iter().find(|r| r.scenario_name == sel_name)
+            {
+                let bd = &sel_row.potential_breakdown;
+                let pot_col = if bd.is_unsynced_played {
+                    theme::ORANGE
+                } else if bd.final_potential >= 2_500 {
+                    theme::AUTOPLAY_GREEN
+                } else if bd.final_potential >= 800 {
+                    theme::YELLOW
+                } else if bd.final_potential >= 250 {
+                    theme::LOG_TEXT
+                } else {
+                    theme::TEXT_SECONDARY
+                };
+                let rank_txt = match (sel_row.my_rank, bd.current_pct) {
+                    (Some(r), Some(p)) => format!(
+                        "#{} ({:.2}%)",
+                        format_with_commas(r),
+                        p
+                    ),
+                    _ if bd.is_unsynced_played => "Unsynced".to_string(),
+                    _ => "Unplayed".to_string(),
+                };
+                ui.add_space(5.0);
+                Frame::new()
+                    .fill(theme::SURFACE_COLOR)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width((inner_w - 18.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new("Selected:").color(theme::TEXT_MUTED).size(11.0));
+                            ui.add(
+                                egui::Label::new(theme::bold_text(
+                                    &sel_row.scenario_name,
+                                    11.5,
+                                    theme::TEXT_PRIMARY,
+                                ))
+                                .truncate(),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· {} entries · {rank_txt}",
+                                    format_with_commas(sel_row.entries),
+                                ))
+                                .color(theme::TEXT_SECONDARY)
+                                .size(11.0),
+                            );
+                            ui.label(theme::bold_text(
+                                format!("· Pot {}", format_with_commas(bd.final_potential)),
+                                11.2,
+                                pot_col,
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if theme::compact_secondary_button(ui, "Inspect in Tracker", true)
+                                    .on_hover_text(
+                                        "Jump to this scenario in the Tracker tab and open the Potential Inspector",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.inspect_in_tracker = Some(sel_row.scenario_name.clone());
+                                }
+                                if theme::compact_action_button(ui, "Play", theme::PRIMARY_RED, true)
+                                    .on_hover_text("Launch this scenario in KovaaK's")
+                                    .clicked()
+                                {
+                                    actions.play_scenario = Some(sel_row.scenario_name.clone());
+                                }
+                            });
+                        });
+                    });
+            }
         });
 }
 
@@ -908,21 +963,22 @@ fn render_calibration_card(
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_cal = metrics.total_logged_events >= 10;
-                    let cal_btn = theme::secondary_button(ui, "Calibrate", can_cal).on_hover_text(
-                        if can_cal {
-                            "Auto-fit unplayed & played capture rates from your logged runs"
-                        } else {
-                            "Log at least 10 local runs to auto-calibrate Potential"
-                        },
-                    );
+                    let cal_btn =
+                        theme::compact_secondary_button(ui, "Calibrate", can_cal).on_hover_text(
+                            if can_cal {
+                                "Auto-fit unplayed & played capture rates from your logged runs"
+                            } else {
+                                "Log at least 10 local runs to auto-calibrate Potential"
+                            },
+                        );
                     if cal_btn.clicked() {
                         actions.calibrate_profile = true;
                     }
                     let note = match metrics.positive_realization_pct {
-                        Some(r) => format!("Avg gain = {r:.0}% of pred"),
+                        Some(r) => format!("Positive runs = {r:.0}% of pred"),
                         None => "Diagonal = 100%".to_string(),
                     };
-                    ui.label(RichText::new(note).color(theme::TEXT_SECONDARY).size(10.8));
+                    ui.label(RichText::new(note).color(theme::TEXT_SECONDARY).size(10.5));
                 });
             });
             ui.add_space(6.0);
@@ -932,7 +988,7 @@ fn render_calibration_card(
                 .filter(|ev| ev.potential_before.is_some_and(|p| p > 0))
                 .collect();
 
-            let plot_h = (height - 52.0).max(120.0);
+            let plot_h = (height - 54.0).max(105.0);
             let plot_w = ui.available_width().max(180.0);
             let (outer_rect, resp) =
                 ui.allocate_exact_size(Vec2::new(plot_w, plot_h), Sense::click());
@@ -1013,7 +1069,7 @@ fn render_calibration_card(
                 );
             }
 
-            // Diagonal y = x perfect-calibration reference line.
+            // Diagonal y = x perfect-calibration reference line + subtle axis labels.
             painter.line_segment(
                 [
                     Pos2::new(plot_rect.left(), plot_rect.bottom()),
@@ -1023,6 +1079,27 @@ fn render_calibration_card(
                     1.2_f32,
                     Color32::from_rgba_unmultiplied(168, 170, 182, 110),
                 ),
+            );
+            painter.text(
+                Pos2::new(plot_rect.left() + 6.0, plot_rect.top() + 5.0),
+                egui::Align2::LEFT_TOP,
+                "Actual ↑",
+                FontId::proportional(9.5),
+                theme::TEXT_MUTED,
+            );
+            painter.text(
+                Pos2::new(plot_rect.right() - 6.0, plot_rect.bottom() - 4.0),
+                egui::Align2::RIGHT_BOTTOM,
+                "Predicted →",
+                FontId::proportional(9.5),
+                theme::TEXT_MUTED,
+            );
+            painter.text(
+                Pos2::new(plot_rect.right() - 10.0, plot_rect.top() + 14.0),
+                egui::Align2::RIGHT_TOP,
+                "y = x",
+                FontId::proportional(9.5),
+                theme::TEXT_MUTED,
             );
 
             let pointer = resp.hover_pos();
@@ -1111,6 +1188,7 @@ fn render_calibration_card(
 fn render_recent_gains_card(
     ui: &mut egui::Ui,
     events: &[ScoreEventRecord],
+    selected_scenario: Option<&str>,
     now_unix: i64,
     height: f32,
     actions: &mut AnalyticsActions,
@@ -1131,14 +1209,14 @@ fn render_recent_gains_card(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{} logged", events.len()))
-                            .color(theme::TEXT_SECONDARY)
+                            .color(theme::TEXT_MUTED)
                             .size(10.8),
                     );
                 });
             });
             ui.add_space(6.0);
 
-            let scroll_h = (height - 32.0).max(110.0);
+            let scroll_h = (height - 30.0).max(110.0);
             if events.is_empty() {
                 ui.add_space(24.0);
                 ui.label(
@@ -1149,34 +1227,82 @@ fn render_recent_gains_card(
                 return;
             }
 
+            // Reserve scrollbar gutter so right-aligned point deltas never collide with the thumb.
+            let scroll_bar_w = ui.spacing().scroll.allocated_width().max(12.0);
+            let row_w = (ui.available_width() - scroll_bar_w).max(160.0);
+
             egui::ScrollArea::vertical()
                 .id_salt("recent_gains_feed_scroll")
                 .max_height(scroll_h)
                 .min_scrolled_height(scroll_h)
                 .show(ui, |ui| {
+                    ui.set_width(row_w);
+                    ui.set_max_width(row_w);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     for (i, ev) in events.iter().take(60).enumerate() {
                         if i > 0 {
-                            ui.separator();
-                        }
-                        ui.horizontal(|ui| {
-                            let name_resp = ui.add(
-                                egui::Label::new(theme::bold_text(
-                                    &ev.scenario_name,
-                                    11.5,
-                                    theme::TEXT_PRIMARY,
-                                ))
-                                .truncate()
-                                .selectable(false)
-                                .sense(Sense::click()),
+                            let (sep_r, _) =
+                                ui.allocate_exact_size(Vec2::new(row_w, 3.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(sep_r.left(), sep_r.center().y),
+                                    Pos2::new(sep_r.right(), sep_r.center().y),
+                                ],
+                                Stroke::new(1.0_f32, theme::GRID_LINE),
                             );
-                            if name_resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            }
-                            if name_resp.clicked() {
-                                actions.select_scenario = Some(ev.scenario_name.clone());
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        }
+                        let is_sel = selected_scenario == Some(ev.scenario_name.as_str());
+                        let (row_rect, row_resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 36.0), Sense::click());
+                        row_resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                is_sel,
+                                &ev.scenario_name,
+                            )
+                        });
+                        if row_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if is_sel {
+                            ui.painter().rect(
+                                row_rect,
+                                CornerRadius::same(3),
+                                Color32::from_rgba_unmultiplied(96, 165, 250, 26),
+                                Stroke::new(1.0_f32, theme::LOG_TEXT.gamma_multiply(0.8)),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else if row_resp.hovered() {
+                            ui.painter().rect_filled(
+                                row_rect,
+                                CornerRadius::same(3),
+                                theme::SURFACE_HOVER,
+                            );
+                        }
+
+                        let mut play_clicked = false;
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(row_rect.shrink2(Vec2::new(4.0, 2.0)))
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        child.spacing_mut().item_spacing.x = 5.0;
+                        if theme::play_icon_button(&mut child, 20.0)
+                            .on_hover_text(format!("Launch {} in KovaaK's", ev.scenario_name))
+                            .clicked()
+                        {
+                            play_clicked = true;
+                            actions.play_scenario = Some(ev.scenario_name.clone());
+                        }
+
+                        let text_w = (child.available_width()).max(80.0);
+                        child.vertical(|ui| {
+                            ui.set_width(text_w);
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.horizontal(|ui| {
+                                let pts_str =
+                                    format!("{} pts", format_signed_pts(ev.climb_points_delta));
                                 let col = if ev.climb_points_delta > 0 {
                                     theme::AUTOPLAY_GREEN
                                 } else if ev.climb_points_delta < 0 {
@@ -1184,44 +1310,82 @@ fn render_recent_gains_card(
                                 } else {
                                     theme::TEXT_SECONDARY
                                 };
-                                ui.label(theme::bold_text(
-                                    format!("{} pts", format_signed_pts(ev.climb_points_delta)),
-                                    11.5,
-                                    col,
-                                ));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(theme::bold_text(&pts_str, 11.2, col))
+                                            .selectable(false)
+                                            .sense(Sense::empty()),
+                                    );
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(theme::bold_text(
+                                                &ev.scenario_name,
+                                                11.2,
+                                                theme::TEXT_PRIMARY,
+                                            ))
+                                            .truncate()
+                                            .selectable(false)
+                                            .sense(Sense::empty()),
+                                        );
+                                    });
+                                });
+                            });
+                            let rank_txt = match ev.rank_before {
+                                Some(old) => format!(
+                                    "#{} -> #{}",
+                                    format_with_commas(old),
+                                    format_with_commas(ev.rank_after)
+                                ),
+                                None => {
+                                    format!("UNPL -> #{}", format_with_commas(ev.rank_after))
+                                }
+                            };
+                            let pred_txt = match ev.potential_before {
+                                Some(p) => format!(" · pred {}", format_with_commas(p)),
+                                None => String::new(),
+                            };
+                            let dur_txt = match ev.recent_duration_secs {
+                                Some(d) => format!(" · {d:.0}s"),
+                                None => String::new(),
+                            };
+                            let age_txt = format_relative_age(now_unix - ev.recorded_at);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(age_txt)
+                                                .color(theme::TEXT_MUTED)
+                                                .size(10.2),
+                                        )
+                                        .selectable(false)
+                                        .sense(Sense::empty()),
+                                    );
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "{rank_txt}{pred_txt}{dur_txt}"
+                                                ))
+                                                .color(theme::TEXT_SECONDARY)
+                                                .size(10.3),
+                                            )
+                                            .truncate()
+                                            .selectable(false)
+                                            .sense(Sense::empty()),
+                                        );
+                                    });
+                                });
                             });
                         });
-                        let rank_txt = match ev.rank_before {
-                            Some(old) => format!(
-                                "#{} -> #{}",
-                                format_with_commas(old),
-                                format_with_commas(ev.rank_after)
-                            ),
-                            None => format!("UNPL -> #{}", format_with_commas(ev.rank_after)),
-                        };
-                        let pred_txt = match ev.potential_before {
-                            Some(p) => format!(" · pred {}", format_with_commas(p)),
-                            None => String::new(),
-                        };
-                        let dur_txt = match ev.recent_duration_secs {
-                            Some(d) => format!(" · {d:.0}s"),
-                            None => String::new(),
-                        };
-                        let age_txt = format_relative_age(now_unix - ev.recorded_at);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{rank_txt}{pred_txt}{dur_txt}"))
-                                    .color(theme::TEXT_SECONDARY)
-                                    .size(10.5),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(age_txt)
-                                        .color(theme::ZOMBIE_TEXT)
-                                        .size(10.2),
-                                );
-                            });
-                        });
+
+                        if !play_clicked {
+                            if row_resp.double_clicked() {
+                                actions.select_scenario = Some(ev.scenario_name.clone());
+                                actions.play_scenario = Some(ev.scenario_name.clone());
+                            } else if row_resp.clicked() {
+                                actions.select_scenario = Some(ev.scenario_name.clone());
+                            }
+                        }
                     }
                 });
         });
@@ -1235,8 +1399,8 @@ pub fn paint_popularity_sparkline(
     trend_per_day: f64,
 ) {
     let w = ui.available_width().max(120.0);
-    let h = 52.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let h = 56.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(4), theme::INPUT_BG);
     painter.rect_stroke(
@@ -1261,9 +1425,25 @@ pub fn paint_popularity_sparkline(
     let max_v = points.iter().map(|(_, c)| *c).max().unwrap_or(0) as f64;
     let span = (max_v - min_v).max(1.0);
     let pad_x = 6.0;
-    let pad_y = 7.0;
+    let pad_y = 8.0;
     let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
     let inner_h = (rect.height() - pad_y * 2.0).max(1.0);
+
+    // Subtle Y-range corner labels
+    painter.text(
+        Pos2::new(rect.left() + 5.0, rect.top() + 3.0),
+        egui::Align2::LEFT_TOP,
+        compact_pts(max_v.round() as i64),
+        FontId::proportional(9.5),
+        theme::TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 5.0, rect.bottom() - 3.0),
+        egui::Align2::LEFT_BOTTOM,
+        compact_pts(min_v.round() as i64),
+        FontId::proportional(9.5),
+        theme::TEXT_MUTED,
+    );
 
     let n = points.len();
     let pts: Vec<Pos2> = points
@@ -1277,7 +1457,36 @@ pub fn paint_popularity_sparkline(
         })
         .collect();
 
-    painter.add(Shape::line(pts, Stroke::new(1.8_f32, theme::LOG_TEXT)));
+    painter.add(Shape::line(pts.clone(), Stroke::new(1.8_f32, theme::LOG_TEXT)));
+
+    if let Some(pointer) = resp.hover_pos() {
+        let mut nearest: Option<(usize, Pos2, f32)> = None;
+        for (i, &pt) in pts.iter().enumerate() {
+            let d = (pointer.x - pt.x).abs();
+            if d <= 12.0 && nearest.is_none_or(|(_, _, bd)| d < bd) {
+                nearest = Some((i, pt, d));
+            }
+        }
+        if let Some((idx, pt, _)) = nearest {
+            painter.circle_filled(pt, 3.2, Color32::WHITE);
+            painter.circle_stroke(pt, 5.0, Stroke::new(1.4_f32, theme::LOG_TEXT));
+            let (ts, count) = &points[idx];
+            let ts_short = ts.get(..16).unwrap_or(ts.as_str()).replace('T', " ");
+            egui::show_tooltip_at_pointer(
+                ui.ctx(),
+                ui.layer_id(),
+                egui::Id::new("pop_sparkline_tip"),
+                |ui| {
+                    ui.label(theme::bold_text(
+                        format!("{} entries", format_with_commas(*count as i64)),
+                        11.5,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.label(RichText::new(ts_short).color(theme::TEXT_SECONDARY).size(10.5));
+                },
+            );
+        }
+    }
 
     let first_c = points.first().map(|(_, c)| *c as i64).unwrap_or(0);
     let last_c = points.last().map(|(_, c)| *c as i64).unwrap_or(0);
