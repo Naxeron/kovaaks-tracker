@@ -26,6 +26,7 @@ use crate::rate_limit::{RequestPacer, parse_rate_limit_reset, parse_retry_after}
 use crate::scoring::{
     estimate_fetch_count, estimate_matching_count, normalize_scenario_name, parse_iso_dt,
 };
+use crate::twin::GlobalLeaderboardRow;
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -817,6 +818,284 @@ pub fn get_accurate_entry_count(
         }
     };
     Ok(json_value_to_i64(data.get("total")))
+}
+
+/// Candidate row extracted from `/webapp-backend/user/scenario/total-play`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TotalPlayCandidateRow {
+    pub lid: String,
+    pub rank: i64,
+    pub plays: i64,
+    pub score: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawGlobalPage {
+    #[serde(default)]
+    total: Option<Value>,
+    #[serde(default)]
+    data: Option<Vec<RawGlobalEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawGlobalEntry {
+    #[serde(rename = "webappUsername", default)]
+    webapp_username: Option<String>,
+    #[serde(rename = "steamAccountName", default)]
+    steam_account_name: Option<String>,
+    #[serde(default)]
+    rank: Option<Value>,
+    #[serde(default)]
+    score: Option<Value>,
+}
+
+/// Parse a `/webapp-backend/leaderboard/scores/global` JSON payload into `(total, rows)`.
+pub fn parse_global_leaderboard_page_bytes(
+    bytes: &[u8],
+) -> Option<(i64, Vec<GlobalLeaderboardRow>)> {
+    let parsed: RawGlobalPage = serde_json::from_slice(bytes).ok()?;
+    let total = json_value_to_i64(parsed.total.as_ref()).unwrap_or(0);
+    let mut rows = Vec::new();
+    for item in parsed.data.unwrap_or_default() {
+        let webapp = item.webapp_username.unwrap_or_default().trim().to_string();
+        let steam = item
+            .steam_account_name
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let display = if !webapp.is_empty() {
+            webapp.clone()
+        } else {
+            steam
+        };
+        let rank = json_value_to_i64(item.rank.as_ref()).unwrap_or(0);
+        if display.is_empty() || rank < 1 {
+            continue;
+        }
+        let score = json_value_to_display_string(item.score.as_ref());
+        rows.push(GlobalLeaderboardRow {
+            webapp_username: webapp,
+            display_name: display,
+            rank,
+            score,
+        });
+    }
+    Some((total, rows))
+}
+
+/// Fetch one page of a scenario's global leaderboard (`/leaderboard/scores/global`).
+pub fn kovaaks_get_global_leaderboard_page(
+    client: &Client,
+    leaderboard_id: &str,
+    page: usize,
+    max: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<(i64, Vec<GlobalLeaderboardRow>)>, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/global";
+    let query = [
+        ("leaderboardId", leaderboard_id.to_string()),
+        ("page", page.to_string()),
+        ("max", max.to_string()),
+    ];
+    let resp = match api_request_with_retry(
+        client,
+        reqwest::Method::GET,
+        url,
+        &query,
+        &kovaaks_base_headers(),
+        Duration::from_secs(15),
+        2,
+        cancel,
+    ) {
+        Ok(r) => r,
+        Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+        Err(err) => {
+            log::debug!("Global page fetch failed lid={leaderboard_id} page={page}: {err}");
+            return Ok(None);
+        }
+    };
+    let bytes = match resp.bytes() {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    Ok(parse_global_leaderboard_page_bytes(&bytes))
+}
+
+/// Search a specific player's live ground-truth rank on `/leaderboard/scores/global?usernameSearch=...`.
+///
+/// Returns `Some((exact_rank, live_total, score_str))` when an exact match is found.
+pub fn kovaaks_search_global_leaderboard_user(
+    client: &Client,
+    leaderboard_id: &str,
+    username: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<(i64, i64, String)>, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/global";
+    let query = [
+        ("leaderboardId", leaderboard_id.to_string()),
+        ("page", "0".to_string()),
+        ("max", "25".to_string()),
+        ("usernameSearch", username.to_string()),
+    ];
+    let resp = match api_request_with_retry(
+        client,
+        reqwest::Method::GET,
+        url,
+        &query,
+        &kovaaks_base_headers(),
+        Duration::from_secs(15),
+        2,
+        cancel,
+    ) {
+        Ok(r) => r,
+        Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+        Err(err) => {
+            log::debug!(
+                "Global user search failed lid={leaderboard_id} user={username}: {err}"
+            );
+            return Ok(None);
+        }
+    };
+    let bytes = match resp.bytes() {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let Some((live_total, rows)) = parse_global_leaderboard_page_bytes(&bytes) else {
+        return Ok(None);
+    };
+    let target_lower = username.trim().to_ascii_lowercase();
+    for row in rows {
+        let wu_lower = row.webapp_username.to_ascii_lowercase();
+        let dn_lower = row.display_name.to_ascii_lowercase();
+        if wu_lower == target_lower || (wu_lower.is_empty() && dn_lower == target_lower) {
+            return Ok(Some((row.rank, live_total, row.score)));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(serde::Deserialize)]
+struct RawTotalPlayCandidatePage {
+    #[serde(default)]
+    total: Option<Value>,
+    #[serde(default)]
+    data: Option<Vec<RawTotalPlayCandidateItem>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawTotalPlayCandidateCounts {
+    #[serde(default)]
+    plays: Option<Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawTotalPlayCandidateItem {
+    #[serde(rename = "leaderboardId", default)]
+    leaderboard_id: Option<Value>,
+    #[serde(default)]
+    rank: Option<Value>,
+    #[serde(default)]
+    score: Option<Value>,
+    #[serde(default)]
+    counts: Option<RawTotalPlayCandidateCounts>,
+}
+
+/// Parse one page of `/user/scenario/total-play` into `(total_reported, rows)`.
+pub fn parse_total_play_candidate_page_bytes(
+    bytes: &[u8],
+) -> Option<(usize, Vec<TotalPlayCandidateRow>)> {
+    let parsed: RawTotalPlayCandidatePage = serde_json::from_slice(bytes).ok()?;
+    let rows = parsed.data.unwrap_or_default();
+    let total = json_value_to_i64(parsed.total.as_ref())
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(rows.len());
+    let mut out = Vec::with_capacity(rows.len());
+    for it in rows {
+        let lid = json_value_to_display_string(it.leaderboard_id.as_ref());
+        if lid.is_empty() {
+            continue;
+        }
+        let rank = json_value_to_i64(it.rank.as_ref()).unwrap_or(0);
+        let plays = it
+            .counts
+            .as_ref()
+            .and_then(|c| json_value_to_i64(c.plays.as_ref()))
+            .unwrap_or(0);
+        let score = json_value_to_display_string(it.score.as_ref());
+        out.push(TotalPlayCandidateRow {
+            lid,
+            rank,
+            plays,
+            score,
+        });
+    }
+    Some((total, out))
+}
+
+/// Fetch the top `max_pages * 100` most-played scenarios for `username` via `/user/scenario/total-play`.
+///
+/// NOTE: Per `docs/KOVAAKS_API_QUIRKS.md`, ranks from `total-play` can drift for inactive accounts;
+/// callers should use this only for broad scenario discovery/screening and verify finalists via
+/// [`kovaaks_search_global_leaderboard_user`].
+pub fn kovaaks_get_user_total_play_top(
+    client: &Client,
+    username: &str,
+    max_pages: usize,
+    cancel: &AtomicBool,
+) -> Result<Option<(usize, Vec<TotalPlayCandidateRow>)>, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/user/scenario/total-play";
+    let headers = kovaaks_base_headers();
+    let mut all_rows: Vec<TotalPlayCandidateRow> = Vec::new();
+    let mut total_reported = 0usize;
+
+    for page in 0..max_pages.max(1) {
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
+        let query = [
+            ("username", username.to_string()),
+            ("page", page.to_string()),
+            ("max", "100".to_string()),
+            ("sort_param[]", "count".to_string()),
+        ];
+        let resp = match api_request_with_retry(
+            client,
+            reqwest::Method::GET,
+            url,
+            &query,
+            &headers,
+            Duration::from_secs(15),
+            2,
+            cancel,
+        ) {
+            Ok(r) => r,
+            Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+            Err(err) => {
+                log::debug!("total-play candidate fetch failed user={username} page={page}: {err}");
+                break;
+            }
+        };
+        let bytes = match resp.bytes() {
+            Ok(b) => b,
+            Err(_) => break,
+        };
+        let Some((total, page_rows)) = parse_total_play_candidate_page_bytes(&bytes) else {
+            break;
+        };
+        if page == 0 {
+            total_reported = total;
+        }
+        let page_len = page_rows.len();
+        all_rows.extend(page_rows);
+        if page_len < 100 {
+            break;
+        }
+    }
+
+    if total_reported == 0 && all_rows.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((total_reported.max(all_rows.len()), all_rows)))
 }
 
 /// Paginated API fallback for fetching scenarios when GitHub releases are unavailable.
@@ -2070,4 +2349,54 @@ pub fn stream_history_reader_to_db<R: Read>(
 
     db.recompute_popularity_metrics()?;
     Ok(merged_points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_leaderboard_page_and_handles_missing_webapp_username() {
+        let raw = br#"{
+            "total": 10917,
+            "data": [
+                {"webappUsername": "aimslvt", "steamAccountName": "aimslvt_steam", "rank": 1183, "score": 98.5},
+                {"webappUsername": "", "steamAccountName": "SteamOnly", "rank": 1184, "score": 98},
+                {"webappUsername": "", "steamAccountName": "", "rank": 1185, "score": 97}
+            ]
+        }"#;
+        let (total, rows) = parse_global_leaderboard_page_bytes(raw).unwrap();
+        assert_eq!(total, 10_917);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].webapp_username, "aimslvt");
+        assert_eq!(rows[0].display_name, "aimslvt");
+        assert_eq!(rows[0].rank, 1183);
+        assert_eq!(rows[0].score, "98.5");
+        assert_eq!(rows[1].webapp_username, "");
+        assert_eq!(rows[1].display_name, "SteamOnly");
+        assert_eq!(rows[1].rank, 1184);
+        assert_eq!(rows[1].score, "98");
+    }
+
+    #[test]
+    fn parses_total_play_candidate_page_bytes() {
+        let raw = br#"{
+            "total": 1830,
+            "data": [
+                {"leaderboardId": 8680, "rank": 340, "score": 4820, "counts": {"plays": 42}},
+                {"leaderboardId": "11", "rank": "1917", "score": 141.0, "counts": {"plays": 19}}
+            ]
+        }"#;
+        let (total, rows) = parse_total_play_candidate_page_bytes(raw).unwrap();
+        assert_eq!(total, 1830);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].lid, "8680");
+        assert_eq!(rows[0].rank, 340);
+        assert_eq!(rows[0].plays, 42);
+        assert_eq!(rows[0].score, "4820");
+        assert_eq!(rows[1].lid, "11");
+        assert_eq!(rows[1].rank, 1917);
+        assert_eq!(rows[1].plays, 19);
+        assert_eq!(rows[1].score, "141");
+    }
 }

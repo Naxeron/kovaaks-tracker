@@ -2,6 +2,7 @@
 
 pub mod analytics;
 pub mod theme;
+pub mod twin;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -33,15 +34,15 @@ use crate::table::{
     build_table_rows_with_extras, compute_auto_hidden_columns, compute_filtered_point_totals,
     compute_next_rank_breakdown_with_context, filter_and_sort_indices,
 };
+use crate::twin::{FriendTwinReport, GlobalHuntMode, GlobalTwinReport, compute_friend_twins};
 use crate::worker::{
     AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
     LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, SharedAuth,
     SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver, UiNotifier,
     WorkerEvent, record_launch_context, spawn_fetch_all, spawn_forget_credentials,
-    spawn_live_config_watcher,
-    spawn_load_scenario_history, spawn_next_rank_lookup, spawn_reload_data,
-    spawn_save_credentials_and_settings, spawn_startup_load, spawn_stats_watcher,
-    spawn_zombie_check,
+    spawn_global_twin_hunt, spawn_live_config_watcher, spawn_load_scenario_history,
+    spawn_next_rank_lookup, spawn_reload_data, spawn_save_credentials_and_settings,
+    spawn_startup_load, spawn_stats_watcher, spawn_zombie_check,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +50,7 @@ enum ActiveTab {
     #[default]
     Tracker,
     Analytics,
+    AimerTwin,
 }
 
 /// Decision returned by Smart Autoplay after a synced local run completes.
@@ -364,6 +366,13 @@ pub struct KovaaksApp {
     analytics: AnalyticsSnapshot,
     opportunity_filter: analytics::OpportunityFilter,
     opportunity_logit_x: bool,
+    twin_cancel: Arc<AtomicBool>,
+    twin_hunt_generation: u64,
+    twin_ui_state: twin::TwinViewState,
+    friend_twin_report: Option<FriendTwinReport>,
+    friend_twin_dirty: bool,
+    global_twin_report: Option<GlobalTwinReport>,
+    global_twin_status: twin::GlobalHuntUiStatus,
     last_run_feedback: Option<(String, egui::Color32)>,
     selected_history_lid: Option<String>,
     selected_history_points: Vec<(String, u32)>,
@@ -689,6 +698,13 @@ impl KovaaksApp {
             analytics: AnalyticsSnapshot::default(),
             opportunity_filter: analytics::OpportunityFilter::All,
             opportunity_logit_x: true,
+            twin_cancel: Arc::new(AtomicBool::new(false)),
+            twin_hunt_generation: 0,
+            twin_ui_state: twin::TwinViewState::default(),
+            friend_twin_report: None,
+            friend_twin_dirty: true,
+            global_twin_report: None,
+            global_twin_status: twin::GlobalHuntUiStatus::default(),
             last_run_feedback: None,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
@@ -951,8 +967,75 @@ impl KovaaksApp {
         );
         self.all_rows = rows;
         self.global_stats = stats;
+        self.friend_twin_dirty = true;
         self.reapply_filter_and_sort();
         self.refresh_next_rank_breakdown();
+    }
+
+    fn ensure_friend_twin_report(&mut self) {
+        if self.friend_twin_dirty || self.friend_twin_report.is_none() {
+            self.friend_twin_report = Some(compute_friend_twins(
+                &self.scenarios,
+                &self.scores,
+                25,
+                3,
+            ));
+            self.friend_twin_dirty = false;
+        }
+    }
+
+    fn start_global_twin_hunt(&mut self, mode: GlobalHuntMode, strangers_only: bool) {
+        self.twin_cancel.store(true, Ordering::Relaxed);
+        self.twin_hunt_generation = self.twin_hunt_generation.wrapping_add(1);
+        let generation = self.twin_hunt_generation;
+        self.twin_cancel = Arc::new(AtomicBool::new(false));
+        self.global_twin_status = twin::GlobalHuntUiStatus {
+            running: true,
+            stage: "Selecting diverse anchor scenarios...".to_string(),
+            current: 0,
+            total: 1,
+            error: None,
+        };
+        spawn_global_twin_hunt(
+            generation,
+            self.config.username.trim().to_string(),
+            mode,
+            strangers_only,
+            self.scenarios.clone(),
+            self.scores.clone(),
+            self.local_stats.clone(),
+            Arc::clone(&self.twin_cancel),
+            self.notifier.clone(),
+        );
+    }
+
+    fn cancel_global_twin_hunt(&mut self) {
+        self.twin_cancel.store(true, Ordering::Relaxed);
+        if self.global_twin_status.running {
+            self.global_twin_status.stage = "Cancelling global scan...".to_string();
+        }
+    }
+
+    fn jump_to_scenario_in_table(&mut self, name: String) {
+        self.active_tab = ActiveTab::Tracker;
+        self.select_scenario(name.clone());
+        if let Some(vis_pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.all_rows[idx].scenario_name == name)
+        {
+            self.scroll_to_row_idx = Some(vis_pos);
+        } else {
+            self.filters.search.clear();
+            self.reapply_filter_and_sort();
+            if let Some(vis_pos) = self
+                .filtered_indices
+                .iter()
+                .position(|&idx| self.all_rows[idx].scenario_name == name)
+            {
+                self.scroll_to_row_idx = Some(vis_pos);
+            }
+        }
     }
 
     fn refresh_next_rank_breakdown(&mut self) {
@@ -1945,6 +2028,40 @@ impl KovaaksApp {
                         }
                     }
                 }
+                WorkerEvent::GlobalTwinProgress {
+                    generation,
+                    stage,
+                    current,
+                    total,
+                } => {
+                    if generation == self.twin_hunt_generation && self.global_twin_status.running {
+                        self.global_twin_status.stage = stage;
+                        self.global_twin_status.current = current;
+                        self.global_twin_status.total = total;
+                    }
+                }
+                WorkerEvent::GlobalTwinFinished {
+                    generation,
+                    cancelled,
+                    report,
+                    error,
+                } => {
+                    if generation == self.twin_hunt_generation {
+                        self.global_twin_status.running = false;
+                        if cancelled {
+                            self.global_twin_status.stage = "Scan cancelled.".to_string();
+                            self.global_twin_status.error = None;
+                        } else if let Some(rep) = report {
+                            self.global_twin_status.stage = "Scan complete.".to_string();
+                            self.global_twin_status.error = None;
+                            self.twin_ui_state.selected_global =
+                                rep.results.first().map(|r| r.webapp_username.clone());
+                            self.global_twin_report = Some(rep);
+                        } else {
+                            self.global_twin_status.error = error;
+                        }
+                    }
+                }
             }
         }
 
@@ -2024,6 +2141,7 @@ impl KovaaksApp {
                 ui.add_space(12.0);
                 let mut on_tracker = self.active_tab == ActiveTab::Tracker;
                 let mut on_analytics = self.active_tab == ActiveTab::Analytics;
+                let mut on_twin = self.active_tab == ActiveTab::AimerTwin;
                 if theme::filter_chip(ui, "Tracker", &mut on_tracker, theme::PRIMARY_RED)
                     && on_tracker
                 {
@@ -2033,6 +2151,9 @@ impl KovaaksApp {
                     && on_analytics
                 {
                     self.active_tab = ActiveTab::Analytics;
+                }
+                if theme::filter_chip(ui, "Aimer Twin", &mut on_twin, theme::ORANGE) && on_twin {
+                    self.active_tab = ActiveTab::AimerTwin;
                 }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5011,23 +5132,50 @@ impl eframe::App for KovaaksApp {
                                     self.play_scenario(&name);
                                 }
                                 if let Some(name) = actions.jump_to_table {
-                                    self.active_tab = ActiveTab::Tracker;
+                                    self.jump_to_scenario_in_table(name);
+                                }
+                            }
+                            ActiveTab::AimerTwin => {
+                                self.ensure_friend_twin_report();
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::bold_text(
+                                        "Aiming DNA & Aimer Twin Finder",
+                                        14.0,
+                                        theme::TEXT_PRIMARY,
+                                    ));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        theme::filter_chip(
+                                            ui,
+                                            "Inspector",
+                                            &mut self.inspector_open,
+                                            theme::AUTOPLAY_GREEN,
+                                        );
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                let friend_rep = self
+                                    .friend_twin_report
+                                    .as_ref()
+                                    .expect("friend_twin_report populated by ensure_friend_twin_report");
+                                let actions = twin::render_twin_view(
+                                    ui,
+                                    friend_rep,
+                                    self.global_twin_report.as_ref(),
+                                    &self.global_twin_status,
+                                    &mut self.twin_ui_state,
+                                );
+                                if let Some((mode, strangers_only)) = actions.start_global_hunt {
+                                    self.start_global_twin_hunt(mode, strangers_only);
+                                }
+                                if actions.cancel_global_hunt {
+                                    self.cancel_global_twin_hunt();
+                                }
+                                if let Some(name) = actions.play_scenario {
                                     self.select_scenario(name.clone());
-                                    if let Some(vis_pos) = self
-                                        .filtered_indices
-                                        .iter()
-                                        .position(|&idx| self.all_rows[idx].scenario_name == name)
-                                    {
-                                        self.scroll_to_row_idx = Some(vis_pos);
-                                    } else {
-                                        self.filters.search.clear();
-                                        self.reapply_filter_and_sort();
-                                        if let Some(vis_pos) = self.filtered_indices.iter().position(
-                                            |&idx| self.all_rows[idx].scenario_name == name,
-                                        ) {
-                                            self.scroll_to_row_idx = Some(vis_pos);
-                                        }
-                                    }
+                                    self.play_scenario(&name);
+                                }
+                                if let Some(name) = actions.jump_to_scenario {
+                                    self.jump_to_scenario_in_table(name);
                                 }
                             }
                         }
@@ -5046,6 +5194,7 @@ impl eframe::App for KovaaksApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.shutdown.store(true, Ordering::Relaxed);
         self.fetch_cancel.store(true, Ordering::Relaxed);
+        self.twin_cancel.store(true, Ordering::Relaxed);
         self.watcher_stop.store(true, Ordering::Relaxed);
         self.telemetry.shutdown();
         if self.pending_width_save_at.is_some() {
@@ -5138,6 +5287,13 @@ mod tests {
             analytics: AnalyticsSnapshot::default(),
             opportunity_filter: analytics::OpportunityFilter::All,
             opportunity_logit_x: true,
+            twin_cancel: Arc::new(AtomicBool::new(false)),
+            twin_hunt_generation: 0,
+            twin_ui_state: twin::TwinViewState::default(),
+            friend_twin_report: None,
+            friend_twin_dirty: true,
+            global_twin_report: None,
+            global_twin_status: twin::GlobalHuntUiStatus::default(),
             last_run_feedback: None,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
@@ -5474,6 +5630,185 @@ mod tests {
                 });
             });
         }
+        app.telemetry.shutdown();
+    }
+
+    #[test]
+    fn aimer_twin_tab_handles_events_and_renders_headlessly_in_friends_and_global_modes() {
+        use crate::db::FriendScore;
+        use crate::twin::{GlobalTwinRow, HeadToHeadRow, SubtagComparison, logit_to_rank};
+
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+
+        // Populate 36 scenarios across 3 aim categories with 2 distinct friends.
+        let templates = [
+            ("VT 1w6ts Static", "Clicking", -0.8_f64),
+            ("Ground Plaza Reactive", "Tracking", 0.8_f64),
+            ("voxTS Switch", "Target Switching", 0.2_f64),
+        ];
+        let mut idx = 1usize;
+        for &(prefix, aim, bias) in &templates {
+            for k in 0..12 {
+                let lid = format!("t_{idx}");
+                idx += 1;
+                let entries = 8_000 + (k as i64) * 2_000;
+                let base = -2.2 + 1.2 * (entries as f64).log10();
+                let jitter = (k as f64 - 5.5) * 0.03;
+                app.scenarios.push(ScenarioRecord {
+                    lid: lid.clone(),
+                    name: format!("{prefix} #{k}"),
+                    entries,
+                    aim_type: Some(aim.to_string()),
+                    plays: entries * 8,
+                    ..Default::default()
+                });
+                app.scores.insert(
+                    lid,
+                    ScoreRecord {
+                        user: Some(UserScore {
+                            rank: logit_to_rank(base + bias + jitter, entries),
+                            score: "100".to_string(),
+                            date: "2026-12-08".to_string(),
+                        }),
+                        friends: vec![
+                            FriendScore {
+                                friend: "MirrorBuddy".to_string(),
+                                rank: logit_to_rank(base + bias + jitter * 0.9, entries),
+                                score: "100".to_string(),
+                                date: "2026-12-08".to_string(),
+                            },
+                            FriendScore {
+                                friend: "PolarNemesis".to_string(),
+                                rank: logit_to_rank(base - bias - jitter * 0.5, entries),
+                                score: "100".to_string(),
+                                date: "2026-12-08".to_string(),
+                            },
+                        ],
+                    },
+                );
+            }
+        }
+        app.rebuild_rows();
+        app.ensure_friend_twin_report();
+
+        let rep = app.friend_twin_report.as_ref().unwrap();
+        assert_eq!(rep.qualified_friends, 2);
+        assert_eq!(rep.exact_twins[0].friend, "MirrorBuddy");
+        assert_eq!(rep.nemeses.len(), 1);
+        assert_eq!(rep.nemeses[0].friend, "PolarNemesis");
+
+        // Verify generation-gated GlobalTwinProgress and GlobalTwinFinished events.
+        app.twin_hunt_generation = 7;
+        app.global_twin_status.running = true;
+        app.drain_worker_events(vec![
+            // Stale generation (6) must be ignored!
+            WorkerEvent::GlobalTwinProgress {
+                generation: 6,
+                stage: "stale".to_string(),
+                current: 99,
+                total: 100,
+            },
+            WorkerEvent::GlobalTwinProgress {
+                generation: 7,
+                stage: "Stage 1/3".to_string(),
+                current: 10,
+                total: 52,
+            },
+        ]);
+        assert_eq!(app.global_twin_status.stage, "Stage 1/3");
+        assert_eq!(app.global_twin_status.current, 10);
+
+        let mock_global = GlobalTwinReport {
+            mode: GlobalHuntMode::Exact,
+            anchors_scanned: 26,
+            unique_players_seen: 4_362,
+            candidates_screened: 16,
+            live_verified_count: 1,
+            results: vec![GlobalTwinRow {
+                webapp_username: "aimslvt".to_string(),
+                display_name: "aimslvt".to_string(),
+                is_friend: false,
+                stage1_hits: 4,
+                stage1_subtags: 4,
+                total_played_reported: 1_830,
+                tp_shared: 298,
+                tp_dna_cos: Some(0.45),
+                live_shared: 24,
+                live_subtags_covered: 10,
+                live_mean_diff: Some(-0.07),
+                live_rmse: Some(0.84),
+                live_resid_corr: Some(0.52),
+                live_dna_cos: Some(0.31),
+                live_exact_score: 29.0,
+                live_dna_score: 32.4,
+                subtag_comparison: vec![SubtagComparison {
+                    tag: "reactive",
+                    label: "Reactive / Air",
+                    shared_count: 3,
+                    user_resid: 0.4,
+                    other_resid: 0.35,
+                }],
+                sample_live_pairs: vec![HeadToHeadRow {
+                    lid: "t_1".to_string(),
+                    scenario_name: "VT 1w6ts Static #0".to_string(),
+                    entries: 8_000,
+                    user_rank: 1_000,
+                    other_rank: 999,
+                    user_score: "100".to_string(),
+                    other_score: "100".to_string(),
+                    logit_gap: -0.01,
+                }],
+            }],
+        };
+
+        app.drain_worker_events(vec![WorkerEvent::GlobalTwinFinished {
+            generation: 7,
+            cancelled: false,
+            report: Some(mock_global),
+            error: None,
+        }]);
+        assert!(!app.global_twin_status.running);
+        assert_eq!(app.twin_ui_state.selected_global.as_deref(), Some("aimslvt"));
+        assert!(app.global_twin_report.is_some());
+
+        // Render both Friends (Exact / AimDna / Nemesis) and Global sub-views headlessly across wide & narrow sizes.
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        app.active_tab = ActiveTab::AimerTwin;
+        let configs = [
+            (twin::TwinSourceTab::Friends, twin::FriendArchetype::Exact, 1400.0_f32, 900.0_f32),
+            (twin::TwinSourceTab::Friends, twin::FriendArchetype::Nemesis, 760.0_f32, 640.0_f32),
+            (twin::TwinSourceTab::Global, twin::FriendArchetype::Exact, 1400.0_f32, 900.0_f32),
+            (twin::TwinSourceTab::Global, twin::FriendArchetype::Exact, 760.0_f32, 640.0_f32),
+        ];
+        for (src, arch, w, h) in configs {
+            app.twin_ui_state.source = src;
+            app.twin_ui_state.friend_archetype = arch;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(w, h),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let friend_rep = app.friend_twin_report.as_ref().unwrap();
+                    let _ = twin::render_twin_view(
+                        ui,
+                        friend_rep,
+                        app.global_twin_report.as_ref(),
+                        &app.global_twin_status,
+                        &mut app.twin_ui_state,
+                    );
+                });
+            });
+        }
+
+        // Verify clean cancellation hook sets twin_cancel.
+        app.cancel_global_twin_hunt();
+        assert!(app.twin_cancel.load(Ordering::Relaxed));
         app.telemetry.shutdown();
     }
 }

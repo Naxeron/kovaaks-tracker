@@ -16,11 +16,12 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{
-    ApiError, DatasetDownload, download_and_merge_history_to_db, download_scenarios_to_db,
-    fetch_all_scenarios_fallback, get_next_leaderboard_position_points, is_cancelled,
-    is_scenario_downloaded, is_scenario_zombie, kovaaks_discover_user_played,
-    kovaaks_get_friends_scores_parsed, kovaaks_get_user_played_total, kovaaks_login,
-    shared_http_client, shared_pacer,
+    ApiError, DatasetDownload, TotalPlayCandidateRow, download_and_merge_history_to_db,
+    download_scenarios_to_db, fetch_all_scenarios_fallback, get_next_leaderboard_position_points,
+    is_cancelled, is_scenario_downloaded, is_scenario_zombie, kovaaks_discover_user_played,
+    kovaaks_get_friends_scores_parsed, kovaaks_get_global_leaderboard_page,
+    kovaaks_get_user_played_total, kovaaks_get_user_total_play_top, kovaaks_login,
+    kovaaks_search_global_leaderboard_user, shared_http_client, shared_pacer,
 };
 use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
@@ -40,6 +41,11 @@ use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{
     LocalScenarioStats, is_aborted_run, list_stats_files, parse_local_stats_incremental,
     parse_stats_filename, read_run_metrics_from_csv, read_score_from_csv,
+};
+use crate::twin::{
+    BroadPairInput, CORE_SUBTAGS, GlobalHuntMode, GlobalLeaderboardRow, GlobalTwinReport,
+    VerifiedPairInput, compute_broad_subtag_cosine, evaluate_verified_global_candidate,
+    rank_to_logit, select_anchor_scenarios, tie_adjusted_ranks,
 };
 
 pub const LIVE_STATE_FILENAME: &str = "live_state.json";
@@ -439,6 +445,18 @@ pub enum WorkerEvent {
         scenario_name: String,
         norm_name: String,
     },
+    GlobalTwinProgress {
+        generation: u64,
+        stage: String,
+        current: usize,
+        total: usize,
+    },
+    GlobalTwinFinished {
+        generation: u64,
+        cancelled: bool,
+        report: Option<GlobalTwinReport>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -523,6 +541,16 @@ impl CoalescedQueueState {
                         e,
                         QueuedEvent::Single(ev)
                             if matches!(ev.as_ref(), WorkerEvent::Progress { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::GlobalTwinProgress { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::GlobalTwinProgress { .. })
                     )
                 });
                 self.events.push_back(QueuedEvent::Single(Box::new(event)));
@@ -2971,4 +2999,660 @@ fn spawn_handle_new_stats_files(
             }
         })
         .ok();
+}
+
+/// Spawn a 2-stage global KovaaK's Aimer Twin hunt on a background worker thread.
+///
+/// Stage 1 scans leaderboard neighborhoods around the user's rank (or logit-shifted target rank)
+/// across diverse anchor scenarios. Stage 2A screens the top candidates via `/user/scenario/total-play`
+/// and Stage 2B verifies live ground-truth ranks for the top finalists via
+/// `/leaderboard/scores/global?usernameSearch=...`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_global_twin_hunt(
+    generation: u64,
+    username: String,
+    mode: GlobalHuntMode,
+    strangers_only: bool,
+    scenarios: Vec<ScenarioRecord>,
+    scores: HashMap<String, ScoreRecord>,
+    local_stats: HashMap<String, LocalScenarioStats>,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    let _ = std::thread::Builder::new()
+        .name("global-twin-hunt".to_string())
+        .spawn(move || {
+            let result = run_global_twin_hunt_inner(
+                generation,
+                &username,
+                mode,
+                strangers_only,
+                &scenarios,
+                &scores,
+                &local_stats,
+                &cancel,
+                &notifier,
+            );
+            release_unused_memory();
+            match result {
+                Ok(report) => notifier.send(WorkerEvent::GlobalTwinFinished {
+                    generation,
+                    cancelled: false,
+                    report: Some(report),
+                    error: None,
+                }),
+                Err(ApiError::Cancelled) => notifier.send(WorkerEvent::GlobalTwinFinished {
+                    generation,
+                    cancelled: true,
+                    report: None,
+                    error: None,
+                }),
+                Err(err) => notifier.send(WorkerEvent::GlobalTwinFinished {
+                    generation,
+                    cancelled: false,
+                    report: None,
+                    error: Some(err.to_string()),
+                }),
+            }
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_global_twin_hunt_inner(
+    generation: u64,
+    username: &str,
+    mode: GlobalHuntMode,
+    strangers_only: bool,
+    scenarios: &[ScenarioRecord],
+    scores: &HashMap<String, ScoreRecord>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    cancel: &AtomicBool,
+    notifier: &UiNotifier,
+) -> Result<GlobalTwinReport, ApiError> {
+    if is_cancelled(cancel) {
+        return Err(ApiError::Cancelled);
+    }
+    let client = shared_http_client()?;
+    let shift = mode.logit_shift();
+
+    let anchors = select_anchor_scenarios(scenarios, scores, local_stats, 2, 2, shift);
+    if anchors.is_empty() {
+        return Err(ApiError::Parse(
+            "Not enough played scenarios (need played scenarios with >= 2,000 entries) to run a global twin hunt."
+                .to_string(),
+        ));
+    }
+
+    let sc_by_lid: HashMap<&str, &ScenarioRecord> = scenarios
+        .iter()
+        .filter(|s| !s.lid.is_empty())
+        .map(|s| (s.lid.as_str(), s))
+        .collect();
+
+    let mut known_friends: HashSet<String> = HashSet::new();
+    let mut user_logits: HashMap<&str, f64> = HashMap::new();
+    for (lid, rec) in scores {
+        for f in &rec.friends {
+            let trimmed = f.friend.trim();
+            if !trimmed.is_empty() {
+                known_friends.insert(trimmed.to_ascii_lowercase());
+            }
+        }
+        if let (Some(user), Some(sc)) = (&rec.user, sc_by_lid.get(lid.as_str()))
+            && user.rank >= 1
+            && user.rank <= sc.entries
+            && let Some(z) = rank_to_logit(user.rank as f64, sc.entries)
+        {
+            user_logits.insert(lid.as_str(), z);
+        }
+    }
+
+    let user_lower = username.trim().to_ascii_lowercase();
+
+    // ---------------- Stage 1: Leaderboard Neighborhood Co-occurrence ----------------
+    let page_jobs: Vec<(usize, usize)> = anchors
+        .iter()
+        .enumerate()
+        .flat_map(|(ai, a)| a.pages.iter().copied().map(move |p| (ai, p)))
+        .collect();
+    let total_s1 = page_jobs.len();
+    notifier.send(WorkerEvent::GlobalTwinProgress {
+        generation,
+        stage: format!(
+            "Stage 1/3: Scanning {} leaderboard pages across {} anchors...",
+            total_s1,
+            anchors.len()
+        ),
+        current: 0,
+        total: total_s1,
+    });
+
+    type Stage1PageResult = (usize, Option<(i64, Vec<GlobalLeaderboardRow>)>);
+    let s1_idx = AtomicUsize::new(0);
+    let s1_done = AtomicUsize::new(0);
+    let s1_results: Mutex<Vec<Stage1PageResult>> = Mutex::new(Vec::with_capacity(total_s1));
+    let worker_count = 4usize.min(total_s1.max(1));
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                while !is_cancelled(cancel) {
+                    let i = s1_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= total_s1 {
+                        break;
+                    }
+                    let (ai, page) = page_jobs[i];
+                    let res = kovaaks_get_global_leaderboard_page(
+                        client,
+                        &anchors[ai].lid,
+                        page,
+                        100,
+                        cancel,
+                    );
+                    match res {
+                        Ok(opt) => {
+                            if let Ok(mut guard) = s1_results.lock() {
+                                guard.push((ai, opt));
+                            }
+                        }
+                        Err(ApiError::Cancelled) => break,
+                        Err(_) => {}
+                    }
+                    let done = s1_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if done == total_s1 || done.is_multiple_of(3) {
+                        notifier.send(WorkerEvent::GlobalTwinProgress {
+                            generation,
+                            stage: format!(
+                                "Stage 1/3: Scanning leaderboard neighborhoods ({done}/{total_s1} pages)..."
+                            ),
+                            current: done,
+                            total: total_s1,
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    if is_cancelled(cancel) {
+        return Err(ApiError::Cancelled);
+    }
+
+    let mut anchor_rows: HashMap<usize, Vec<GlobalLeaderboardRow>> = HashMap::new();
+    let mut anchor_live_totals: HashMap<String, i64> = HashMap::new();
+    if let Ok(mut guard) = s1_results.lock() {
+        for (ai, opt) in guard.drain(..) {
+            if let Some((total, rows)) = opt {
+                if total > 0 {
+                    anchor_live_totals.insert(anchors[ai].lid.clone(), total);
+                }
+                anchor_rows.entry(ai).or_default().extend(rows);
+            }
+        }
+    }
+
+    struct S1Candidate {
+        key: String,
+        webapp_username: String,
+        display_name: String,
+        is_friend: bool,
+        // lid -> (exact_rank, mid_rank, cand_logit, score_str)
+        hits: HashMap<String, (i64, f64, f64, String)>,
+        hit_subtags: HashSet<&'static str>,
+        stage1_score: f64,
+    }
+
+    let mut candidates: HashMap<String, S1Candidate> = HashMap::new();
+    for (ai, rows) in anchor_rows {
+        let anchor = &anchors[ai];
+        let live_entries = anchor_live_totals
+            .get(&anchor.lid)
+            .copied()
+            .filter(|&e| e > 0)
+            .unwrap_or(anchor.entries);
+        for row in tie_adjusted_ranks(&rows) {
+            let wu_low = row.webapp_username.to_ascii_lowercase();
+            let dn_low = row.display_name.to_ascii_lowercase();
+            if !user_lower.is_empty() && (wu_low == user_lower || dn_low == user_lower) {
+                continue;
+            }
+            let Some(cand_logit) = rank_to_logit(row.mid_rank, live_entries) else {
+                continue;
+            };
+            let key = if !wu_low.is_empty() {
+                wu_low.clone()
+            } else {
+                format!("steam:{dn_low}")
+            };
+            let is_friend =
+                (!wu_low.is_empty() && known_friends.contains(&wu_low))
+                    || known_friends.contains(&dn_low);
+            if strangers_only && is_friend {
+                continue;
+            }
+            let entry = candidates.entry(key.clone()).or_insert_with(|| S1Candidate {
+                key,
+                webapp_username: row.webapp_username.clone(),
+                display_name: row.display_name.clone(),
+                is_friend,
+                hits: HashMap::new(),
+                hit_subtags: HashSet::new(),
+                stage1_score: 0.0,
+            });
+            if !row.webapp_username.is_empty() && entry.webapp_username.is_empty() {
+                entry.webapp_username = row.webapp_username.clone();
+                entry.display_name = row.webapp_username.clone();
+            }
+            let replace = match entry.hits.get(&anchor.lid) {
+                None => true,
+                Some(&(_, _, prev_z, _)) => {
+                    (cand_logit - anchor.target_logit).abs() < (prev_z - anchor.target_logit).abs()
+                }
+            };
+            if replace {
+                entry.hits.insert(
+                    anchor.lid.clone(),
+                    (row.exact_rank, row.mid_rank, cand_logit, row.score),
+                );
+            }
+            entry.hit_subtags.insert(anchor.primary_subtag);
+        }
+    }
+
+    let unique_players_seen = candidates.len();
+    if unique_players_seen == 0 {
+        return Err(ApiError::Transport(
+            "No leaderboard players were returned by KovaaK's API (check network or try again)."
+                .to_string(),
+        ));
+    }
+
+    let anchor_target_logit: HashMap<&str, f64> = anchors
+        .iter()
+        .map(|a| (a.lid.as_str(), a.target_logit))
+        .collect();
+    for cand in candidates.values_mut() {
+        let mut closeness_sum = 0.0;
+        for (lid, &(_, _, clogit, _)) in &cand.hits {
+            if let Some(&tlogit) = anchor_target_logit.get(lid.as_str()) {
+                closeness_sum += (-1.5 * (clogit - tlogit).abs()).exp();
+            }
+        }
+        cand.stage1_score = closeness_sum * (1.0 + 0.55 * cand.hit_subtags.len() as f64);
+    }
+
+    let mut ranked_s1: Vec<S1Candidate> = candidates.into_values().collect();
+    ranked_s1.sort_by(|a, b| b.stage1_score.total_cmp(&a.stage1_score));
+
+    // Select up to 16 candidates with a webappUsername for Stage 2A total-play screening.
+    let mut s2_pool: Vec<S1Candidate> = ranked_s1
+        .into_iter()
+        .filter(|c| !c.webapp_username.is_empty())
+        .take(16)
+        .collect();
+    let s2_count = s2_pool.len();
+    if s2_count == 0 {
+        return Ok(GlobalTwinReport {
+            mode,
+            anchors_scanned: anchors.len(),
+            unique_players_seen,
+            candidates_screened: 0,
+            live_verified_count: 0,
+            results: Vec::new(),
+        });
+    }
+
+    // ---------------- Stage 2A: Broad total-play screening ----------------
+    notifier.send(WorkerEvent::GlobalTwinProgress {
+        generation,
+        stage: format!(
+            "Stage 2/3: Screening top {s2_count} global candidates via total-play..."
+        ),
+        current: 0,
+        total: s2_count,
+    });
+
+    let s2_idx = AtomicUsize::new(0);
+    let s2_done = AtomicUsize::new(0);
+    let tp_results: Mutex<HashMap<String, (usize, Vec<TotalPlayCandidateRow>)>> =
+        Mutex::new(HashMap::with_capacity(s2_count));
+
+    std::thread::scope(|scope| {
+        for _ in 0..4usize.min(s2_count) {
+            scope.spawn(|| {
+                while !is_cancelled(cancel) {
+                    let i = s2_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= s2_count {
+                        break;
+                    }
+                    let c = &s2_pool[i];
+                    match kovaaks_get_user_total_play_top(client, &c.webapp_username, 3, cancel) {
+                        Ok(Some((total_rep, rows))) => {
+                            if let Ok(mut guard) = tp_results.lock() {
+                                guard.insert(c.key.clone(), (total_rep, rows));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(ApiError::Cancelled) => break,
+                        Err(_) => {}
+                    }
+                    let done = s2_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    notifier.send(WorkerEvent::GlobalTwinProgress {
+                        generation,
+                        stage: format!(
+                            "Stage 2/3: Screening global candidates ({done}/{s2_count})..."
+                        ),
+                        current: done,
+                        total: s2_count,
+                    });
+                }
+            });
+        }
+    });
+
+    if is_cancelled(cancel) {
+        return Err(ApiError::Cancelled);
+    }
+
+    let tp_map = tp_results.into_inner().unwrap_or_default();
+
+    // Rank Stage 2A candidates to choose top finalists for live verification.
+    struct ScreenedInfo {
+        pool_idx: usize,
+        prelim: f64,
+        tp_shared: usize,
+        tp_dna_cos: Option<f64>,
+    }
+    let mut screened: Vec<ScreenedInfo> = Vec::with_capacity(s2_count);
+    for (idx, c) in s2_pool.iter().enumerate() {
+        let mut tp_pairs: Vec<BroadPairInput> = Vec::new();
+        let mut seen_lids: HashSet<String> = HashSet::new();
+        if let Some((_, rows)) = tp_map.get(&c.key) {
+            for r in rows {
+                if let (Some(&ul), Some(sc)) =
+                    (user_logits.get(r.lid.as_str()), sc_by_lid.get(r.lid.as_str()))
+                    && r.rank >= 1
+                    && r.rank <= sc.entries
+                    && let Some(cl) = rank_to_logit(r.rank as f64, sc.entries)
+                {
+                    seen_lids.insert(r.lid.clone());
+                    tp_pairs.push(BroadPairInput {
+                        lid: r.lid.clone(),
+                        scenario_name: sc.name.clone(),
+                        aim_type: sc.aim_type.clone(),
+                        entries: sc.entries,
+                        user_logit: ul,
+                        cand_logit: cl,
+                    });
+                }
+            }
+        }
+        for (lid, &(_, _, cl, _)) in &c.hits {
+            if !seen_lids.contains(lid)
+                && let (Some(&ul), Some(sc)) =
+                    (user_logits.get(lid.as_str()), sc_by_lid.get(lid.as_str()))
+            {
+                let eff_e = anchor_live_totals.get(lid).copied().unwrap_or(sc.entries);
+                tp_pairs.push(BroadPairInput {
+                    lid: lid.clone(),
+                    scenario_name: sc.name.clone(),
+                    aim_type: sc.aim_type.clone(),
+                    entries: eff_e,
+                    user_logit: ul,
+                    cand_logit: cl,
+                });
+            }
+        }
+
+        let (_, tp_rmse, tp_rc, tp_cos) = compute_broad_subtag_cosine(&tp_pairs);
+        let rel = tp_pairs.len() as f64 / (tp_pairs.len() as f64 + 25.0);
+        let closeness = (-0.7 * tp_rmse.unwrap_or(2.5)).exp();
+        let corr_sig = (0.5 * tp_rc.unwrap_or(0.0) + 0.5 * tp_cos.or(tp_rc).unwrap_or(0.0)).max(0.0);
+        let prelim = c.stage1_score * 0.35
+            + 20.0 * closeness * (0.45 + 0.55 * corr_sig) * (0.4 + 0.6 * rel);
+
+        screened.push(ScreenedInfo {
+            pool_idx: idx,
+            prelim,
+            tp_shared: tp_pairs.len(),
+            tp_dna_cos: tp_cos,
+        });
+    }
+    screened.sort_by(|a, b| b.prelim.total_cmp(&a.prelim));
+
+    let mut finalist_indices: Vec<usize> = Vec::new();
+    let mut picked_set: HashSet<usize> = HashSet::new();
+    for s in &screened {
+        if finalist_indices.len() < 8 && picked_set.insert(s.pool_idx) {
+            finalist_indices.push(s.pool_idx);
+        }
+    }
+    // Guarantee up to 3 total strangers if all top 8 happened to be friends.
+    let mut extra_strangers = 0usize;
+    for s in &screened {
+        if extra_strangers >= 3 {
+            break;
+        }
+        if !s2_pool[s.pool_idx].is_friend && picked_set.insert(s.pool_idx) {
+            finalist_indices.push(s.pool_idx);
+            extra_strangers += 1;
+        }
+    }
+    let screened_by_idx: HashMap<usize, (usize, Option<f64>)> = screened
+        .iter()
+        .map(|s| (s.pool_idx, (s.tp_shared, s.tp_dna_cos)))
+        .collect();
+
+    // ---------------- Stage 2B: Live Ground-Truth Verification ----------------
+    let verify_cap = 22usize;
+    let mut cand_target_lids: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut verify_jobs: Vec<(usize, String)> = Vec::new();
+
+    for &pidx in &finalist_indices {
+        let c = &s2_pool[pidx];
+        let mut by_tag: HashMap<&'static str, Vec<(String, f64)>> = HashMap::new();
+        let mut shared_all: Vec<(String, i64)> = Vec::new();
+        if let Some((_, rows)) = tp_map.get(&c.key) {
+            for r in rows {
+                if let Some(sc) = sc_by_lid.get(r.lid.as_str())
+                    && user_logits.contains_key(r.lid.as_str())
+                    && sc.entries >= 500
+                {
+                    shared_all.push((r.lid.clone(), r.plays));
+                    let weight = (r.plays.max(1) as f64) * (sc.entries as f64).log10();
+                    for tag in crate::potential::extract_subtags(&sc.name, sc.aim_type.as_deref()) {
+                        if CORE_SUBTAGS.contains(&tag) {
+                            by_tag.entry(tag).or_default().push((r.lid.clone(), weight));
+                        }
+                    }
+                }
+            }
+        }
+        for bucket in by_tag.values_mut() {
+            bucket.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+
+        let mut selected: Vec<String> = c.hits.keys().cloned().collect();
+        let mut sel_set: HashSet<String> = selected.iter().cloned().collect();
+        let mut round = 0usize;
+        while selected.len() < verify_cap {
+            let mut added = false;
+            for &tag in CORE_SUBTAGS {
+                if let Some(bucket) = by_tag.get(&tag)
+                    && let Some((lid, _)) = bucket.get(round)
+                    && sel_set.insert(lid.clone())
+                {
+                    selected.push(lid.clone());
+                    added = true;
+                    if selected.len() >= verify_cap {
+                        break;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+            round += 1;
+        }
+        if selected.len() < verify_cap {
+            shared_all.sort_by_key(|a| Reverse(a.1));
+            for (lid, _) in shared_all {
+                if sel_set.insert(lid.clone()) {
+                    selected.push(lid);
+                    if selected.len() >= verify_cap {
+                        break;
+                    }
+                }
+            }
+        }
+        for lid in &selected {
+            if !c.hits.contains_key(lid) {
+                verify_jobs.push((pidx, lid.clone()));
+            }
+        }
+        cand_target_lids.insert(pidx, selected);
+    }
+
+    let total_v = verify_jobs.len();
+    notifier.send(WorkerEvent::GlobalTwinProgress {
+        generation,
+        stage: format!(
+            "Stage 3/3: Verifying live ranks for {} finalists ({total_v} lookups)...",
+            finalist_indices.len()
+        ),
+        current: 0,
+        total: total_v.max(1),
+    });
+
+    type LiveRankLookupMap = HashMap<(usize, String), (i64, i64, String)>;
+    let v_idx = AtomicUsize::new(0);
+    let v_done = AtomicUsize::new(0);
+    let live_lookup_map: Mutex<LiveRankLookupMap> = Mutex::new(HashMap::with_capacity(total_v));
+
+    if total_v > 0 {
+        std::thread::scope(|scope| {
+            for _ in 0..4usize.min(total_v) {
+                scope.spawn(|| {
+                    while !is_cancelled(cancel) {
+                        let i = v_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= total_v {
+                            break;
+                        }
+                        let (pidx, ref lid) = verify_jobs[i];
+                        let uname = &s2_pool[pidx].webapp_username;
+                        match kovaaks_search_global_leaderboard_user(client, lid, uname, cancel) {
+                            Ok(Some(found)) => {
+                                if let Ok(mut guard) = live_lookup_map.lock() {
+                                    guard.insert((pidx, lid.clone()), found);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(ApiError::Cancelled) => break,
+                            Err(_) => {}
+                        }
+                        let done = v_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done == total_v || done.is_multiple_of(4) {
+                            notifier.send(WorkerEvent::GlobalTwinProgress {
+                                generation,
+                                stage: format!(
+                                    "Stage 3/3: Verifying live ranks ({done}/{total_v})..."
+                                ),
+                                current: done,
+                                total: total_v,
+                            });
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if is_cancelled(cancel) {
+        return Err(ApiError::Cancelled);
+    }
+
+    let live_map = live_lookup_map.into_inner().unwrap_or_default();
+    let mut final_rows = Vec::with_capacity(finalist_indices.len());
+
+    for &pidx in &finalist_indices {
+        let c = &s2_pool[pidx];
+        let total_played_reported = tp_map.get(&c.key).map(|(t, _)| *t).unwrap_or(0);
+        let (tp_shared, tp_dna_cos) = screened_by_idx.get(&pidx).copied().unwrap_or((0, None));
+
+        let mut verified_inputs: Vec<VerifiedPairInput> = Vec::new();
+        for lid in cand_target_lids.get(&pidx).into_iter().flatten() {
+            let Some(sc) = sc_by_lid.get(lid.as_str()) else {
+                continue;
+            };
+            let Some(user) = scores.get(lid).and_then(|r| r.user.as_ref()) else {
+                continue;
+            };
+            if let Some(&(er, mr, _, ref other_score)) = c.hits.get(lid) {
+                let eff_e = anchor_live_totals
+                    .get(lid)
+                    .copied()
+                    .filter(|&e| e >= er.max(user.rank))
+                    .unwrap_or(sc.entries);
+                verified_inputs.push(VerifiedPairInput {
+                    lid: lid.clone(),
+                    scenario_name: sc.name.clone(),
+                    aim_type: sc.aim_type.clone(),
+                    entries: eff_e,
+                    user_rank: user.rank,
+                    other_rank: er,
+                    other_mid_rank: mr,
+                    user_score: user.score.clone(),
+                    other_score: other_score.clone(),
+                });
+            } else if let Some(&(er, live_e, ref other_score)) =
+                live_map.get(&(pidx, lid.clone()))
+            {
+                let eff_e = if live_e >= er.max(user.rank) {
+                    live_e
+                } else {
+                    sc.entries
+                };
+                verified_inputs.push(VerifiedPairInput {
+                    lid: lid.clone(),
+                    scenario_name: sc.name.clone(),
+                    aim_type: sc.aim_type.clone(),
+                    entries: eff_e,
+                    user_rank: user.rank,
+                    other_rank: er,
+                    other_mid_rank: er as f64,
+                    user_score: user.score.clone(),
+                    other_score: other_score.clone(),
+                });
+            }
+        }
+
+        let row = evaluate_verified_global_candidate(
+            c.webapp_username.clone(),
+            c.display_name.clone(),
+            c.is_friend,
+            c.hits.len(),
+            c.hit_subtags.len(),
+            total_played_reported,
+            tp_shared,
+            tp_dna_cos,
+            &verified_inputs,
+            shift,
+        );
+        final_rows.push(row);
+    }
+
+    final_rows.sort_by(|a, b| b.live_exact_score.total_cmp(&a.live_exact_score));
+    let live_verified_count = final_rows.len();
+
+    // Avoid retaining huge candidate pool longer than needed.
+    s2_pool.clear();
+
+    Ok(GlobalTwinReport {
+        mode,
+        anchors_scanned: anchors.len(),
+        unique_players_seen,
+        candidates_screened: s2_count,
+        live_verified_count,
+        results: final_rows,
+    })
 }

@@ -1,0 +1,1359 @@
+//! Aimer Twin & Aiming DNA dashboard view.
+//!
+//! Renders native `egui::Painter` charts matching KovaaKs Tracker's dark theme:
+//! - User Aiming DNA diverging horizontal bar chart across core aiming disciplines
+//! - Offline Friend Twins (`Exact Twins`, `Aim-DNA / Style`, `Evil Twins / Nemeses`)
+//! - Live Global Search (`Exact Twin`, `Pro Mentor (+1.2)`, `Padawan (-1.2)`) across KovaaK's
+//! - Interactive Head-to-Head shape overlay chart and clickable scenario breakdown
+
+use egui::{
+    Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, Vec2,
+};
+
+use crate::scoring::format_with_commas;
+use crate::twin::{
+    FriendTwinReport, FriendTwinRow, GlobalHuntMode, GlobalTwinReport, GlobalTwinRow,
+    HeadToHeadRow, SubtagComparison, UserAimDna,
+};
+use crate::ui::theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TwinSourceTab {
+    #[default]
+    Friends,
+    Global,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FriendArchetype {
+    #[default]
+    Exact,
+    AimDna,
+    Nemesis,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TwinViewState {
+    pub source: TwinSourceTab,
+    pub friend_archetype: FriendArchetype,
+    pub selected_friend: Option<String>,
+    pub selected_global: Option<String>,
+    pub global_mode: GlobalHuntMode,
+    pub strangers_only: bool,
+    pub show_modifiers: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GlobalHuntUiStatus {
+    pub running: bool,
+    pub stage: String,
+    pub current: usize,
+    pub total: usize,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct TwinActions {
+    pub start_global_hunt: Option<(GlobalHuntMode, bool)>,
+    pub cancel_global_hunt: bool,
+    pub jump_to_scenario: Option<String>,
+    pub play_scenario: Option<String>,
+}
+
+fn format_top_pct(rank: i64, entries: i64) -> String {
+    let pct = (rank as f64 / entries.max(1) as f64) * 100.0;
+    if pct < 0.1 {
+        format!("{pct:.3}%")
+    } else if pct < 1.0 {
+        format!("{pct:.2}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+fn format_gap(diff: f64) -> String {
+    if diff.abs() < 0.05 {
+        "Even".to_string()
+    } else if diff > 0.0 {
+        format!("You +{diff:.2}")
+    } else {
+        format!("Them +{:.2}", -diff)
+    }
+}
+
+fn card_frame() -> Frame {
+    Frame::new()
+        .fill(theme::INPUT_BG)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 8))
+}
+
+/// Render the complete Aimer Twin dashboard inside the main central panel.
+pub fn render_twin_view(
+    ui: &mut egui::Ui,
+    friend_report: &FriendTwinReport,
+    global_report: Option<&GlobalTwinReport>,
+    global_status: &GlobalHuntUiStatus,
+    state: &mut TwinViewState,
+) -> TwinActions {
+    let mut actions = TwinActions::default();
+    let content_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(260.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("aimer_twin_main_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+
+            if friend_report.user_dna.played_count < 5 {
+                card_frame().show(ui, |ui| {
+                    ui.set_width((content_w - 22.0).max(200.0));
+                    ui.label(theme::bold_text(
+                        "Not enough played scenarios yet",
+                        13.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Sync at least 5 played scenarios (click Refresh in the header) to build your Aiming DNA and match against friends or global players.",
+                        )
+                        .color(theme::TEXT_SECONDARY)
+                        .size(12.0),
+                    );
+                });
+                return;
+            }
+
+            // 1. User Aiming DNA Card
+            render_user_dna_card(
+                ui,
+                content_w,
+                &friend_report.user_dna,
+                &mut state.show_modifiers,
+            );
+            ui.add_space(10.0);
+
+            // 2. Source switcher strip (Friends Offline vs Global Search)
+            ui.horizontal_wrapped(|ui| {
+                let mut on_friends = state.source == TwinSourceTab::Friends;
+                let mut on_global = state.source == TwinSourceTab::Global;
+                let friends_label = format!("Friends ({})", friend_report.qualified_friends);
+                if theme::filter_chip(ui, &friends_label, &mut on_friends, theme::AUTOPLAY_GREEN)
+                    && on_friends
+                {
+                    state.source = TwinSourceTab::Friends;
+                }
+                let global_label = if global_status.running {
+                    "Global Search (Scanning...)".to_string()
+                } else if let Some(rep) = global_report {
+                    format!("Global Search ({} verified)", rep.results.len())
+                } else {
+                    "Global Search (2.3M+)".to_string()
+                };
+                if theme::filter_chip(ui, &global_label, &mut on_global, theme::ORANGE)
+                    && on_global
+                {
+                    state.source = TwinSourceTab::Global;
+                }
+
+                ui.add_space(10.0);
+                if state.source == TwinSourceTab::Friends {
+                    let mut is_exact = state.friend_archetype == FriendArchetype::Exact;
+                    let mut is_dna = state.friend_archetype == FriendArchetype::AimDna;
+                    let mut is_nem = state.friend_archetype == FriendArchetype::Nemesis;
+                    if theme::filter_chip(ui, "Exact Twins", &mut is_exact, theme::LOG_TEXT)
+                        && is_exact
+                    {
+                        state.friend_archetype = FriendArchetype::Exact;
+                    }
+                    if theme::filter_chip(ui, "Aim-DNA / Style", &mut is_dna, theme::YELLOW)
+                        && is_dna
+                    {
+                        state.friend_archetype = FriendArchetype::AimDna;
+                    }
+                    let nem_label = format!("Evil Twins ({})", friend_report.nemeses.len());
+                    if theme::filter_chip(ui, &nem_label, &mut is_nem, theme::PRIMARY_RED)
+                        && is_nem
+                    {
+                        state.friend_archetype = FriendArchetype::Nemesis;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+
+            // 3. Body: Friends or Global
+            match state.source {
+                TwinSourceTab::Friends => {
+                    render_friends_section(ui, content_w, friend_report, state, &mut actions);
+                }
+                TwinSourceTab::Global => {
+                    render_global_section(
+                        ui,
+                        content_w,
+                        global_report,
+                        global_status,
+                        state,
+                        &mut actions,
+                    );
+                }
+            }
+        });
+
+    actions
+}
+
+fn render_user_dna_card(
+    ui: &mut egui::Ui,
+    content_w: f32,
+    dna: &UserAimDna,
+    show_modifiers: &mut bool,
+) {
+    card_frame().show(ui, |ui| {
+        let inner_w = (content_w - 22.0).max(200.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::bold_text(
+                "Your Aiming DNA",
+                13.5,
+                theme::TEXT_PRIMARY,
+            ));
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} played  ·  Expected: @1k Top {:.1}% · @10k Top {:.1}% · @100k Top {:.2}%",
+                    format_with_commas(dna.played_count as i64),
+                    dna.top_pct_at_1k,
+                    dna.top_pct_at_10k,
+                    dna.top_pct_at_100k,
+                ))
+                .color(theme::TEXT_SECONDARY)
+                .size(11.5),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::styled_checkbox(ui, show_modifiers, "Show modifiers");
+            });
+        });
+        ui.add_space(6.0);
+
+        let visible: Vec<_> = dna
+            .subtags
+            .iter()
+            .filter(|s| *show_modifiers || s.is_core)
+            .collect();
+        if visible.is_empty() {
+            ui.label(
+                RichText::new("Play scenarios across more aim categories to populate your subtag profile.")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(11.5),
+            );
+            return;
+        }
+
+        let max_abs = visible
+            .iter()
+            .map(|s| s.residual.abs())
+            .fold(0.5_f64, f64::max) as f32;
+
+        // 2-column compact bar grid on wide viewports so the DNA card stays sleek & scannable!
+        let two_cols = inner_w >= 760.0 && visible.len() >= 6;
+        if two_cols {
+            let half = visible.len().div_ceil(2);
+            let col_w = ((inner_w - 16.0) * 0.5).max(200.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    for s in &visible[..half] {
+                        paint_dna_bar_row(ui, col_w, s.label, s.is_core, s.count, s.residual, max_abs);
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    for s in &visible[half..] {
+                        paint_dna_bar_row(ui, col_w, s.label, s.is_core, s.count, s.residual, max_abs);
+                    }
+                });
+            });
+        } else {
+            for s in &visible {
+                paint_dna_bar_row(ui, inner_w, s.label, s.is_core, s.count, s.residual, max_abs);
+            }
+        }
+    });
+}
+
+fn paint_dna_bar_row(
+    ui: &mut egui::Ui,
+    row_w: f32,
+    label: &str,
+    is_core: bool,
+    count: usize,
+    residual: f64,
+    max_abs: f32,
+) {
+    let row_h = 20.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    if resp.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(3), theme::SURFACE_HOVER);
+    }
+
+    let label_w = 122.0_f32.min(row_w * 0.42);
+    let val_w = 54.0_f32;
+    let bar_left = rect.left() + label_w + 6.0;
+    let bar_right = (rect.right() - val_w - 6.0).max(bar_left + 40.0);
+    let bar_mid = (bar_left + bar_right) * 0.5;
+    let half_span = ((bar_right - bar_left) * 0.5 - 2.0).max(4.0);
+
+    let label_color = if is_core {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    painter.text(
+        Pos2::new(rect.left() + 4.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.5),
+        label_color,
+    );
+
+    // Subtle track & center zero line.
+    let track = Rect::from_min_max(
+        Pos2::new(bar_left, rect.center().y - 5.0),
+        Pos2::new(bar_right, rect.center().y + 5.0),
+    );
+    painter.rect_filled(track, CornerRadius::same(2), theme::SURFACE_COLOR);
+    painter.line_segment(
+        [
+            Pos2::new(bar_mid, rect.top() + 3.0),
+            Pos2::new(bar_mid, rect.bottom() - 3.0),
+        ],
+        Stroke::new(1.0_f32, theme::BORDER_COLOR),
+    );
+
+    let norm = ((residual as f32) / max_abs).clamp(-1.0, 1.0);
+    let bar_len = (norm.abs() * half_span).max(2.0);
+    let (x0, x1, color) = if residual >= 0.0 {
+        (bar_mid, bar_mid + bar_len, theme::AUTOPLAY_GREEN)
+    } else {
+        (bar_mid - bar_len, bar_mid, theme::PRIMARY_RED)
+    };
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(x0, rect.center().y - 4.5),
+        Pos2::new(x1, rect.center().y + 4.5),
+    );
+    painter.rect_filled(bar_rect, CornerRadius::same(2), color);
+
+    painter.text(
+        Pos2::new(rect.right() - 4.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{residual:+.2}"),
+        FontId::proportional(11.2),
+        color,
+    );
+
+    resp.on_hover_text(format!(
+        "{label}: {residual:+.3} logits relative to your population curve ({count} played scenarios)"
+    ));
+}
+
+fn render_friends_section(
+    ui: &mut egui::Ui,
+    content_w: f32,
+    report: &FriendTwinReport,
+    state: &mut TwinViewState,
+    actions: &mut TwinActions,
+) {
+    let list: &[FriendTwinRow] = match state.friend_archetype {
+        FriendArchetype::Exact => &report.exact_twins,
+        FriendArchetype::AimDna => &report.dna_twins,
+        FriendArchetype::Nemesis => &report.nemeses,
+    };
+
+    if list.is_empty() {
+        card_frame().show(ui, |ui| {
+            ui.set_width((content_w - 22.0).max(200.0));
+            let msg = match state.friend_archetype {
+                FriendArchetype::Nemesis => {
+                    "No polar-opposite Evil Twins found among your qualified friends (none have negative Aim-DNA correlation)."
+                }
+                _ => {
+                    "No friends currently have >= 25 shared scenarios across 3+ aim categories. Sync more scenarios or try Global Search."
+                }
+            };
+            ui.label(RichText::new(msg).color(theme::TEXT_SECONDARY).size(12.0));
+        });
+        return;
+    }
+
+    // Ensure selection points to a valid entry in the active list.
+    let selected_idx = state
+        .selected_friend
+        .as_deref()
+        .and_then(|name| list.iter().position(|r| r.friend == name))
+        .unwrap_or(0);
+    let selected_row = &list[selected_idx];
+
+    let gap = 10.0;
+    if content_w >= 820.0 {
+        let left_w = ((content_w - gap) * 0.48).max(330.0);
+        let right_w = (content_w - gap - left_w).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                render_friend_rankings_card(
+                    ui,
+                    left_w,
+                    list,
+                    state.friend_archetype,
+                    selected_idx,
+                    &mut state.selected_friend,
+                );
+            });
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
+                render_friend_spotlight_card(
+                    ui,
+                    right_w,
+                    selected_row,
+                    state.friend_archetype,
+                    actions,
+                );
+            });
+        });
+    } else {
+        render_friend_rankings_card(
+            ui,
+            content_w,
+            list,
+            state.friend_archetype,
+            selected_idx,
+            &mut state.selected_friend,
+        );
+        ui.add_space(10.0);
+        render_friend_spotlight_card(
+            ui,
+            content_w,
+            selected_row,
+            state.friend_archetype,
+            actions,
+        );
+    }
+}
+
+fn render_friend_rankings_card(
+    ui: &mut egui::Ui,
+    outer_w: f32,
+    list: &[FriendTwinRow],
+    archetype: FriendArchetype,
+    selected_idx: usize,
+    selected_name: &mut Option<String>,
+) {
+    let (title, score_hdr, accent) = match archetype {
+        FriendArchetype::Exact => (
+            "Exact Twins (same skill + same shape)",
+            "Exact",
+            theme::LOG_TEXT,
+        ),
+        FriendArchetype::AimDna => (
+            "Aim-DNA / Style Twins (same shape, any tier)",
+            "DNA",
+            theme::YELLOW,
+        ),
+        FriendArchetype::Nemesis => (
+            "Evil Twins / Nemeses (same skill, opposite DNA)",
+            "Nemesis",
+            theme::PRIMARY_RED,
+        ),
+    };
+
+    card_frame().show(ui, |ui| {
+        let inner_w = (outer_w - 22.0).max(200.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.label(theme::bold_text(title, 12.5, theme::TEXT_PRIMARY));
+        ui.add_space(6.0);
+
+        // Header row
+        ui.horizontal(|ui| {
+            ui.set_width(inner_w);
+            ui.add_sized([22.0, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
+            let name_w = (inner_w - 22.0 - 54.0 - 52.0 - 58.0 - 46.0 - 54.0 - 24.0).max(80.0);
+            ui.add_sized([name_w, 16.0], egui::Label::new(theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([54.0, 16.0], egui::Label::new(theme::bold_text(score_hdr, 10.5, accent)));
+            ui.add_sized([52.0, 16.0], egui::Label::new(theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([58.0, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([46.0, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([54.0, 16.0], egui::Label::new(theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY)));
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt(("friend_twin_list", archetype as u8))
+            .max_height(430.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let row_w = (inner_w - 10.0).max(180.0);
+                for (i, row) in list.iter().take(25).enumerate() {
+                    let is_sel = i == selected_idx;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
+                    let bg = if is_sel {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
+                    } else if resp.hovered() {
+                        theme::SURFACE_HOVER
+                    } else if i % 2 == 1 {
+                        theme::ROW_ALT_BG
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+                    }
+                    if is_sel {
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.0_f32, accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    let score_val = match archetype {
+                        FriendArchetype::Exact => row.exact_score,
+                        FriendArchetype::AimDna => row.dna_score,
+                        FriendArchetype::Nemesis => row.nemesis_score,
+                    };
+                    let dna_str = row
+                        .dna_cos
+                        .map(|c| format!("{c:+.2}"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let dna_col = match row.dna_cos {
+                        Some(c) if c >= 0.45 => theme::AUTOPLAY_GREEN,
+                        Some(c) if c <= -0.25 => theme::PRIMARY_RED,
+                        _ => theme::TEXT_SECONDARY,
+                    };
+
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    let name_w = (row_w - 22.0 - 54.0 - 52.0 - 58.0 - 46.0 - 54.0 - 20.0).max(70.0);
+                    child.add_sized(
+                        [20.0, 20.0],
+                        egui::Label::new(
+                            RichText::new(format!("{}", i + 1))
+                                .color(theme::TEXT_SECONDARY)
+                                .size(11.0),
+                        ),
+                    );
+                    child.add_sized(
+                        [name_w, 20.0],
+                        egui::Label::new(theme::bold_text(&row.friend, 11.5, theme::TEXT_PRIMARY))
+                            .truncate(),
+                    );
+                    child.add_sized(
+                        [52.0, 20.0],
+                        egui::Label::new(theme::bold_text(
+                            format!("{score_val:.1}"),
+                            11.5,
+                            accent,
+                        )),
+                    );
+                    child.add_sized(
+                        [50.0, 20.0],
+                        egui::Label::new(
+                            RichText::new(format_with_commas(row.overlap as i64))
+                                .color(theme::TEXT_SECONDARY)
+                                .size(11.0),
+                        ),
+                    );
+                    child.add_sized(
+                        [56.0, 20.0],
+                        egui::Label::new(
+                            RichText::new(format!("{:+.2}", row.mean_logit_diff))
+                                .color(theme::TEXT_SECONDARY)
+                                .size(11.0),
+                        ),
+                    );
+                    child.add_sized(
+                        [44.0, 20.0],
+                        egui::Label::new(
+                            RichText::new(format!("{:.2}", row.rmse_logit))
+                                .color(theme::TEXT_SECONDARY)
+                                .size(11.0),
+                        ),
+                    );
+                    child.add_sized(
+                        [52.0, 20.0],
+                        egui::Label::new(RichText::new(dna_str).color(dna_col).size(11.2)),
+                    );
+
+                    if resp.clicked() {
+                        *selected_name = Some(row.friend.clone());
+                    }
+                }
+            });
+    });
+}
+
+fn render_friend_spotlight_card(
+    ui: &mut egui::Ui,
+    outer_w: f32,
+    row: &FriendTwinRow,
+    archetype: FriendArchetype,
+    actions: &mut TwinActions,
+) {
+    let other_color = match archetype {
+        FriendArchetype::Nemesis => theme::PRIMARY_RED,
+        _ => theme::ORANGE,
+    };
+
+    card_frame().show(ui, |ui| {
+        let inner_w = (outer_w - 22.0).max(200.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::bold_text(&row.friend, 14.5, other_color));
+            ui.add_space(6.0);
+            let dna_txt = row
+                .dna_cos
+                .map(|c| format!("{c:+.2}"))
+                .unwrap_or_else(|| "n/a".to_string());
+            ui.label(
+                RichText::new(format!(
+                    "{} shared · {} · RMSE {:.2} · Resid r {:+.2} · DNA cos {}",
+                    format_with_commas(row.overlap as i64),
+                    format_gap(row.mean_logit_diff),
+                    row.rmse_logit,
+                    row.resid_corr,
+                    dna_txt,
+                ))
+                .color(theme::TEXT_SECONDARY)
+                .size(11.2),
+            );
+        });
+        ui.add_space(6.0);
+
+        paint_subtag_comparison_chart(
+            ui,
+            inner_w,
+            &row.subtag_comparison,
+            "You",
+            &row.friend,
+            theme::LOG_TEXT,
+            other_color,
+        );
+        ui.add_space(8.0);
+
+        let (h2h_title, h2h_rows) = match archetype {
+            FriendArchetype::Nemesis => (
+                "Biggest Opposite Swings (click scenario to inspect)",
+                row.divergent_scenarios.as_slice(),
+            ),
+            _ => (
+                "Closest Shared Ranks (click scenario to inspect)",
+                row.closest_scenarios.as_slice(),
+            ),
+        };
+        render_head_to_head_table(ui, inner_w, h2h_title, h2h_rows, &row.friend, actions);
+    });
+}
+
+fn render_global_section(
+    ui: &mut egui::Ui,
+    content_w: f32,
+    report: Option<&GlobalTwinReport>,
+    status: &GlobalHuntUiStatus,
+    state: &mut TwinViewState,
+    actions: &mut TwinActions,
+) {
+    // Control bar card
+    card_frame().show(ui, |ui| {
+        let inner_w = (content_w - 22.0).max(200.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::bold_text("Mode:", 11.5, theme::TEXT_SECONDARY));
+            for mode in [
+                GlobalHuntMode::Exact,
+                GlobalHuntMode::Mentor,
+                GlobalHuntMode::Padawan,
+            ] {
+                let mut active = state.global_mode == mode;
+                let color = match mode {
+                    GlobalHuntMode::Exact => theme::ORANGE,
+                    GlobalHuntMode::Mentor => theme::AUTOPLAY_GREEN,
+                    GlobalHuntMode::Padawan => theme::LOG_TEXT,
+                };
+                if theme::filter_chip(ui, mode.label(), &mut active, color) && active {
+                    state.global_mode = mode;
+                }
+            }
+            ui.add_space(6.0);
+            theme::styled_checkbox(ui, &mut state.strangers_only, "Strangers only");
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if status.running {
+                    if theme::icon_button(
+                        ui,
+                        theme::ButtonIcon::Stop,
+                        Some("Stop Scan"),
+                        theme::ButtonStyle::danger_outline(),
+                    )
+                    .clicked()
+                    {
+                        actions.cancel_global_hunt = true;
+                    }
+                } else if theme::action_button(ui, "Scan Global Leaderboards", theme::ORANGE, true)
+                    .on_hover_text(
+                        "Scans ~26 diverse anchors around your rank (or shifted rank), screens top global players, and verifies live ranks via public KovaaK's API (no login needed).",
+                    )
+                    .clicked()
+                {
+                    actions.start_global_hunt = Some((state.global_mode, state.strangers_only));
+                }
+            });
+        });
+
+        if status.running {
+            ui.add_space(6.0);
+            let frac = if status.total > 0 {
+                (status.current as f32 / status.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(inner_w)
+                    .text(status.stage.as_str()),
+            );
+        } else if let Some(err) = &status.error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).color(theme::PRIMARY_RED).size(11.5));
+        } else if let Some(rep) = report {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Last scan ({}): {} anchors · {} unique players spotted · {} screened · {} live-verified.",
+                    rep.mode.label(),
+                    rep.anchors_scanned,
+                    format_with_commas(rep.unique_players_seen as i64),
+                    rep.candidates_screened,
+                    rep.live_verified_count,
+                ))
+                .color(theme::TEXT_SECONDARY)
+                .size(11.2),
+            );
+        } else {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Find your closest aiming twin across all ~2.3M KovaaK's accounts using public leaderboard neighborhood co-occurrence + live rank verification (~60s).",
+                )
+                .color(theme::TEXT_SECONDARY)
+                .size(11.5),
+            );
+        }
+    });
+
+    let Some(rep) = report else {
+        return;
+    };
+    if rep.results.is_empty() {
+        return;
+    }
+
+    ui.add_space(10.0);
+
+    let selected_idx = state
+        .selected_global
+        .as_deref()
+        .and_then(|u| rep.results.iter().position(|r| r.webapp_username == u))
+        .unwrap_or(0);
+    let selected_row = &rep.results[selected_idx];
+
+    let gap = 10.0;
+    if content_w >= 820.0 {
+        let left_w = ((content_w - gap) * 0.48).max(340.0);
+        let right_w = (content_w - gap - left_w).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.vertical(|ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                render_global_rankings_card(
+                    ui,
+                    left_w,
+                    rep,
+                    selected_idx,
+                    &mut state.selected_global,
+                );
+            });
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
+                render_global_spotlight_card(ui, right_w, selected_row, rep.mode, actions);
+            });
+        });
+    } else {
+        render_global_rankings_card(
+            ui,
+            content_w,
+            rep,
+            selected_idx,
+            &mut state.selected_global,
+        );
+        ui.add_space(10.0);
+        render_global_spotlight_card(ui, content_w, selected_row, rep.mode, actions);
+    }
+}
+
+fn render_global_rankings_card(
+    ui: &mut egui::Ui,
+    outer_w: f32,
+    rep: &GlobalTwinReport,
+    selected_idx: usize,
+    selected_user: &mut Option<String>,
+) {
+    card_frame().show(ui, |ui| {
+        let inner_w = (outer_w - 22.0).max(200.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.label(theme::bold_text(
+            format!("Live-Verified Global Matches — {}", rep.mode.label()),
+            12.5,
+            theme::TEXT_PRIMARY,
+        ));
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            ui.set_width(inner_w);
+            ui.add_sized([20.0, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
+            let name_w = (inner_w - 20.0 - 46.0 - 44.0 - 52.0 - 44.0 - 50.0 - 50.0 - 24.0).max(70.0);
+            ui.add_sized([name_w, 16.0], egui::Label::new(theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([46.0, 16.0], egui::Label::new(theme::bold_text("Match", 10.5, theme::ORANGE)));
+            ui.add_sized([44.0, 16.0], egui::Label::new(theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([52.0, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([44.0, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([50.0, 16.0], egui::Label::new(theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY)));
+            ui.add_sized([50.0, 16.0], egui::Label::new(theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY)));
+        });
+        ui.separator();
+
+        for (i, row) in rep.results.iter().enumerate() {
+            let is_sel = i == selected_idx;
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
+            let bg = if is_sel {
+                Color32::from_rgba_unmultiplied(
+                    theme::ORANGE.r(),
+                    theme::ORANGE.g(),
+                    theme::ORANGE.b(),
+                    36,
+                )
+            } else if resp.hovered() {
+                theme::SURFACE_HOVER
+            } else if i % 2 == 1 {
+                theme::ROW_ALT_BG
+            } else {
+                Color32::TRANSPARENT
+            };
+            if bg != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, CornerRadius::same(3), bg);
+            }
+            if is_sel {
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0_f32, theme::ORANGE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            let name_w = (inner_w - 20.0 - 46.0 - 44.0 - 52.0 - 44.0 - 50.0 - 50.0 - 24.0).max(70.0);
+            child.add_sized(
+                [18.0, 20.0],
+                egui::Label::new(
+                    RichText::new(format!("{}", i + 1))
+                        .color(theme::TEXT_SECONDARY)
+                        .size(11.0),
+                ),
+            );
+            let tag_suffix = if row.is_friend { " [F]" } else { "" };
+            child.add_sized(
+                [name_w, 20.0],
+                egui::Label::new(theme::bold_text(
+                    format!("{}{tag_suffix}", row.webapp_username),
+                    11.5,
+                    if row.is_friend {
+                        theme::AUTOPLAY_GREEN
+                    } else {
+                        theme::TEXT_PRIMARY
+                    },
+                ))
+                .truncate(),
+            );
+            child.add_sized(
+                [44.0, 20.0],
+                egui::Label::new(theme::bold_text(
+                    format!("{:.1}", row.live_exact_score),
+                    11.5,
+                    theme::ORANGE,
+                )),
+            );
+            child.add_sized(
+                [42.0, 20.0],
+                egui::Label::new(
+                    RichText::new(format!("{}", row.live_shared))
+                        .color(theme::TEXT_SECONDARY)
+                        .size(11.0),
+                ),
+            );
+            child.add_sized(
+                [50.0, 20.0],
+                egui::Label::new(
+                    RichText::new(
+                        row.live_mean_diff
+                            .map(|v| format!("{v:+.2}"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    )
+                    .color(theme::TEXT_SECONDARY)
+                    .size(11.0),
+                ),
+            );
+            child.add_sized(
+                [42.0, 20.0],
+                egui::Label::new(
+                    RichText::new(
+                        row.live_rmse
+                            .map(|v| format!("{v:.2}"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    )
+                    .color(theme::TEXT_SECONDARY)
+                    .size(11.0),
+                ),
+            );
+            child.add_sized(
+                [48.0, 20.0],
+                egui::Label::new(
+                    RichText::new(
+                        row.live_resid_corr
+                            .map(|v| format!("{v:+.2}"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    )
+                    .color(theme::TEXT_SECONDARY)
+                    .size(11.0),
+                ),
+            );
+            let best_dna = row.live_dna_cos.or(row.tp_dna_cos);
+            let dna_col = match best_dna {
+                Some(c) if c >= 0.35 => theme::AUTOPLAY_GREEN,
+                Some(c) if c <= -0.25 => theme::PRIMARY_RED,
+                _ => theme::TEXT_SECONDARY,
+            };
+            child.add_sized(
+                [48.0, 20.0],
+                egui::Label::new(
+                    RichText::new(
+                        best_dna
+                            .map(|v| format!("{v:+.2}"))
+                            .unwrap_or_else(|| "—".to_string()),
+                    )
+                    .color(dna_col)
+                    .size(11.2),
+                ),
+            );
+
+            if resp.clicked() {
+                *selected_user = Some(row.webapp_username.clone());
+            }
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("[F] = already on your friends list · Click any player for live head-to-head ranks")
+                .color(theme::TEXT_SECONDARY)
+                .size(10.5),
+        );
+    });
+}
+
+fn render_global_spotlight_card(
+    ui: &mut egui::Ui,
+    outer_w: f32,
+    row: &GlobalTwinRow,
+    mode: GlobalHuntMode,
+    actions: &mut TwinActions,
+) {
+    card_frame().show(ui, |ui| {
+        let inner_w = (outer_w - 22.0).max(200.0);
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::bold_text(&row.webapp_username, 14.5, theme::ORANGE));
+            let badge = if row.is_friend { "Friend" } else { "Stranger" };
+            let badge_col = if row.is_friend {
+                theme::AUTOPLAY_GREEN
+            } else {
+                theme::LOG_TEXT
+            };
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    badge_col.r(),
+                    badge_col.g(),
+                    badge_col.b(),
+                    30,
+                ))
+                .stroke(Stroke::new(1.0_f32, badge_col))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(theme::bold_text(badge, 10.0, badge_col));
+                });
+            ui.label(
+                RichText::new(format!(
+                    "{} total played · {} live verified ({} TP overlap)",
+                    format_with_commas(row.total_played_reported as i64),
+                    row.live_shared,
+                    row.tp_shared,
+                ))
+                .color(theme::TEXT_SECONDARY)
+                .size(11.2),
+            );
+        });
+        ui.add_space(3.0);
+
+        let gap_txt = row
+            .live_mean_diff
+            .map(format_gap)
+            .unwrap_or_else(|| "n/a".to_string());
+        let rmse_txt = row
+            .live_rmse
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let rc_txt = row
+            .live_resid_corr
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let live_cos_txt = row
+            .live_dna_cos
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let tp_cos_txt = row
+            .tp_dna_cos
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+
+        ui.label(
+            RichText::new(format!(
+                "Mode: {} · {} · RMSE {} · Live r {} · Live DNA {} (Broad TP DNA {})",
+                mode.label(),
+                gap_txt,
+                rmse_txt,
+                rc_txt,
+                live_cos_txt,
+                tp_cos_txt,
+            ))
+            .color(theme::TEXT_SECONDARY)
+            .size(11.0),
+        );
+        ui.add_space(6.0);
+
+        paint_subtag_comparison_chart(
+            ui,
+            inner_w,
+            &row.subtag_comparison,
+            "You",
+            &row.webapp_username,
+            theme::LOG_TEXT,
+            theme::ORANGE,
+        );
+        ui.add_space(8.0);
+
+        render_head_to_head_table(
+            ui,
+            inner_w,
+            "Live-Verified Head-to-Head Ranks (click scenario to jump)",
+            &row.sample_live_pairs,
+            &row.webapp_username,
+            actions,
+        );
+    });
+}
+
+fn paint_subtag_comparison_chart(
+    ui: &mut egui::Ui,
+    width: f32,
+    rows: &[SubtagComparison],
+    user_label: &str,
+    other_label: &str,
+    user_color: Color32,
+    other_color: Color32,
+) {
+    if rows.is_empty() {
+        ui.label(
+            RichText::new("Not enough shared tagged scenarios for a subtag shape overlay.")
+                .color(theme::TEXT_SECONDARY)
+                .size(11.2),
+        );
+        return;
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(theme::bold_text(
+            "Relative Aim-DNA Shape Overlay",
+            11.5,
+            theme::TEXT_PRIMARY,
+        ));
+        ui.add_space(8.0);
+        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        ui.painter()
+            .circle_filled(dot_rect.center(), 4.0, user_color);
+        ui.label(theme::bold_text(user_label, 10.5, user_color));
+        ui.add_space(6.0);
+        let (dia_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+        let dc = dia_rect.center();
+        let dd = 4.2_f32;
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(dc.x, dc.y - dd),
+                Pos2::new(dc.x + dd, dc.y),
+                Pos2::new(dc.x, dc.y + dd),
+                Pos2::new(dc.x - dd, dc.y),
+            ],
+            other_color,
+            Stroke::NONE,
+        ));
+        ui.label(theme::bold_text(other_label, 10.5, other_color));
+    });
+    ui.add_space(3.0);
+
+    let max_abs = rows
+        .iter()
+        .map(|r| r.user_resid.abs().max(r.other_resid.abs()))
+        .fold(0.5_f64, f64::max) as f32;
+
+    for r in rows {
+        let row_h = 19.0_f32;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        let painter = ui.painter();
+        if resp.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(2), theme::SURFACE_HOVER);
+        }
+
+        let label_w = 114.0_f32.min(width * 0.38);
+        let right_w = 88.0_f32;
+        let track_l = rect.left() + label_w + 4.0;
+        let track_r = (rect.right() - right_w - 4.0).max(track_l + 50.0);
+        let mid = (track_l + track_r) * 0.5;
+        let half_span = ((track_r - track_l) * 0.5 - 6.0).max(8.0);
+        let cy = rect.center().y;
+
+        painter.text(
+            Pos2::new(rect.left() + 2.0, cy),
+            egui::Align2::LEFT_CENTER,
+            r.label,
+            FontId::proportional(11.0),
+            theme::TEXT_PRIMARY,
+        );
+
+        // Baseline + center zero tick.
+        painter.line_segment(
+            [Pos2::new(track_l, cy), Pos2::new(track_r, cy)],
+            Stroke::new(1.0_f32, theme::SURFACE_COLOR),
+        );
+        painter.line_segment(
+            [Pos2::new(mid, rect.top() + 3.0), Pos2::new(mid, rect.bottom() - 3.0)],
+            Stroke::new(1.0_f32, theme::BORDER_COLOR),
+        );
+
+        let ux = mid + ((r.user_resid as f32 / max_abs).clamp(-1.0, 1.0)) * half_span;
+        let ox = mid + ((r.other_resid as f32 / max_abs).clamp(-1.0, 1.0)) * half_span;
+
+        // Connecting gap bar between You and Other.
+        painter.line_segment(
+            [Pos2::new(ux, cy), Pos2::new(ox, cy)],
+            Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(168, 170, 182, 110)),
+        );
+
+        // User circle marker
+        painter.circle_filled(Pos2::new(ux, cy), 4.2, user_color);
+
+        // Other diamond marker
+        let d = 4.6_f32;
+        let diamond = vec![
+            Pos2::new(ox, cy - d),
+            Pos2::new(ox + d, cy),
+            Pos2::new(ox, cy + d),
+            Pos2::new(ox - d, cy),
+        ];
+        painter.add(egui::Shape::convex_polygon(
+            diamond,
+            other_color,
+            Stroke::NONE,
+        ));
+
+        painter.text(
+            Pos2::new(rect.right() - 2.0, cy),
+            egui::Align2::RIGHT_CENTER,
+            format!("{:+.2} / {:+.2}", r.user_resid, r.other_resid),
+            FontId::proportional(10.5),
+            theme::TEXT_SECONDARY,
+        );
+
+        resp.on_hover_text(format!(
+            "{} ({} shared): {} {:+.3} vs {} {:+.3} (delta {:+.3})",
+            r.label,
+            r.shared_count,
+            user_label,
+            r.user_resid,
+            other_label,
+            r.other_resid,
+            r.user_resid - r.other_resid
+        ));
+    }
+}
+
+fn render_head_to_head_table(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    rows: &[HeadToHeadRow],
+    other_name: &str,
+    actions: &mut TwinActions,
+) {
+    ui.label(theme::bold_text(title, 11.5, theme::TEXT_PRIMARY));
+    ui.add_space(4.0);
+    if rows.is_empty() {
+        ui.label(
+            RichText::new("No head-to-head scenario rows available.")
+                .color(theme::TEXT_SECONDARY)
+                .size(11.0),
+        );
+        return;
+    }
+
+    let rank_col_w = 104.0_f32;
+    let play_w = 22.0_f32;
+    let name_w = (width - rank_col_w * 2.0 - play_w - 22.0).max(90.0);
+
+    ui.horizontal(|ui| {
+        ui.set_width(width);
+        ui.add_sized([play_w, 16.0], egui::Label::new(""));
+        ui.add_sized(
+            [name_w, 16.0],
+            egui::Label::new(theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY)),
+        );
+        ui.add_sized(
+            [rank_col_w, 16.0],
+            egui::Label::new(theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT)),
+        );
+        ui.add_sized(
+            [rank_col_w, 16.0],
+            egui::Label::new(
+                theme::bold_text(other_name, 10.5, theme::ORANGE),
+            )
+            .truncate(),
+        );
+    });
+    ui.separator();
+
+    for (i, r) in rows.iter().take(12).enumerate() {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(2), theme::SURFACE_HOVER);
+        } else if i % 2 == 1 {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(2), theme::ROW_ALT_BG);
+        }
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(2.0, 1.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        if theme::play_icon_button(&mut child, 18.0)
+            .on_hover_text(format!("Launch {} in KovaaK's", r.scenario_name))
+            .clicked()
+        {
+            actions.play_scenario = Some(r.scenario_name.clone());
+        }
+        let name_resp = child
+            .add_sized(
+                [name_w, 18.0],
+                egui::Label::new(
+                    RichText::new(&r.scenario_name)
+                        .color(theme::TEXT_PRIMARY)
+                        .size(11.0),
+                )
+                .truncate()
+                .sense(Sense::click()),
+            )
+            .on_hover_text(format!(
+                "{} ({} entries) — click to jump to Tracker table",
+                r.scenario_name,
+                format_with_commas(r.entries)
+            ));
+        if name_resp.clicked() {
+            actions.jump_to_scenario = Some(r.scenario_name.clone());
+        }
+        child.add_sized(
+            [rank_col_w, 18.0],
+            egui::Label::new(
+                RichText::new(format!(
+                    "#{} ({})",
+                    format_with_commas(r.user_rank),
+                    format_top_pct(r.user_rank, r.entries),
+                ))
+                .color(theme::TEXT_PRIMARY)
+                .size(10.8),
+            )
+            .truncate(),
+        );
+        let other_better = r.other_rank < r.user_rank;
+        child.add_sized(
+            [rank_col_w, 18.0],
+            egui::Label::new(
+                RichText::new(format!(
+                    "#{} ({})",
+                    format_with_commas(r.other_rank),
+                    format_top_pct(r.other_rank, r.entries),
+                ))
+                .color(if other_better {
+                    theme::ORANGE
+                } else {
+                    theme::AUTOPLAY_GREEN
+                })
+                .size(10.8),
+            )
+            .truncate(),
+        );
+    }
+}
