@@ -5487,7 +5487,7 @@ mod tests {
                 });
             });
         }
-        app.telemetry.shutdown();
+        app.telemetry.shutdown_and_wait();
     }
 
     #[test]
@@ -5547,14 +5547,14 @@ mod tests {
         assert_eq!(disk_prof, orig_profile);
 
         // Clean shutdown flushes live_state.json + experiments.jsonl into TempDir.
-        app.telemetry.shutdown();
-        std::thread::sleep(Duration::from_millis(60));
+        app.telemetry.shutdown_and_wait();
         assert!(dir.path().join(crate::worker::LIVE_STATE_FILENAME).exists());
-        assert!(
-            dir.path()
-                .join(crate::worker::EXPERIMENTS_LEDGER_FILENAME)
-                .exists()
-        );
+        let ledger = std::fs::read_to_string(
+            dir.path().join(crate::worker::EXPERIMENTS_LEDGER_FILENAME),
+        )
+        .expect("experiments.jsonl should be flushed before shutdown_and_wait returns");
+        assert!(ledger.contains("\"profile_reload\""));
+        assert!(ledger.contains("\"revert\""));
     }
 
     #[test]
@@ -5630,7 +5630,7 @@ mod tests {
                 });
             });
         }
-        app.telemetry.shutdown();
+        app.telemetry.shutdown_and_wait();
     }
 
     #[test]
@@ -5809,6 +5809,6 @@ mod tests {
         // Verify clean cancellation hook sets twin_cancel.
         app.cancel_global_twin_hunt();
         assert!(app.twin_cancel.load(Ordering::Relaxed));
-        app.telemetry.shutdown();
+        app.telemetry.shutdown_and_wait();
     }
 }

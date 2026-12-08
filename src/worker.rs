@@ -212,7 +212,7 @@ enum TelemetryCmd {
     UpsertProfileSnapshot(ProfileSnapshotRecord),
     LogUserAction(UserActionRecord),
     AppendExperiment(ExperimentLedgerEntry),
-    Shutdown,
+    Shutdown(Option<Sender<()>>),
 }
 
 /// Single serialized background telemetry/state writer so GUI actions never block on disk/SQLite.
@@ -236,6 +236,7 @@ impl TelemetryWorker {
                     }
                     let mut latest_live: Option<Box<LiveStateSnapshot>> = None;
                     let mut should_exit = false;
+                    let mut ack_txs: Vec<Sender<()>> = Vec::new();
                     for cmd in batch {
                         match cmd {
                             TelemetryCmd::WriteLiveState(snap) => {
@@ -256,8 +257,11 @@ impl TelemetryWorker {
                                     log::debug!("Could not append experiments.jsonl: {err}");
                                 }
                             }
-                            TelemetryCmd::Shutdown => {
+                            TelemetryCmd::Shutdown(ack) => {
                                 should_exit = true;
+                                if let Some(tx) = ack {
+                                    ack_txs.push(tx);
+                                }
                             }
                         }
                     }
@@ -265,6 +269,9 @@ impl TelemetryWorker {
                         && let Err(err) = write_live_state_atomic(&live_path, &snap)
                     {
                         log::debug!("Could not write live_state.json: {err}");
+                    }
+                    for tx in ack_txs {
+                        let _ = tx.send(());
                     }
                     if should_exit {
                         break;
@@ -291,7 +298,15 @@ impl TelemetryWorker {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.tx.send(TelemetryCmd::Shutdown);
+        let _ = self.tx.send(TelemetryCmd::Shutdown(None));
+    }
+
+    /// Request shutdown and block until all previously queued writes have flushed to disk.
+    pub fn shutdown_and_wait(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.tx.send(TelemetryCmd::Shutdown(Some(ack_tx))).is_ok() {
+            let _ = ack_rx.recv();
+        }
     }
 }
 
