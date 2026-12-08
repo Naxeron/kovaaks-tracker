@@ -687,8 +687,8 @@ fn build_demo_global_twin_report() -> GlobalTwinReport {
                 live_rmse: Some(0.11),
                 live_resid_corr: Some(0.91),
                 live_dna_cos: Some(0.95),
-                live_exact_score: 0.94,
-                live_dna_score: 0.93,
+                live_exact_score: 94.2,
+                live_dna_score: 93.1,
                 subtag_comparison: vec![
                     SubtagComparison {
                         tag: "smooth",
@@ -774,8 +774,8 @@ fn build_demo_global_twin_report() -> GlobalTwinReport {
                 live_rmse: Some(0.24),
                 live_resid_corr: Some(0.84),
                 live_dna_cos: Some(0.89),
-                live_exact_score: 0.86,
-                live_dna_score: 0.87,
+                live_exact_score: 86.4,
+                live_dna_score: 87.0,
                 subtag_comparison: vec![
                     SubtagComparison {
                         tag: "smooth",

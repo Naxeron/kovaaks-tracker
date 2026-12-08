@@ -350,7 +350,7 @@ fn render_kpi_strip(ui: &mut egui::Ui, content_w: f32, m: &CalibrationMetrics) {
 
     if content_w >= 640.0 {
         let card_w = ((content_w - gap * 3.0) * 0.25).max(120.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             kpi_card(ui, card_w, "24H CLIMB POINTS", &climb_24h_str, &climb_24h_sub, climb_color);
             kpi_card(ui, card_w, "24H VELOCITY", &vel_str, &vel_sub, theme::YELLOW);
@@ -359,13 +359,13 @@ fn render_kpi_strip(ui: &mut egui::Ui, content_w: f32, m: &CalibrationMetrics) {
         });
     } else {
         let card_w = ((content_w - gap) * 0.5).max(110.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             kpi_card(ui, card_w, "24H CLIMB POINTS", &climb_24h_str, &climb_24h_sub, climb_color);
             kpi_card(ui, card_w, "24H VELOCITY", &vel_str, &vel_sub, theme::YELLOW);
         });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             kpi_card(ui, card_w, "LOGGED CLIMB (ALL)", &all_climb_str, &hit_sub, theme::TEXT_PRIMARY);
             kpi_card(ui, card_w, "MODEL REALIZATION", &cal_str, &cal_sub, theme::LOG_TEXT);

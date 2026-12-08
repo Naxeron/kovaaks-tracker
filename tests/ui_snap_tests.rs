@@ -177,3 +177,78 @@ fn wgpu_supports_hidpi_scaling_and_interactive_tab_clicks() {
 
     harness.state_mut().shutdown_background();
 }
+
+#[test]
+fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
+    use egui_kittest::kittest::by;
+
+    let scratch = TempDir::new().unwrap();
+
+    // 1. Minimum window width (800x600) with Autoplay active ("Autoplay: Smart"):
+    //    ensure header nav tabs never overlap right-side action buttons.
+    let mut narrow = build_wgpu_harness(&scratch, Vec2::new(800.0, 600.0), 1.0, false);
+    narrow.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::AimerTwin,
+        autoplay_active: true,
+        ..Default::default()
+    });
+    narrow.run_steps(3);
+
+    let twin_tab_bounds = narrow
+        .query_all_by_label("Aimer Twin")
+        .next()
+        .expect("Aimer Twin tab should exist")
+        .raw_bounds()
+        .expect("Aimer Twin tab should have bounds");
+
+    // Collect every header-row node strictly to the right of the tabs (y < 45).
+    let mut min_right_action_x0 = f64::INFINITY;
+    for child in narrow.node().query_all(by().recursive(false)) {
+        if let Some(r) = child.raw_bounds()
+            && r.y0 < 45.0
+            && r.x0 > twin_tab_bounds.x0 + 40.0
+            && r.x1 <= 800.0
+            && child.label().as_deref() != Some("Aimer Twin")
+        {
+            min_right_action_x0 = min_right_action_x0.min(r.x0);
+        }
+    }
+    assert!(
+        min_right_action_x0.is_finite(),
+        "expected right-aligned header buttons"
+    );
+    assert!(
+        twin_tab_bounds.x1 < min_right_action_x0,
+        "Header overlap at 800px: Aimer Twin ends at {:.1} but right actions start at {:.1}",
+        twin_tab_bounds.x1,
+        min_right_action_x0
+    );
+    narrow.state_mut().shutdown_background();
+
+    // 2. Twin Friends & Twin Global at 1200x800: verify no text/widget clips past viewport right edge.
+    let mut wide = build_wgpu_harness(&scratch, Vec2::new(1200.0, 800.0), 1.0, false);
+    for (label, source) in [
+        ("twin-friends", TwinSourceTab::Friends),
+        ("twin-global", TwinSourceTab::Global),
+    ] {
+        wide.state_mut().apply_headless_view(&HeadlessViewOptions {
+            tab: ActiveTab::AimerTwin,
+            twin_source: source,
+            ..Default::default()
+        });
+        wide.run_steps(3);
+
+        for node in wide.node().query_all(by()) {
+            if let Some(r) = node.raw_bounds() {
+                assert!(
+                    r.x1 <= 1200.5,
+                    "{label}: node {:?} {:?} overflowed right viewport edge (x1={:.1})",
+                    node.role(),
+                    node.label().or_else(|| node.value()),
+                    r.x1
+                );
+            }
+        }
+    }
+    wide.state_mut().shutdown_background();
+}

@@ -405,7 +405,7 @@ fn render_friends_section(
     let selected_row = &list[selected_idx];
 
     let gap = 10.0;
-    if content_w >= 820.0 {
+    if content_w >= 900.0 {
         let left_w = ((content_w - gap) * 0.48).max(330.0);
         let right_w = (content_w - gap - left_w).max(320.0);
         ui.horizontal_top(|ui| {
@@ -454,6 +454,147 @@ fn render_friends_section(
     }
 }
 
+/// Horizontal padding and inter-column gap shared by the Aimer Twin rankings tables.
+const RANKINGS_ROW_PAD_X: f32 = 4.0;
+const RANKINGS_COL_GAP: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FriendRankingsCols {
+    rank: f32,
+    name: f32,
+    score: f32,
+    shared: f32,
+    gap: f32,
+    rmse: f32,
+    dna: f32,
+}
+
+impl FriendRankingsCols {
+    fn compute(row_w: f32) -> Self {
+        let usable = (row_w - 2.0 * RANKINGS_ROW_PAD_X - 6.0 * RANKINGS_COL_GAP).max(120.0);
+        let base = [22.0_f32, 48.0, 48.0, 50.0, 42.0, 52.0];
+        let fixed_sum: f32 = base.iter().sum();
+        let min_name = 64.0_f32;
+        let scale = if usable >= fixed_sum + min_name {
+            1.0
+        } else {
+            ((usable - min_name).max(80.0) / fixed_sum).clamp(0.55, 1.0)
+        };
+        let rank = (base[0] * scale).floor();
+        let score = (base[1] * scale).floor();
+        let shared = (base[2] * scale).floor();
+        let gap = (base[3] * scale).floor();
+        let rmse = (base[4] * scale).floor();
+        let dna = (base[5] * scale).floor();
+        let name = (usable - (rank + score + shared + gap + rmse + dna)).max(40.0);
+        Self {
+            rank,
+            name,
+            score,
+            shared,
+            gap,
+            rmse,
+            dna,
+        }
+    }
+
+    #[cfg(test)]
+    fn total_outer_width(self) -> f32 {
+        2.0 * RANKINGS_ROW_PAD_X
+            + 6.0 * RANKINGS_COL_GAP
+            + self.rank
+            + self.name
+            + self.score
+            + self.shared
+            + self.gap
+            + self.rmse
+            + self.dna
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GlobalRankingsCols {
+    rank: f32,
+    name: f32,
+    score: f32,
+    live: f32,
+    gap: f32,
+    rmse: f32,
+    resid: f32,
+    dna: f32,
+}
+
+impl GlobalRankingsCols {
+    fn compute(row_w: f32) -> Self {
+        let usable = (row_w - 2.0 * RANKINGS_ROW_PAD_X - 7.0 * RANKINGS_COL_GAP).max(140.0);
+        let base = [20.0_f32, 44.0, 36.0, 46.0, 40.0, 48.0, 46.0];
+        let fixed_sum: f32 = base.iter().sum();
+        let min_name = 72.0_f32;
+        let scale = if usable >= fixed_sum + min_name {
+            1.0
+        } else {
+            ((usable - min_name).max(96.0) / fixed_sum).clamp(0.55, 1.0)
+        };
+        let rank = (base[0] * scale).floor();
+        let score = (base[1] * scale).floor();
+        let live = (base[2] * scale).floor();
+        let gap = (base[3] * scale).floor();
+        let rmse = (base[4] * scale).floor();
+        let resid = (base[5] * scale).floor();
+        let dna = (base[6] * scale).floor();
+        let name = (usable - (rank + score + live + gap + rmse + resid + dna)).max(40.0);
+        Self {
+            rank,
+            name,
+            score,
+            live,
+            gap,
+            rmse,
+            resid,
+            dna,
+        }
+    }
+
+    #[cfg(test)]
+    fn total_outer_width(self) -> f32 {
+        2.0 * RANKINGS_ROW_PAD_X
+            + 7.0 * RANKINGS_COL_GAP
+            + self.rank
+            + self.name
+            + self.score
+            + self.live
+            + self.gap
+            + self.rmse
+            + self.resid
+            + self.dna
+    }
+}
+
+const H2H_ROW_PAD_X: f32 = 2.0;
+const H2H_COL_GAP: f32 = 4.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeadToHeadCols {
+    play: f32,
+    name: f32,
+    rank: f32,
+}
+
+impl HeadToHeadCols {
+    fn compute(row_w: f32) -> Self {
+        let play = 18.0_f32;
+        let usable = (row_w - 2.0 * H2H_ROW_PAD_X - 3.0 * H2H_COL_GAP - play).max(120.0);
+        let rank = 104.0_f32.min(((usable - 80.0) * 0.5).max(58.0)).floor();
+        let name = (usable - rank * 2.0).max(50.0);
+        Self { play, name, rank }
+    }
+
+    #[cfg(test)]
+    fn total_outer_width(self) -> f32 {
+        2.0 * H2H_ROW_PAD_X + 3.0 * H2H_COL_GAP + self.play + self.name + self.rank * 2.0
+    }
+}
+
 fn render_friend_rankings_card(
     ui: &mut egui::Ui,
     outer_w: f32,
@@ -488,18 +629,27 @@ fn render_friend_rankings_card(
         ui.label(theme::bold_text(title, 12.5, theme::TEXT_PRIMARY));
         ui.add_space(6.0);
 
+        // Reserve space for the vertical ScrollArea bar and share exact row width & columns
+        // between header and rows so labels align pixel-for-pixel and never exceed the highlight rect.
+        let scroll_bar_w = ui.spacing().scroll.allocated_width().max(10.0);
+        let row_w = (inner_w - scroll_bar_w).max(180.0);
+        let cols = FriendRankingsCols::compute(row_w);
+
         // Header row
-        ui.horizontal(|ui| {
-            ui.set_width(inner_w);
-            ui.add_sized([22.0, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
-            let name_w = (inner_w - 22.0 - 54.0 - 52.0 - 58.0 - 46.0 - 54.0 - 24.0).max(80.0);
-            ui.add_sized([name_w, 16.0], egui::Label::new(theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([54.0, 16.0], egui::Label::new(theme::bold_text(score_hdr, 10.5, accent)));
-            ui.add_sized([52.0, 16.0], egui::Label::new(theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([58.0, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([46.0, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([54.0, 16.0], egui::Label::new(theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY)));
-        });
+        let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 16.0), Sense::hover());
+        let mut hdr = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(hdr_rect.shrink2(Vec2::new(RANKINGS_ROW_PAD_X, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        hdr.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
+        hdr.add_sized([cols.rank, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.name, 16.0], egui::Label::new(theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.score, 16.0], egui::Label::new(theme::bold_text(score_hdr, 10.5, accent)).truncate());
+        hdr.add_sized([cols.shared, 16.0], egui::Label::new(theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.gap, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.rmse, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.dna, 16.0], egui::Label::new(theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY)).truncate());
         ui.separator();
 
         egui::ScrollArea::vertical()
@@ -507,7 +657,6 @@ fn render_friend_rankings_card(
             .max_height(430.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                let row_w = (inner_w - 10.0).max(180.0);
                 for (i, row) in list.iter().take(25).enumerate() {
                     let is_sel = i == selected_idx;
                     let (rect, resp) =
@@ -550,58 +699,64 @@ fn render_friend_rankings_card(
 
                     let mut child = ui.new_child(
                         egui::UiBuilder::new()
-                            .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+                            .max_rect(rect.shrink2(Vec2::new(RANKINGS_ROW_PAD_X, 2.0)))
                             .layout(Layout::left_to_right(Align::Center)),
                     );
-                    let name_w = (row_w - 22.0 - 54.0 - 52.0 - 58.0 - 46.0 - 54.0 - 20.0).max(70.0);
+                    child.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
                     child.add_sized(
-                        [20.0, 20.0],
+                        [cols.rank, 20.0],
                         egui::Label::new(
                             RichText::new(format!("{}", i + 1))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        ),
+                        )
+                        .truncate(),
                     );
                     child.add_sized(
-                        [name_w, 20.0],
+                        [cols.name, 20.0],
                         egui::Label::new(theme::bold_text(&row.friend, 11.5, theme::TEXT_PRIMARY))
                             .truncate(),
                     );
                     child.add_sized(
-                        [52.0, 20.0],
+                        [cols.score, 20.0],
                         egui::Label::new(theme::bold_text(
                             format!("{score_val:.1}"),
                             11.5,
                             accent,
-                        )),
+                        ))
+                        .truncate(),
                     );
                     child.add_sized(
-                        [50.0, 20.0],
+                        [cols.shared, 20.0],
                         egui::Label::new(
                             RichText::new(format_with_commas(row.overlap as i64))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        ),
+                        )
+                        .truncate(),
                     );
                     child.add_sized(
-                        [56.0, 20.0],
+                        [cols.gap, 20.0],
                         egui::Label::new(
                             RichText::new(format!("{:+.2}", row.mean_logit_diff))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        ),
+                        )
+                        .truncate(),
                     );
                     child.add_sized(
-                        [44.0, 20.0],
+                        [cols.rmse, 20.0],
                         egui::Label::new(
                             RichText::new(format!("{:.2}", row.rmse_logit))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        ),
+                        )
+                        .truncate(),
                     );
                     child.add_sized(
-                        [52.0, 20.0],
-                        egui::Label::new(RichText::new(dna_str).color(dna_col).size(11.2)),
+                        [cols.dna, 20.0],
+                        egui::Label::new(RichText::new(dna_str).color(dna_col).size(11.2))
+                            .truncate(),
                     );
 
                     if resp.clicked() {
@@ -791,7 +946,7 @@ fn render_global_section(
     let selected_row = &rep.results[selected_idx];
 
     let gap = 10.0;
-    if content_w >= 820.0 {
+    if content_w >= 920.0 {
         let left_w = ((content_w - gap) * 0.48).max(340.0);
         let right_w = (content_w - gap - left_w).max(320.0);
         ui.horizontal_top(|ui| {
@@ -845,18 +1000,23 @@ fn render_global_rankings_card(
         ));
         ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            ui.set_width(inner_w);
-            ui.add_sized([20.0, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
-            let name_w = (inner_w - 20.0 - 46.0 - 44.0 - 52.0 - 44.0 - 50.0 - 50.0 - 24.0).max(70.0);
-            ui.add_sized([name_w, 16.0], egui::Label::new(theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([46.0, 16.0], egui::Label::new(theme::bold_text("Match", 10.5, theme::ORANGE)));
-            ui.add_sized([44.0, 16.0], egui::Label::new(theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([52.0, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([44.0, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([50.0, 16.0], egui::Label::new(theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY)));
-            ui.add_sized([50.0, 16.0], egui::Label::new(theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY)));
-        });
+        let cols = GlobalRankingsCols::compute(inner_w);
+
+        let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 16.0), Sense::hover());
+        let mut hdr = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(hdr_rect.shrink2(Vec2::new(RANKINGS_ROW_PAD_X, 0.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        hdr.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
+        hdr.add_sized([cols.rank, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.name, 16.0], egui::Label::new(theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.score, 16.0], egui::Label::new(theme::bold_text("Match", 10.5, theme::ORANGE)).truncate());
+        hdr.add_sized([cols.live, 16.0], egui::Label::new(theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.gap, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.rmse, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.resid, 16.0], egui::Label::new(theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY)).truncate());
+        hdr.add_sized([cols.dna, 16.0], egui::Label::new(theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY)).truncate());
         ui.separator();
 
         for (i, row) in rep.results.iter().enumerate() {
@@ -890,21 +1050,22 @@ fn render_global_rankings_card(
 
             let mut child = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(rect.shrink2(Vec2::new(4.0, 2.0)))
+                    .max_rect(rect.shrink2(Vec2::new(RANKINGS_ROW_PAD_X, 2.0)))
                     .layout(Layout::left_to_right(Align::Center)),
             );
-            let name_w = (inner_w - 20.0 - 46.0 - 44.0 - 52.0 - 44.0 - 50.0 - 50.0 - 24.0).max(70.0);
+            child.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
             child.add_sized(
-                [18.0, 20.0],
+                [cols.rank, 20.0],
                 egui::Label::new(
                     RichText::new(format!("{}", i + 1))
                         .color(theme::TEXT_SECONDARY)
                         .size(11.0),
-                ),
+                )
+                .truncate(),
             );
             let tag_suffix = if row.is_friend { " [F]" } else { "" };
             child.add_sized(
-                [name_w, 20.0],
+                [cols.name, 20.0],
                 egui::Label::new(theme::bold_text(
                     format!("{}{tag_suffix}", row.webapp_username),
                     11.5,
@@ -917,23 +1078,25 @@ fn render_global_rankings_card(
                 .truncate(),
             );
             child.add_sized(
-                [44.0, 20.0],
+                [cols.score, 20.0],
                 egui::Label::new(theme::bold_text(
                     format!("{:.1}", row.live_exact_score),
                     11.5,
                     theme::ORANGE,
-                )),
+                ))
+                .truncate(),
             );
             child.add_sized(
-                [42.0, 20.0],
+                [cols.live, 20.0],
                 egui::Label::new(
                     RichText::new(format!("{}", row.live_shared))
                         .color(theme::TEXT_SECONDARY)
                         .size(11.0),
-                ),
+                )
+                .truncate(),
             );
             child.add_sized(
-                [50.0, 20.0],
+                [cols.gap, 20.0],
                 egui::Label::new(
                     RichText::new(
                         row.live_mean_diff
@@ -942,10 +1105,11 @@ fn render_global_rankings_card(
                     )
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                ),
+                )
+                .truncate(),
             );
             child.add_sized(
-                [42.0, 20.0],
+                [cols.rmse, 20.0],
                 egui::Label::new(
                     RichText::new(
                         row.live_rmse
@@ -954,10 +1118,11 @@ fn render_global_rankings_card(
                     )
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                ),
+                )
+                .truncate(),
             );
             child.add_sized(
-                [48.0, 20.0],
+                [cols.resid, 20.0],
                 egui::Label::new(
                     RichText::new(
                         row.live_resid_corr
@@ -966,7 +1131,8 @@ fn render_global_rankings_card(
                     )
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                ),
+                )
+                .truncate(),
             );
             let best_dna = row.live_dna_cos.or(row.tp_dna_cos);
             let dna_col = match best_dna {
@@ -975,7 +1141,7 @@ fn render_global_rankings_card(
                 _ => theme::TEXT_SECONDARY,
             };
             child.add_sized(
-                [48.0, 20.0],
+                [cols.dna, 20.0],
                 egui::Label::new(
                     RichText::new(
                         best_dna
@@ -984,7 +1150,8 @@ fn render_global_rankings_card(
                     )
                     .color(dna_col)
                     .size(11.2),
-                ),
+                )
+                .truncate(),
             );
 
             if resp.clicked() {
@@ -1167,12 +1334,12 @@ fn paint_subtag_comparison_chart(
             painter.rect_filled(rect, CornerRadius::same(2), theme::SURFACE_HOVER);
         }
 
-        let label_w = 114.0_f32.min(width * 0.38);
-        let right_w = 88.0_f32;
-        let track_l = rect.left() + label_w + 4.0;
-        let track_r = (rect.right() - right_w - 4.0).max(track_l + 50.0);
+        let label_w = 114.0_f32.min(width * 0.36);
+        let right_w = 88.0_f32.min(width * 0.32);
+        let track_l = rect.left() + label_w + 6.0;
+        let track_r = (rect.right() - right_w - 6.0).max(track_l + 24.0);
         let mid = (track_l + track_r) * 0.5;
-        let half_span = ((track_r - track_l) * 0.5 - 6.0).max(8.0);
+        let half_span = ((track_r - track_l) * 0.5 - 6.0).max(6.0);
         let cy = rect.center().y;
 
         painter.text(
@@ -1259,29 +1426,28 @@ fn render_head_to_head_table(
         return;
     }
 
-    let rank_col_w = 104.0_f32;
-    let play_w = 22.0_f32;
-    let name_w = (width - rank_col_w * 2.0 - play_w - 22.0).max(90.0);
+    let cols = HeadToHeadCols::compute(width);
 
-    ui.horizontal(|ui| {
-        ui.set_width(width);
-        ui.add_sized([play_w, 16.0], egui::Label::new(""));
-        ui.add_sized(
-            [name_w, 16.0],
-            egui::Label::new(theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY)),
-        );
-        ui.add_sized(
-            [rank_col_w, 16.0],
-            egui::Label::new(theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT)),
-        );
-        ui.add_sized(
-            [rank_col_w, 16.0],
-            egui::Label::new(
-                theme::bold_text(other_name, 10.5, theme::ORANGE),
-            )
-            .truncate(),
-        );
-    });
+    let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
+    let mut hdr = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(hdr_rect.shrink2(Vec2::new(H2H_ROW_PAD_X, 0.0)))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    hdr.spacing_mut().item_spacing.x = H2H_COL_GAP;
+    hdr.add_sized([cols.play, 16.0], egui::Label::new(""));
+    hdr.add_sized(
+        [cols.name, 16.0],
+        egui::Label::new(theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY)).truncate(),
+    );
+    hdr.add_sized(
+        [cols.rank, 16.0],
+        egui::Label::new(theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT)).truncate(),
+    );
+    hdr.add_sized(
+        [cols.rank, 16.0],
+        egui::Label::new(theme::bold_text(other_name, 10.5, theme::ORANGE)).truncate(),
+    );
     ui.separator();
 
     for (i, r) in rows.iter().take(12).enumerate() {
@@ -1296,10 +1462,11 @@ fn render_head_to_head_table(
 
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(rect.shrink2(Vec2::new(2.0, 1.0)))
+                .max_rect(rect.shrink2(Vec2::new(H2H_ROW_PAD_X, 1.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
-        if theme::play_icon_button(&mut child, 18.0)
+        child.spacing_mut().item_spacing.x = H2H_COL_GAP;
+        if theme::play_icon_button(&mut child, cols.play)
             .on_hover_text(format!("Launch {} in KovaaK's", r.scenario_name))
             .clicked()
         {
@@ -1307,7 +1474,7 @@ fn render_head_to_head_table(
         }
         let name_resp = child
             .add_sized(
-                [name_w, 18.0],
+                [cols.name, 18.0],
                 egui::Label::new(
                     RichText::new(&r.scenario_name)
                         .color(theme::TEXT_PRIMARY)
@@ -1325,7 +1492,7 @@ fn render_head_to_head_table(
             actions.jump_to_scenario = Some(r.scenario_name.clone());
         }
         child.add_sized(
-            [rank_col_w, 18.0],
+            [cols.rank, 18.0],
             egui::Label::new(
                 RichText::new(format!(
                     "#{} ({})",
@@ -1339,7 +1506,7 @@ fn render_head_to_head_table(
         );
         let other_better = r.other_rank < r.user_rank;
         child.add_sized(
-            [rank_col_w, 18.0],
+            [cols.rank, 18.0],
             egui::Label::new(
                 RichText::new(format!(
                     "#{} ({})",
@@ -1355,5 +1522,39 @@ fn render_head_to_head_table(
             )
             .truncate(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twin_rankings_and_h2h_columns_never_overflow_row_width() {
+        for w in [280.0_f32, 340.0, 410.0, 520.0, 740.0, 1100.0] {
+            let f = FriendRankingsCols::compute(w);
+            assert!(
+                f.total_outer_width() <= w + 0.5,
+                "FriendRankingsCols overflowed at width {w}: total={}",
+                f.total_outer_width()
+            );
+            assert!(f.name >= 40.0);
+
+            let g = GlobalRankingsCols::compute(w);
+            assert!(
+                g.total_outer_width() <= w + 0.5,
+                "GlobalRankingsCols overflowed at width {w}: total={}",
+                g.total_outer_width()
+            );
+            assert!(g.name >= 40.0);
+
+            let h = HeadToHeadCols::compute(w);
+            assert!(
+                h.total_outer_width() <= w + 0.5,
+                "HeadToHeadCols overflowed at width {w}: total={}",
+                h.total_outer_width()
+            );
+            assert!(h.name >= 50.0);
+        }
     }
 }

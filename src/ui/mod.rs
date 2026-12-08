@@ -2128,18 +2128,25 @@ impl KovaaksApp {
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
+        let avail_w = ui.available_width();
+        let compact = avail_w < 880.0;
+        let title_size = if compact { 16.5 } else { 20.0 };
+        let title_gap = if compact { 6.0 } else { 12.0 };
         ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 28.0),
+            Vec2::new(avail_w, 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
+                if compact {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                }
                 theme::paint_crosshair(ui, 20.0, theme::PRIMARY_RED);
                 ui.add_space(2.0);
                 ui.label(theme::bold_text(
                     "KovaaKs Scenario Tracker",
-                    20.0,
+                    title_size,
                     theme::PRIMARY_RED,
                 ));
-                ui.add_space(12.0);
+                ui.add_space(title_gap);
                 let mut on_tracker = self.active_tab == ActiveTab::Tracker;
                 let mut on_analytics = self.active_tab == ActiveTab::Analytics;
                 let mut on_twin = self.active_tab == ActiveTab::AimerTwin;
