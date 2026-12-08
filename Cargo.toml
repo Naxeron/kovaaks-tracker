@@ -20,6 +20,17 @@ app = [
     "dep:dirs",
     "dep:windows-sys",
 ]
+ui-snap = ["app", "dep:egui_kittest", "eframe/accesskit"]
+
+[[example]]
+name = "ui_snap"
+path = "examples/ui_snap.rs"
+required-features = ["ui-snap"]
+
+[[test]]
+name = "ui_snap_tests"
+path = "tests/ui_snap_tests.rs"
+required-features = ["ui-snap"]
 
 [[bin]]
 name = "kovaaks-tracker"
@@ -43,6 +54,7 @@ eframe = { version = "0.31", optional = true, default-features = false, features
 ] }
 egui = { version = "0.31", optional = true }
 egui_extras = { version = "0.31", optional = true }
+egui_kittest = { version = "0.31", optional = true, features = ["wgpu", "snapshot"] }
 rusqlite = { version = "0.34", optional = true, features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = [
     "blocking",

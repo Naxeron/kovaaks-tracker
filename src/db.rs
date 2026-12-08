@@ -462,6 +462,15 @@ impl CacheDb {
         Self::compute_global_points_on_conn(&conn)
     }
 
+    /// Strictly read-only variant of [`Self::compute_global_points`].
+    pub fn compute_global_points_readonly(&self) -> rusqlite::Result<i64> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "scenarios")? || !table_exists(&conn, "scores")? {
+            return Ok(0);
+        }
+        Self::compute_global_points_on_conn(&conn)
+    }
+
     pub fn compute_global_points_on_conn(conn: &Connection) -> rusqlite::Result<i64> {
         let sum: i64 = conn.query_row(
             "SELECT COALESCE(SUM(s.entries - sc.user_rank + 1), 0)
@@ -1330,6 +1339,25 @@ impl CacheDb {
     /// Summarize total clean runs and non-overlapping active duration from `run_history` since `since_iso`.
     pub fn summarize_session_run_time(&self, since_iso: &str) -> rusqlite::Result<(u32, f64)> {
         let conn = self.connect()?;
+        Self::summarize_session_run_time_on_conn(&conn, since_iso)
+    }
+
+    /// Strictly read-only variant of [`Self::summarize_session_run_time`].
+    pub fn summarize_session_run_time_readonly(
+        &self,
+        since_iso: &str,
+    ) -> rusqlite::Result<(u32, f64)> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "run_history")? {
+            return Ok((0, 0.0));
+        }
+        Self::summarize_session_run_time_on_conn(&conn, since_iso)
+    }
+
+    fn summarize_session_run_time_on_conn(
+        conn: &Connection,
+        since_iso: &str,
+    ) -> rusqlite::Result<(u32, f64)> {
         let (cnt, dur_sum): (i64, Option<f64>) = conn.query_row(
             "SELECT COUNT(*), SUM(COALESCE(duration_secs, 60.0))
              FROM run_history
@@ -1343,6 +1371,22 @@ impl CacheDb {
     /// Load chronological 7-day popularity `(timestamp_iso, entries)` points for a single scenario `lid`.
     pub fn load_scenario_history(&self, lid: &str) -> rusqlite::Result<Vec<(String, u32)>> {
         let conn = self.connect()?;
+        Self::load_scenario_history_on_conn(&conn, lid)
+    }
+
+    /// Strictly read-only variant of [`Self::load_scenario_history`].
+    pub fn load_scenario_history_readonly(&self, lid: &str) -> rusqlite::Result<Vec<(String, u32)>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "history_series")? || !table_exists(&conn, "history_timelines")? {
+            return Ok(Vec::new());
+        }
+        Self::load_scenario_history_on_conn(&conn, lid)
+    }
+
+    fn load_scenario_history_on_conn(
+        conn: &Connection,
+        lid: &str,
+    ) -> rusqlite::Result<Vec<(String, u32)>> {
         let row: Option<(String, Vec<u8>)> = conn
             .query_row(
                 "SELECT ht.timestamps_json, hs.counts_u32
@@ -1484,6 +1528,20 @@ impl CacheDb {
             return Ok(None);
         };
         Ok(serde_json::from_str(&raw).ok())
+    }
+
+    /// Strictly read-only variant of [`Self::load_next_rank`].
+    pub fn load_next_rank_readonly(&self) -> rusqlite::Result<Option<CachedNextRank>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "meta")? {
+            return Ok(None);
+        }
+        let raw: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'next_rank'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     pub fn save_next_rank(&self, value: &CachedNextRank) -> rusqlite::Result<()> {

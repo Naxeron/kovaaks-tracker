@@ -1,6 +1,7 @@
 //! Main `eframe::App` implementation for KovaaK's Scenario Tracker.
 
 pub mod analytics;
+pub mod headless;
 pub mod theme;
 pub mod twin;
 
@@ -46,7 +47,7 @@ use crate::worker::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ActiveTab {
+pub enum ActiveTab {
     #[default]
     Tracker,
     Analytics,
@@ -5012,8 +5013,12 @@ fn paint_runs_sparkline(ui: &mut egui::Ui, scores: &[f64], best_score: Option<f6
     }
 }
 
-impl eframe::App for KovaaksApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl KovaaksApp {
+    /// Render one full application frame into `ctx`.
+    ///
+    /// Shared by both the live `eframe` window loop and headless `egui_kittest` / snapshot
+    /// harnesses so visual inspection runs the exact same UI code path.
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
         self.drain_events();
 
         // Top header bar (no stray panel separator line above the rounded card)
@@ -5189,6 +5194,53 @@ impl eframe::App for KovaaksApp {
         if let Some(delay) = self.next_timer_repaint_delay() {
             ctx.request_repaint_after(delay);
         }
+    }
+
+    /// Cleanly stop background flags and wait for the telemetry worker thread to exit.
+    pub fn shutdown_background(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.fetch_cancel.store(true, Ordering::Relaxed);
+        self.twin_cancel.store(true, Ordering::Relaxed);
+        self.watcher_stop.store(true, Ordering::Relaxed);
+        self.telemetry.shutdown_and_wait();
+    }
+
+    pub fn active_tab(&self) -> ActiveTab {
+        self.active_tab
+    }
+
+    pub fn filtered_row_count(&self) -> usize {
+        self.filtered_indices.len()
+    }
+
+    pub fn selected_scenario_name(&self) -> Option<&str> {
+        self.selected_scenario.as_deref()
+    }
+
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
+    pub fn is_settings_modal_open(&self) -> bool {
+        self.settings_modal.open
+    }
+
+    pub fn is_login_modal_open(&self) -> bool {
+        self.login_modal.open
+    }
+
+    pub fn is_log_open(&self) -> bool {
+        self.log_open
+    }
+
+    pub fn is_column_menu_open(&self) -> bool {
+        self.column_menu_pos.is_some()
+    }
+}
+
+impl eframe::App for KovaaksApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

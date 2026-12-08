@@ -5,6 +5,7 @@ Assist developing KovaaKs Tracker (pure native Rust `egui` + `rusqlite` desktop 
 ## 1. Testing is Mandatory
 Implement or update automated tests for features, business logic, and bug fixes.
 * **Rust Desktop App**: Put unit tests in `src/` (`#[cfg(test)]`) and integration tests in `tests/core_tests.rs`. Run `cargo test` before completion. Keep tests completely headless (never open native OS windows).
+* **Headless UI Visual Inspection**: For UI/layout fixes, render PNGs headlessly via `cargo run --locked --features ui-snap --example ui_snap -- --all` (or `--view <tracker|inspector|analytics|twin-friends|twin-global|settings|login|columns|logs>`, `--size WxH`, `--ppp`, `--debug-boxes`, `--dump-tree`, `--click`, `--hover`, `--data-dir data` read-only) and inspect the PNGs directly. Run `cargo test --locked --features ui-snap --test ui_snap_tests` when touching UI harness/rendering code.
 * **Headless Scenario Publisher**: Put publisher tests in `src/publisher.rs` / `src/http.rs` and `tests/publisher_tests.rs`. Keep `src/http.rs`, `src/rate_limit.rs`, `src/publisher.rs`, and `src/bin/scenario_publisher.rs` free of `app`-only GUI/SQLite dependencies, and verify `cargo test --no-default-features` before completion.
 * **Test Isolation**: Tests must NEVER read or write production files under `data/` or access the developer's real OS credential store. Always isolate temporary paths using `tempfile::TempDir`.
 
