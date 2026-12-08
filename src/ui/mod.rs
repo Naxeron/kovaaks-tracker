@@ -29,9 +29,9 @@ use crate::potential::{
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::LocalScenarioStats;
 use crate::table::{
-    FilterState, GlobalStats, NextRankBreakdown, TableRow, build_table_rows_with_extras,
-    compute_auto_hidden_columns, compute_filtered_point_totals, compute_next_rank_breakdown,
-    filter_and_sort_indices,
+    FilterState, GlobalStats, NextRankBreakdown, NextRankPaceContext, TableRow,
+    build_table_rows_with_extras, compute_auto_hidden_columns, compute_filtered_point_totals,
+    compute_next_rank_breakdown_with_context, filter_and_sort_indices,
 };
 use crate::worker::{
     AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
@@ -952,8 +952,34 @@ impl KovaaksApp {
         self.all_rows = rows;
         self.global_stats = stats;
         self.reapply_filter_and_sort();
-        self.next_rank_breakdown =
-            compute_next_rank_breakdown(&self.global_stats, self.next_rank_target_points);
+        self.refresh_next_rank_breakdown();
+    }
+
+    fn refresh_next_rank_breakdown(&mut self) {
+        let now_unix = Self::current_unix_secs();
+        let metrics = analytics::compute_calibration_metrics(&self.analytics, now_unix);
+        let recent_pace = if metrics.active_session_runs >= 3
+            && let Some(v) = metrics.active_session_pts_per_hour
+            && v > 0.0
+        {
+            Some(("session", v))
+        } else if metrics.synced_runs_24h >= 3
+            && let Some(v) = metrics.pts_per_hour_24h
+            && v > 0.0
+        {
+            Some(("24h", v))
+        } else {
+            None
+        };
+        self.next_rank_breakdown = compute_next_rank_breakdown_with_context(
+            &self.global_stats,
+            self.next_rank_target_points,
+            NextRankPaceContext {
+                local_run_events: &self.analytics.local_run_events,
+                default_overhead_secs: self.potential_profile.duration_overhead_secs,
+                recent_pace,
+            },
+        );
     }
 
     fn reapply_filter_and_sort(&mut self) {
@@ -1730,6 +1756,9 @@ impl KovaaksApp {
                 }
                 WorkerEvent::AnalyticsUpdated(snapshot) => {
                     self.analytics = snapshot;
+                    if !needs_rebuild {
+                        self.refresh_next_rank_breakdown();
+                    }
                 }
                 WorkerEvent::ScenarioHistoryLoaded { lid, points } => {
                     if self.selected_history_lid.as_deref() == Some(lid.as_str()) {
@@ -1738,6 +1767,9 @@ impl KovaaksApp {
                 }
                 WorkerEvent::RunSyncedFeedback { event, analytics } => {
                     self.analytics = analytics;
+                    if !needs_rebuild {
+                        self.refresh_next_rank_breakdown();
+                    }
                     self.last_run_feedback = Some(analytics::format_run_feedback_banner(&event));
                     if self.autoplay_active
                         && self.config.autoplay_mode == AutoplayMode::SmartRotate
@@ -1869,10 +1901,7 @@ impl KovaaksApp {
                         self.next_rank_display = display;
                         self.next_rank_target_points = target_points;
                         if !needs_rebuild {
-                            self.next_rank_breakdown = compute_next_rank_breakdown(
-                                &self.global_stats,
-                                self.next_rank_target_points,
-                            );
+                            self.refresh_next_rank_breakdown();
                         }
                     }
                 }
@@ -2191,16 +2220,56 @@ impl KovaaksApp {
         let rows_str = format!("{} rows", self.filtered_indices.len());
         let show_total = self.config.always_show_total_points;
         let nr_breakdown = self.next_rank_breakdown.clone();
+        let short_eta = (show_total && next_display.starts_with('+'))
+            .then(|| nr_breakdown.grind_time_short.clone())
+            .flatten();
+        let build_next_rank_job = |size: f32| {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &next_display,
+                0.0,
+                egui::TextFormat::simple(
+                    egui::FontId::new(size, theme::bold_family()),
+                    theme::TEXT_PRIMARY,
+                ),
+            );
+            if let Some(ref eta) = short_eta {
+                let eta_color = if eta == "0m" {
+                    theme::AUTOPLAY_GREEN
+                } else if eta.starts_with('>') {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::YELLOW
+                };
+                job.append(
+                    &format!(" ({eta})"),
+                    0.0,
+                    egui::TextFormat::simple(egui::FontId::proportional(size - 0.5), eta_color),
+                );
+            }
+            job
+        };
         let tooltip_ui = move |ui: &mut egui::Ui| {
-            let (live_gap, left, cur_pct, req_pct) = if show_total {
+            let (live_gap, grind_detail, pace_eta, left, cur_pct, req_pct, cal_note) = if show_total
+            {
                 (
                     nr_breakdown.live_gap.as_str(),
+                    nr_breakdown.grind_time_detail.as_str(),
+                    nr_breakdown.pace_eta.as_deref(),
                     nr_breakdown.scenarios_left.as_str(),
                     nr_breakdown.global_avg_pct.as_str(),
                     nr_breakdown.required_avg_pct.as_str(),
+                    nr_breakdown.grind_calibration_note.as_deref(),
                 )
             } else {
-                ("?", "?", "?", "?")
+                ("?", "?", None, "?", "?", "?", None)
+            };
+            let grind_color = if grind_detail.starts_with("0m") {
+                theme::AUTOPLAY_GREEN
+            } else if grind_detail.starts_with('~') {
+                theme::YELLOW
+            } else {
+                theme::TEXT_PRIMARY
             };
             egui::Grid::new("next_rank_tooltip_grid")
                 .num_columns(2)
@@ -2213,6 +2282,22 @@ impl KovaaksApp {
                     ));
                     ui.label(RichText::new(live_gap).size(12.0));
                     ui.end_row();
+                    ui.label(theme::bold_text(
+                        "Est. Grind Time:",
+                        12.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.label(RichText::new(grind_detail).size(12.0).color(grind_color));
+                    ui.end_row();
+                    if let Some(pace) = pace_eta {
+                        ui.label(theme::bold_text(
+                            "At Recent Pace:",
+                            12.0,
+                            theme::TEXT_PRIMARY,
+                        ));
+                        ui.label(RichText::new(pace).size(12.0));
+                        ui.end_row();
+                    }
                     ui.label(theme::bold_text(
                         "Scenarios to Next:",
                         12.0,
@@ -2235,9 +2320,18 @@ impl KovaaksApp {
                     ui.label(RichText::new(req_pct).size(12.0));
                     ui.end_row();
                 });
+            if let Some(note) = cal_note {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(note)
+                        .color(theme::TEXT_SECONDARY)
+                        .size(10.5),
+                );
+            }
         };
 
-        if avail_w >= 780.0 {
+        let wide_threshold = if short_eta.is_some() { 860.0 } else { 780.0 };
+        if avail_w >= wide_threshold {
             // Wide single-row layout: search input left, global stats right on one baseline
             ui.allocate_ui_with_layout(
                 Vec2::new(avail_w, 28.0),
@@ -2280,12 +2374,7 @@ impl KovaaksApp {
                         ui.add_space(14.0);
 
                         let val_resp = ui.add(
-                            egui::Label::new(theme::bold_text(
-                                &next_display,
-                                12.0,
-                                theme::TEXT_PRIMARY,
-                            ))
-                            .sense(Sense::hover()),
+                            egui::Label::new(build_next_rank_job(12.0)).sense(Sense::hover()),
                         );
                         theme::paint_dashed_underline(
                             ui.painter(),
@@ -2336,10 +2425,8 @@ impl KovaaksApp {
                     .sense(Sense::hover()),
                 );
                 lbl_resp.on_hover_ui(tooltip_ui.clone());
-                let val_resp = ui.add(
-                    egui::Label::new(theme::bold_text(&next_display, 11.5, theme::TEXT_PRIMARY))
-                        .sense(Sense::hover()),
-                );
+                let val_resp =
+                    ui.add(egui::Label::new(build_next_rank_job(11.5)).sense(Sense::hover()));
                 theme::paint_dashed_underline(ui.painter(), val_resp.rect, theme::TEXT_SECONDARY);
                 if val_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
@@ -5312,5 +5399,81 @@ mod tests {
                 .join(crate::worker::EXPERIMENTS_LEDGER_FILENAME)
                 .exists()
         );
+    }
+
+    #[test]
+    fn analytics_and_next_rank_events_refresh_active_grind_time_and_render_headlessly() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.scenarios = vec![
+            make_scenario("1", "VT voxTS Novice S5", 8_300),
+            make_scenario("2", "beanTS", 100_000),
+        ];
+        app.scores.insert("2".to_string(), make_score(9_500, "133.95"));
+        app.global_points_sum = 90_501;
+        app.rebuild_rows();
+
+        let now = KovaaksApp::current_unix_secs();
+        let mut events = Vec::new();
+        for i in 0..4 {
+            events.push(crate::db::ScoreEventRecord {
+                recorded_at: now - i * 80,
+                lid: format!("ev_{i}"),
+                scenario_name: format!("Map {i}"),
+                trigger: "local_run".to_string(),
+                entries_after: 5_000,
+                rank_before: None,
+                rank_after: 500,
+                score_after: "100".to_string(),
+                climb_points_delta: 2_000,
+                net_points_delta: 2_000,
+                potential_before: Some(2_000),
+                run_duration_secs: Some(60.0),
+                overhead_secs: Some(12.0),
+                ..Default::default()
+            });
+        }
+
+        let rebuilds = app.drain_worker_events(vec![
+            WorkerEvent::NextRankUpdated {
+                generation: 0,
+                username: String::new(),
+                display: "+5,000".to_string(),
+                target_points: Some(95_501.0),
+            },
+            WorkerEvent::AnalyticsUpdated(AnalyticsSnapshot {
+                local_run_events: events,
+                session_runs_24h: 4,
+                session_duration_secs_24h: 240.0,
+            }),
+        ]);
+        assert_eq!(rebuilds, 0);
+        assert_eq!(app.next_rank_breakdown.live_gap, "+5,000");
+        assert!(app.next_rank_breakdown.grind_time_short.is_some());
+        assert!(app.next_rank_breakdown.grind_time_detail.contains("run"));
+        assert!(
+            app.next_rank_breakdown
+                .pace_eta
+                .as_deref()
+                .is_some_and(|p| p.contains("(session:"))
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        for (w, h) in [(1400.0_f32, 900.0_f32), (800.0_f32, 600.0_f32)] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(w, h),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.render_top_and_filter_bars(ui);
+                });
+            });
+        }
+        app.telemetry.shutdown();
     }
 }

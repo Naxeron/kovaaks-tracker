@@ -22,13 +22,13 @@ use kovaaks_tracker::config::{AppConfig, load_config, save_config};
 use kovaaks_tracker::constants::LAUNCH_MARKER;
 use kovaaks_tracker::db::{
     CacheDb, CachedNextRank, FriendScore, ScenarioRecord, ScoreCheck, ScoreEventContext,
-    ScoreRecord, UserScore,
+    ScoreEventRecord, ScoreRecord, UserScore,
 };
 use kovaaks_tracker::logging::trim_log_file;
 use kovaaks_tracker::paths::{existing_data_path, migrate_legacy_file};
 use kovaaks_tracker::potential::{
-    PotentialModel, PotentialProfile, extract_subtags, load_potential_profile,
-    save_potential_profile,
+    ClimbPreset, PotentialBreakdown, PotentialModel, PotentialProfile, extract_subtags,
+    load_potential_profile, save_potential_profile,
 };
 use kovaaks_tracker::rate_limit::{RequestPacer, parse_rate_limit_reset, parse_retry_after};
 use kovaaks_tracker::scoring::{
@@ -42,8 +42,11 @@ use kovaaks_tracker::stats::{
     read_run_metrics_from_csv, run_order,
 };
 use kovaaks_tracker::table::{
-    FilterState, build_table_rows, build_table_rows_with_profile, compute_auto_hidden_columns,
-    compute_filtered_point_totals, compute_next_rank_breakdown, filter_and_sort_indices,
+    FilterState, GrindCalibration, NextRankPaceContext, QueueGrindCandidate, build_table_rows,
+    build_table_rows_with_profile, calibrate_grind_from_events, compute_auto_hidden_columns,
+    compute_filtered_point_totals, compute_next_rank_breakdown,
+    compute_next_rank_breakdown_with_context, filter_and_sort_indices, format_duration_compact,
+    simulate_queue_grind_time,
 };
 use kovaaks_tracker::worker::{
     EMPTY_UNCHANGED_TTL_SECS, FetchMode, PLAYED_UNCHANGED_TTL_SECS, UiNotifier, WorkerEvent,
@@ -3933,4 +3936,345 @@ fn test_launch_tracker_preserves_every_run_overhead_and_selection_mode() {
         resolve_and_advance_launch(&tracker, &snap_b2, "Map B", 1_214, Some(60.0));
     assert_eq!(ovh_b2, Some(4.0));
     assert_eq!(mode_b2.as_deref(), Some("auto_stay"));
+}
+
+// ---------------------------------------------------------------------------
+// Projected Active Grind Time to Next Rank
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_format_duration_compact_play_time_units() {
+    assert_eq!(format_duration_compact(0.0), "0m");
+    assert_eq!(format_duration_compact(-12.0), "0m");
+    assert_eq!(format_duration_compact(f64::NAN), "0m");
+    assert_eq!(format_duration_compact(30.0), "30s");
+    assert_eq!(format_duration_compact(59.4), "59s");
+    assert_eq!(format_duration_compact(59.5), "1m");
+    assert_eq!(format_duration_compact(75.0), "1m");
+    assert_eq!(format_duration_compact(2_700.0), "45m");
+    assert_eq!(format_duration_compact(3_600.0), "1h");
+    assert_eq!(format_duration_compact(5_100.0), "1h 25m");
+    // Always play hours, never calendar days!
+    assert_eq!(format_duration_compact(36.0 * 3600.0), "36h");
+    assert_eq!(format_duration_compact(120.0 * 3600.0), "120h");
+}
+
+#[test]
+fn test_queue_walk_grind_time_diminishing_returns_variance_aborts_and_exhaustion() {
+    // 10 high-yield unplayed maps (2,500 pts/run, 60s) followed by 40 lower-yield played maps (500 pts/run, 60s).
+    let mut candidates = Vec::new();
+    for _ in 0..10 {
+        candidates.push(QueueGrindCandidate {
+            priority: 2_500,
+            entries: 5_000,
+            expected_pts_per_run: 2_500.0,
+            capture_prob: 0.75,
+            duration_secs: 60.0,
+            abort_rate: 0.0,
+            is_unplayed: true,
+        });
+    }
+    for _ in 0..40 {
+        candidates.push(QueueGrindCandidate {
+            priority: 500,
+            entries: 5_000,
+            expected_pts_per_run: 500.0,
+            capture_prob: 0.25,
+            duration_secs: 60.0,
+            abort_rate: 0.0,
+            is_unplayed: false,
+        });
+    }
+
+    let cal = GrindCalibration {
+        unplayed_ratio: 1.0,
+        played_ratio: 1.0,
+        overhead_secs: 15.0,
+        unplayed_samples: 0,
+        played_samples: 0,
+        overhead_samples: 0,
+    };
+
+    // Gap = 35,000 pts: first 10 runs earn 25,000 pts, then diminishing returns require 20 more runs (30 total).
+    // Naive flat top-rate extrapolation would predict only 14 runs; queue-walk accurately predicts 30 runs (37.5m).
+    let est = simulate_queue_grind_time(&candidates, 35_000, cal);
+    assert!(!est.exhausted);
+    assert_eq!(est.runs, 30);
+    assert!((est.expected_secs - 30.0 * 75.0).abs() < 1e-6);
+    assert!(est.optimistic_secs <= est.expected_secs);
+    let cons = est.conservative_secs.expect("conservative bound fits within 50-item queue");
+    assert!(cons >= est.expected_secs);
+
+    // Abort rate increases wall-clock time smoothly without double-counting expected points.
+    let mut aborty = candidates.clone();
+    for c in &mut aborty {
+        c.abort_rate = 0.50;
+    }
+    let est_abort = simulate_queue_grind_time(&aborty, 35_000, cal);
+    assert_eq!(est_abort.runs, 30);
+    assert!(est_abort.expected_secs > est.expected_secs * 1.25);
+    assert!(est_abort.expected_secs < est.expected_secs * 1.60);
+
+    // Queue exhaustion: total available is 25,000 + 20,000 = 45,000 pts; 60,000 gap reports 15,000 short.
+    let exhausted = simulate_queue_grind_time(&candidates, 60_000, cal);
+    assert!(exhausted.exhausted);
+    assert_eq!(exhausted.runs, 50);
+    assert_eq!(exhausted.shortfall_pts, 15_000);
+    assert!((exhausted.expected_secs - 50.0 * 75.0).abs() < 1e-6);
+
+    // Zero / negative gap completes immediately.
+    let zero = simulate_queue_grind_time(&candidates, 0, cal);
+    assert!(!zero.exhausted);
+    assert_eq!(zero.runs, 0);
+    assert_eq!(zero.expected_secs, 0.0);
+}
+
+#[test]
+fn test_expected_pts_per_run_stays_physical_across_presets_and_duration() {
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    for i in 1..=20 {
+        let lid = format!("{i}");
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("Map {i} 60s"),
+            entries: 10_000,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+        });
+        scores.insert(
+            lid,
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: 1_000,
+                    score: "100".to_string(),
+                    date: "2026-12-01".to_string(),
+                }),
+                friends: Vec::new(),
+            },
+        );
+    }
+    // Add one short 30s unplayed map and one underperformed played map.
+    let short_unplayed = ScenarioRecord {
+        lid: "short_unpl".to_string(),
+        name: "Fast Click 30s".to_string(),
+        entries: 10_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 0,
+    };
+    let underperf_played = ScenarioRecord {
+        lid: "played_low".to_string(),
+        name: "Slow Grind 60s".to_string(),
+        entries: 10_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 0,
+    };
+    scenarios.push(short_unplayed.clone());
+    scenarios.push(underperf_played.clone());
+    scores.insert(
+        "played_low".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 4_000,
+                score: "60".to_string(),
+                date: "2026-12-01".to_string(),
+            }),
+            friends: Vec::new(),
+        },
+    );
+
+    let balanced_model =
+        PotentialModel::fit(&scenarios, &scores, ClimbPreset::Balanced.to_profile());
+    let pb_push_model = PotentialModel::fit(&scenarios, &scores, ClimbPreset::PbPush.to_profile());
+    let max_vel_model =
+        PotentialModel::fit(&scenarios, &scores, ClimbPreset::MaxVelocity.to_profile());
+
+    // On a 30s unplayed map, duration_factor > 1.5 boosts `final_potential` (pts/min),
+    // while `expected_pts_per_run` remains the physical single-run gain (not inflated by 30s or unplayed_multiplier).
+    let bd_unpl_bal = balanced_model.evaluate_scenario(&short_unplayed, None, None, &HashSet::new());
+    let bd_unpl_vel = max_vel_model.evaluate_scenario(&short_unplayed, None, None, &HashSet::new());
+    assert!(bd_unpl_bal.duration_factor > 1.4);
+    assert!(
+        (bd_unpl_bal.final_potential as f64) > bd_unpl_bal.expected_pts_per_run * 1.3,
+        "final_potential should reflect pts/min while expected_pts_per_run stays pts/run"
+    );
+    assert!(
+        (bd_unpl_bal.expected_pts_per_run - bd_unpl_vel.expected_pts_per_run).abs() < 1e-6,
+        "strategic unplayed_multiplier must not inflate physical expected_pts_per_run"
+    );
+
+    // Switching from Balanced (played_capture_weight=1.0) to PbPush (played_capture_weight=0.35)
+    // raises ranking priority (`capture_factor`), without inflating physical `raw_capture_prob` to ~0.7+.
+    let bd_play_bal = balanced_model.evaluate_scenario(
+        &underperf_played,
+        scores.get("played_low"),
+        None,
+        &HashSet::new(),
+    );
+    let bd_play_pb = pb_push_model.evaluate_scenario(
+        &underperf_played,
+        scores.get("played_low"),
+        None,
+        &HashSet::new(),
+    );
+    assert!(bd_play_pb.capture_factor > bd_play_bal.capture_factor + 0.10);
+    assert!(bd_play_pb.raw_capture_prob < bd_play_pb.capture_factor);
+    assert!(bd_play_pb.expected_pts_per_run < bd_play_pb.base_gain_pts as f64 * bd_play_pb.capture_factor);
+}
+
+#[test]
+fn test_grind_calibration_and_next_rank_breakdown_with_pace_and_zombies() {
+    let scenarios = vec![
+        ScenarioRecord {
+            lid: "1".to_string(),
+            name: "Played Anchor".to_string(),
+            entries: 10_000,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+        },
+        ScenarioRecord {
+            lid: "2".to_string(),
+            name: "Short Unplayed 30s".to_string(),
+            entries: 8_000,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+        },
+        ScenarioRecord {
+            lid: "3".to_string(),
+            name: "Zombie Jackpot".to_string(),
+            entries: 500_000,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+        },
+    ];
+    let mut scores = HashMap::new();
+    scores.insert(
+        "1".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 1_000,
+                score: "100".to_string(),
+                date: "2026-12-01".to_string(),
+            }),
+            friends: Vec::new(),
+        },
+    );
+    let zombies = HashSet::from([normalize_scenario_name("Zombie Jackpot")]);
+    let (_rows, stats) = build_table_rows(
+        &scenarios,
+        &scores,
+        &HashMap::new(),
+        &zombies,
+        &HashSet::new(),
+        false,
+        9_001,
+    );
+
+    // Zombie must be excluded from both queue_candidates and scenarios_expected_gains.
+    assert!(
+        stats.queue_candidates.iter().all(|c| c.entries < 500_000),
+        "zombies must not enter active grind queue"
+    );
+    assert!(
+        stats.scenarios_expected_gains.iter().all(|&g| g < 50_000),
+        "zombies must not enter scenarios_expected_gains"
+    );
+
+    // 1. Live gap already <= 0 reports instant 0m (next daily sync).
+    let synced = compute_next_rank_breakdown(&stats, Some(9_001.0));
+    assert_eq!(synced.grind_time_short.as_deref(), Some("0m"));
+    assert_eq!(synced.grind_time_detail, "0m (next daily sync)");
+    assert!(synced.pace_eta.is_none());
+
+    // 2. Empirical calibration from logged local_run events (realizing 50% of predicted unplayed pts, 8s overhead).
+    let mut events = Vec::new();
+    for i in 0..12 {
+        let legacy_bd = serde_json::to_string(&PotentialBreakdown {
+            base_gain_pts: 2_000,
+            capture_factor: 0.75,
+            leverage_factor: 1.0,
+            plateau_factor: 1.0,
+            effort_factor: 1.0,
+            readiness_factor: 1.0,
+            trend_factor: 1.0,
+            pb_age_factor: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        events.push(ScoreEventRecord {
+            recorded_at: 1_760_000_000 + i * 70,
+            lid: format!("ev_{i}"),
+            scenario_name: format!("Ev {i}"),
+            trigger: "local_run".to_string(),
+            entries_after: 5_000,
+            rank_before: None,
+            rank_after: 4_250,
+            score_after: "50".to_string(),
+            climb_points_delta: 750, // 50% of expected 1,500 pts/run
+            net_points_delta: 750,
+            potential_before: Some(1_500),
+            breakdown_before_json: Some(legacy_bd),
+            run_duration_secs: Some(60.0),
+            overhead_secs: Some(8.0),
+            ..Default::default()
+        });
+    }
+
+    let cal = calibrate_grind_from_events(&events, 15.0);
+    assert_eq!(cal.unplayed_samples, 12);
+    assert!(cal.unplayed_ratio < 0.75 && cal.unplayed_ratio > 0.60);
+    assert!(cal.overhead_secs < 11.0 && cal.overhead_secs > 9.0);
+
+    // With explicit 24h recent pace, pace_eta displays that rate directly.
+    let with_pace = compute_next_rank_breakdown_with_context(
+        &stats,
+        Some(12_001.0), // +3,000 gap
+        NextRankPaceContext {
+            local_run_events: &events,
+            default_overhead_secs: 15.0,
+            recent_pace: Some(("24h", 18_000.0)),
+        },
+    );
+    assert_eq!(with_pace.live_gap, "+3,000");
+    assert!(with_pace.grind_time_short.is_some());
+    assert!(with_pace.grind_time_detail.contains("run"));
+    assert_eq!(
+        with_pace.pace_eta.as_deref(),
+        Some("~10m (24h: 18,000/hr)")
+    );
+    assert!(
+        with_pace
+            .grind_calibration_note
+            .as_deref()
+            .is_some_and(|n| n.contains("calibrated on 12 runs"))
+    );
+
+    // Without explicit recent_pace, falls back to all-logged average pace (>= 5 runs).
+    let fallback_pace = compute_next_rank_breakdown_with_context(
+        &stats,
+        Some(12_001.0),
+        NextRankPaceContext {
+            local_run_events: &events,
+            default_overhead_secs: 15.0,
+            recent_pace: None,
+        },
+    );
+    assert!(
+        fallback_pace
+            .pace_eta
+            .as_deref()
+            .is_some_and(|p| p.contains("(avg:") && p.contains("/hr)"))
+    );
 }

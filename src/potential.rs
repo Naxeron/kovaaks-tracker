@@ -1105,6 +1105,12 @@ pub struct PotentialBreakdown {
     pub used_stretch_floor: bool,
     pub logit_gap: Option<f64>,
     pub capture_factor: f64,
+    /// Physical single-run capture probability before `played_capture_weight` priority blending.
+    #[serde(default)]
+    pub raw_capture_prob: f64,
+    /// Physical expected global points gained on a single clean run (before duration/strategic multipliers).
+    #[serde(default)]
+    pub expected_pts_per_run: f64,
     pub tie_wall_ranks: i64,
     pub tie_wall_bonus: i64,
     pub leverage_pts_per_1pct: Option<f64>,
@@ -1958,13 +1964,14 @@ impl PotentialModel {
             bd.empirical_pb_prob = Some(prob);
         }
 
+        let pre_capture_base = base_potential;
         let cap_w = self.profile.played_capture_weight;
-        if unplayed {
-            bd.capture_factor = 1.0 - cap_w + cap_w * self.profile.unplayed_capture_rate;
+        let raw_cap = if unplayed {
+            self.profile.unplayed_capture_rate
         } else if let Some(cur_pct) = bd.current_pct {
             let d_logit = final_logit - logit(cur_pct / 100.0);
             bd.logit_gap = Some(d_logit);
-            let mut raw_cap = played_capture_probability_curved(
+            let mut rc = played_capture_probability_curved(
                 d_logit,
                 self.profile.capture_logit_center,
                 self.profile.capture_floor,
@@ -1975,11 +1982,16 @@ impl PotentialModel {
                 && let Some(emp_prob) = bd.empirical_pb_prob
             {
                 let sw = self.profile.score_prob_weight;
-                raw_cap = (1.0 - sw) * raw_cap + sw * emp_prob;
+                rc = (1.0 - sw) * rc + sw * emp_prob;
             }
-            bd.capture_factor = 1.0 - cap_w + cap_w * raw_cap;
-        }
+            rc
+        } else {
+            1.0
+        };
+        bd.raw_capture_prob = raw_cap;
+        bd.capture_factor = 1.0 - cap_w + cap_w * raw_cap;
         base_potential *= bd.capture_factor;
+        let mut phys_base_potential = pre_capture_base * raw_cap;
 
         // 6. Tie-wall & multi-friend local score-leverage signals from cached friend scores (played only).
         if let Some(u) = valid_user
@@ -2030,6 +2042,8 @@ impl PotentialModel {
                     .min(headroom);
                 bd.tie_wall_bonus = (boosted - base_potential).round_ties_even().max(0.0) as i64;
                 base_potential = boosted;
+                phys_base_potential =
+                    phys_base_potential.max((effective_tie_span as f64 * raw_cap).min(headroom));
             }
 
             if !above_slopes.is_empty() {
@@ -2224,6 +2238,14 @@ impl PotentialModel {
         };
         let override_mult = lookup_scenario_override(&self.profile, self.rules.as_deref(), sc)
             * custom_tag_mult;
+        bd.expected_pts_per_run = (phys_base_potential
+            * bd.leverage_factor
+            * bd.plateau_factor
+            * bd.effort_factor
+            * bd.readiness_factor
+            * bd.trend_factor
+            * bd.pb_age_factor)
+            .clamp(0.0, headroom);
         let adjusted_pts = (base_potential
             * bd.leverage_factor
             * bd.plateau_factor

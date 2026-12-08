@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::constants::ALL_COLUMNS;
-use crate::db::{ScenarioRecord, ScoreRecord};
+use crate::db::{ScenarioRecord, ScoreEventRecord, ScoreRecord};
 use crate::formula_expr::CompiledFormula;
 use crate::potential::{
     FittedCurveSummary, PotentialBreakdown, PotentialModel, PotentialProfile, PotentialRules,
@@ -13,7 +13,7 @@ use crate::scoring::{
     NaturalSortKey, calculate_rank_percentile, competition_multiplier, format_with_commas,
     normalize_scenario_name,
 };
-use crate::stats::LocalScenarioStats;
+use crate::stats::{LocalScenarioStats, median_f64};
 
 #[derive(Debug, Clone, Default)]
 pub struct FilterState {
@@ -38,6 +38,25 @@ pub struct TableRow {
     pub cells: [String; 17],
 }
 
+/// Per-scenario single-run grind candidate used to simulate active grind time to next rank.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueueGrindCandidate {
+    /// Potential priority used to order the grind queue (matches Potential column sort order).
+    pub priority: i64,
+    /// Scenario total entries (tie-breaker matching Potential ranking).
+    pub entries: i64,
+    /// Physical expected global points gained on a single clean run (before duration/strategic multipliers).
+    pub expected_pts_per_run: f64,
+    /// Physical single-run capture probability in `(0, 1]`.
+    pub capture_prob: f64,
+    /// Clean scenario run duration in seconds (CSV median, name-inferred, or 60s default).
+    pub duration_secs: f64,
+    /// Local abort/restart rate in `[0.0, 0.80]`.
+    pub abort_rate: f64,
+    /// Whether the scenario is currently unplayed.
+    pub is_unplayed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GlobalStats {
     pub points: i64,
@@ -45,6 +64,7 @@ pub struct GlobalStats {
     pub projected_gain: i64,
     pub global_avg_pct: f64,
     pub scenarios_expected_gains: Vec<i64>,
+    pub queue_candidates: Vec<QueueGrindCandidate>,
     pub candidate_sum_entries: i64,
     pub candidate_sum_current_pts: i64,
     pub total_rows: usize,
@@ -57,6 +77,14 @@ pub struct NextRankBreakdown {
     pub live_gap: String,
     pub global_avg_pct: String,
     pub required_avg_pct: String,
+    /// Compact active grind time for inline header display (e.g. `"~45m"`, `"0m"`, `">3h 20m"`).
+    pub grind_time_short: Option<String>,
+    /// Detailed queue-walk active grind time for tooltip (e.g. `"~45m (36m - 58m) · 36 runs"`).
+    pub grind_time_detail: String,
+    /// Empirical velocity reality-check ETA (e.g. `"~52m (24h: 18,400/hr)"`), when enough runs exist.
+    pub pace_eta: Option<String>,
+    /// Subtle transparency note on queue calibration & run overhead.
+    pub grind_calibration_note: Option<String>,
 }
 
 impl Default for NextRankBreakdown {
@@ -66,8 +94,55 @@ impl Default for NextRankBreakdown {
             live_gap: "N/A".to_string(),
             global_avg_pct: "N/A".to_string(),
             required_avg_pct: "N/A".to_string(),
+            grind_time_short: None,
+            grind_time_detail: "N/A".to_string(),
+            pace_eta: None,
+            grind_calibration_note: None,
         }
     }
+}
+
+/// Optional empirical telemetry used to calibrate queue-walk grind time and show a pace check.
+#[derive(Debug, Clone, Copy)]
+pub struct NextRankPaceContext<'a> {
+    /// Recent `local_run` score events (newest first) for empirical realization & overhead calibration.
+    pub local_run_events: &'a [ScoreEventRecord],
+    /// Default launch/transition overhead from the active `PotentialProfile`.
+    pub default_overhead_secs: f64,
+    /// Optional active-session or 24h pace `(label, pts_per_hour)` already displayed in the UI.
+    pub recent_pace: Option<(&'static str, f64)>,
+}
+
+impl Default for NextRankPaceContext<'_> {
+    fn default() -> Self {
+        Self {
+            local_run_events: &[],
+            default_overhead_secs: 15.0,
+            recent_pace: None,
+        }
+    }
+}
+
+/// Bayesian-shrunk empirical realization & turnaround overhead parameters from logged runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrindCalibration {
+    pub unplayed_ratio: f64,
+    pub played_ratio: f64,
+    pub overhead_secs: f64,
+    pub unplayed_samples: usize,
+    pub played_samples: usize,
+    pub overhead_samples: usize,
+}
+
+/// Output of walking the Potential-ordered grind queue until cumulative expected points meet `gap`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueueGrindEstimate {
+    pub expected_secs: f64,
+    pub optimistic_secs: f64,
+    pub conservative_secs: Option<f64>,
+    pub runs: usize,
+    pub exhausted: bool,
+    pub shortfall_pts: i64,
 }
 
 /// Build display rows and global stats using the default Potential v2 profile.
@@ -193,7 +268,7 @@ pub fn build_table_rows_with_extras(
         let breakdown = model.evaluate_scenario(sc, score_rec, lstats, user_played_lids);
         let potential_val = breakdown.final_potential;
 
-        // Global potential points & projected gains for "Scenarios to Next".
+        // Global potential points & projected gains for "Scenarios to Next" and active grind queue.
         let expected_pct = if breakdown.expected_pct > 0.0 {
             breakdown.expected_pct
         } else {
@@ -203,7 +278,7 @@ pub fn build_table_rows_with_extras(
         if let Some(u) = user {
             stats.potential_points += (u.rank - 1).max(0);
             let gain = u.rank - expected_rank;
-            if gain > 0 {
+            if gain > 0 && !is_zombie {
                 stats.projected_gain += gain;
                 stats.scenarios_expected_gains.push(gain);
                 stats.candidate_sum_entries += sc.entries;
@@ -211,7 +286,7 @@ pub fn build_table_rows_with_extras(
             }
         } else if sc.entries > 0 {
             stats.potential_points += sc.entries;
-            if !breakdown.is_unsynced_played {
+            if !breakdown.is_unsynced_played && !is_zombie {
                 let gain = sc.entries - expected_rank + 1;
                 if gain > 0 {
                     stats.projected_gain += gain;
@@ -219,6 +294,31 @@ pub fn build_table_rows_with_extras(
                     stats.candidate_sum_entries += sc.entries;
                 }
             }
+        }
+        if !is_zombie
+            && !breakdown.is_unsynced_played
+            && potential_val > 0
+            && breakdown.expected_pts_per_run.is_finite()
+            && breakdown.expected_pts_per_run > 0.0
+        {
+            let capture_prob = if breakdown.raw_capture_prob > 0.0 {
+                breakdown.raw_capture_prob
+            } else {
+                breakdown.capture_factor
+            };
+            let duration_secs = breakdown
+                .duration_secs
+                .filter(|&d| d.is_finite() && d >= 3.0)
+                .unwrap_or(60.0);
+            stats.queue_candidates.push(QueueGrindCandidate {
+                priority: potential_val,
+                entries: sc.entries,
+                expected_pts_per_run: breakdown.expected_pts_per_run,
+                capture_prob: capture_prob.clamp(0.01, 1.0),
+                duration_secs,
+                abort_rate: breakdown.abort_rate.unwrap_or(0.0).clamp(0.0, 0.80),
+                is_unplayed: breakdown.is_unplayed,
+            });
         }
 
         // Top friend (lowest rank).
@@ -307,6 +407,11 @@ pub fn build_table_rows_with_extras(
     stats
         .scenarios_expected_gains
         .sort_unstable_by(|a, b| b.cmp(a));
+    stats.queue_candidates.sort_unstable_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.entries.cmp(&a.entries))
+    });
     played_rows.extend(unplayed_rows);
     stats.total_rows = played_rows.len();
 
@@ -410,10 +515,309 @@ pub fn compute_filtered_point_totals(
     (pts, pot)
 }
 
-/// Compute the "Next Rank" tooltip breakdown (live gap, scenarios left, current/required avg %).
+/// Format active grind seconds concisely in play-time units (`s`, `m`, `h`, never calendar days).
+pub fn format_duration_compact(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0m".to_string();
+    }
+    if secs < 59.5 {
+        return format!("{}s", secs.round().max(1.0) as i64);
+    }
+    let total_mins = (secs / 60.0).round() as i64;
+    if total_mins < 60 {
+        return format!("{total_mins}m");
+    }
+    if total_mins < 6_000 {
+        let hrs = total_mins / 60;
+        let rem = total_mins % 60;
+        if rem == 0 {
+            format!("{hrs}h")
+        } else {
+            format!("{hrs}h {rem:02}m")
+        }
+    } else {
+        let hrs = (secs / 3600.0).round() as i64;
+        format!("{}h", format_with_commas(hrs))
+    }
+}
+
+fn event_expected_pts_per_run(ev: &ScoreEventRecord) -> Option<f64> {
+    if let Some(raw_bd) = ev.breakdown_before_json.as_deref()
+        && let Ok(bd) = serde_json::from_str::<PotentialBreakdown>(raw_bd)
+    {
+        if bd.expected_pts_per_run.is_finite() && bd.expected_pts_per_run > 0.0 {
+            return Some(bd.expected_pts_per_run);
+        }
+        // Back-compatibility for historical events logged before `expected_pts_per_run` existed.
+        let mut base = (bd.base_gain_pts.max(0) as f64) * bd.capture_factor.clamp(0.01, 1.25);
+        if bd.tie_wall_bonus > 0 {
+            base += bd.tie_wall_bonus as f64;
+        }
+        let phys = base
+            * bd.leverage_factor.clamp(0.5, 2.0)
+            * bd.plateau_factor.clamp(0.1, 1.5)
+            * bd.effort_factor.clamp(0.5, 1.5)
+            * bd.readiness_factor.clamp(0.5, 1.5)
+            * bd.trend_factor.clamp(0.5, 1.5)
+            * bd.pb_age_factor.clamp(0.5, 2.0);
+        if phys.is_finite() && phys > 0.0 {
+            return Some(phys);
+        }
+    }
+    ev.potential_before
+        .filter(|&p| p > 0)
+        .map(|p| p as f64)
+}
+
+/// Derive Bayesian-shrunk realization ratios and empirical turnaround overhead from `local_run` events.
+pub fn calibrate_grind_from_events(
+    events: &[ScoreEventRecord],
+    default_overhead_secs: f64,
+) -> GrindCalibration {
+    let base_ovh = if default_overhead_secs.is_finite() {
+        default_overhead_secs.clamp(0.0, 60.0)
+    } else {
+        15.0
+    };
+
+    let mut unpl_pred = 0.0f64;
+    let mut unpl_act = 0.0f64;
+    let mut unpl_n = 0usize;
+    let mut play_pred = 0.0f64;
+    let mut play_act = 0.0f64;
+    let mut play_n = 0usize;
+    let mut overheads: Vec<f64> = Vec::new();
+
+    for ev in events {
+        if ev.trigger != "local_run" || ev.entries_after <= 0 {
+            continue;
+        }
+        if let Some(pred) = event_expected_pts_per_run(ev)
+            && pred > 0.0
+        {
+            let act = ev.climb_points_delta.max(0) as f64;
+            if ev.rank_before.is_none() {
+                unpl_pred += pred;
+                unpl_act += act;
+                unpl_n += 1;
+            } else {
+                play_pred += pred;
+                play_act += act;
+                play_n += 1;
+            }
+        }
+        if let Some(ovh) = ev.overhead_secs
+            && ovh.is_finite()
+            && (0.0..=180.0).contains(&ovh)
+        {
+            overheads.push(ovh);
+        }
+    }
+
+    const UNPL_PRIOR_RUNS: f64 = 8.0;
+    const PLAY_PRIOR_RUNS: f64 = 10.0;
+    const OVH_PRIOR_RUNS: f64 = 5.0;
+
+    let unplayed_ratio = if unpl_n > 0 && unpl_pred > 0.0 {
+        let emp = (unpl_act / unpl_pred).clamp(0.35, 1.50);
+        let n = unpl_n as f64;
+        ((n * emp + UNPL_PRIOR_RUNS) / (n + UNPL_PRIOR_RUNS)).clamp(0.45, 1.35)
+    } else {
+        1.0
+    };
+    let played_ratio = if play_n > 0 && play_pred > 0.0 {
+        let emp = (play_act / play_pred).clamp(0.25, 1.60);
+        let n = play_n as f64;
+        ((n * emp + PLAY_PRIOR_RUNS) / (n + PLAY_PRIOR_RUNS)).clamp(0.35, 1.40)
+    } else {
+        1.0
+    };
+    let overhead_secs = if overheads.len() >= 5
+        && let Some(med) = median_f64(&overheads)
+    {
+        let n = overheads.len() as f64;
+        ((n * med + OVH_PRIOR_RUNS * base_ovh) / (n + OVH_PRIOR_RUNS)).clamp(0.0, 90.0)
+    } else {
+        base_ovh
+    };
+
+    GrindCalibration {
+        unplayed_ratio,
+        played_ratio,
+        overhead_secs,
+        unplayed_samples: unpl_n,
+        played_samples: play_n,
+        overhead_samples: overheads.len(),
+    }
+}
+
+fn candidate_run_secs(c: &QueueGrindCandidate, overhead_secs: f64) -> f64 {
+    let dur = c.duration_secs.clamp(3.0, 1800.0);
+    let base = dur + overhead_secs;
+    let a = c.abort_rate.clamp(0.0, 0.80);
+    let abort_extra = if a > 0.0 {
+        (a / (1.0 - a)) * (0.35 * dur + 0.5 * overhead_secs)
+    } else {
+        0.0
+    };
+    base + abort_extra
+}
+
+fn candidate_expected_gain(c: &QueueGrindCandidate, cal: GrindCalibration) -> f64 {
+    let ratio = if c.is_unplayed {
+        cal.unplayed_ratio
+    } else {
+        cal.played_ratio
+    };
+    (c.expected_pts_per_run * ratio).max(0.0)
+}
+
+fn walk_queue_scaled(
+    candidates: &[QueueGrindCandidate],
+    gap_f: f64,
+    cal: GrindCalibration,
+    gain_mult: f64,
+) -> Option<f64> {
+    let mut cum_pts = 0.0f64;
+    let mut cum_secs = 0.0f64;
+    for c in candidates {
+        let gain = candidate_expected_gain(c, cal) * gain_mult;
+        if gain <= 0.0 {
+            continue;
+        }
+        cum_pts += gain;
+        cum_secs += candidate_run_secs(c, cal.overhead_secs);
+        if cum_pts >= gap_f {
+            return Some(cum_secs);
+        }
+    }
+    None
+}
+
+/// Simulate playing down the Potential-sorted grind queue until cumulative expected points
+/// cover `gap_pts`, accounting for diminishing returns, scenario durations, overhead, abort
+/// restarts, empirical calibration, and run-to-run + session-form uncertainty.
+pub fn simulate_queue_grind_time(
+    candidates: &[QueueGrindCandidate],
+    gap_pts: i64,
+    cal: GrindCalibration,
+) -> QueueGrindEstimate {
+    if gap_pts <= 0 {
+        return QueueGrindEstimate {
+            expected_secs: 0.0,
+            optimistic_secs: 0.0,
+            conservative_secs: Some(0.0),
+            runs: 0,
+            exhausted: false,
+            shortfall_pts: 0,
+        };
+    }
+
+    let gap_f = gap_pts as f64;
+    let mut cum_pts = 0.0f64;
+    let mut cum_secs = 0.0f64;
+    let mut cum_var = 0.0f64;
+    let mut runs = 0usize;
+
+    for c in candidates {
+        let mu = candidate_expected_gain(c, cal);
+        if mu <= 0.0 {
+            continue;
+        }
+        let run_secs = candidate_run_secs(c, cal.overhead_secs);
+        let var_i = if c.is_unplayed {
+            // Unplayed runs always score on Run 1; typical run-to-run CV ~0.30 around expected gain.
+            (0.30 * mu).powi(2)
+        } else {
+            // Played runs are Bernoulli-like with single-run hit probability `capture_prob`.
+            let p = c.capture_prob.clamp(0.05, 0.95);
+            mu * mu * ((1.0 - p) / p).min(12.0)
+        };
+        cum_pts += mu;
+        cum_secs += run_secs;
+        cum_var += var_i;
+        runs += 1;
+        if cum_pts >= gap_f {
+            let sigma_run = if cum_pts > 0.0 {
+                cum_var.sqrt() / cum_pts
+            } else {
+                0.0
+            };
+            const SIGMA_SYS: f64 = 0.20;
+            const Z_BAND: f64 = 0.85;
+            let sigma_tot = (sigma_run * sigma_run + SIGMA_SYS * SIGMA_SYS).sqrt();
+            let band_delta = (Z_BAND * sigma_tot).clamp(0.12, 1.0);
+            let fast_mult = 1.0 + band_delta;
+            let slow_mult = 1.0 / fast_mult;
+
+            let optimistic_secs = walk_queue_scaled(candidates, gap_f, cal, fast_mult)
+                .unwrap_or(cum_secs)
+                .min(cum_secs);
+            let conservative_secs = walk_queue_scaled(candidates, gap_f, cal, slow_mult)
+                .map(|s| s.max(cum_secs));
+
+            return QueueGrindEstimate {
+                expected_secs: cum_secs,
+                optimistic_secs,
+                conservative_secs,
+                runs,
+                exhausted: false,
+                shortfall_pts: 0,
+            };
+        }
+    }
+
+    QueueGrindEstimate {
+        expected_secs: cum_secs,
+        optimistic_secs: cum_secs,
+        conservative_secs: None,
+        runs,
+        exhausted: true,
+        shortfall_pts: (gap_f - cum_pts).ceil().max(1.0) as i64,
+    }
+}
+
+fn fallback_logged_pace(
+    events: &[ScoreEventRecord],
+    overhead_secs: f64,
+) -> Option<(&'static str, f64)> {
+    let mut runs = 0usize;
+    let mut total_climb = 0i64;
+    let mut total_wall_secs = 0.0f64;
+    for ev in events {
+        if ev.trigger != "local_run" || ev.entries_after <= 0 {
+            continue;
+        }
+        runs += 1;
+        total_climb += ev.climb_points_delta;
+        let dur = ev.run_duration_secs.unwrap_or(60.0).clamp(5.0, 600.0);
+        let ovh = ev
+            .overhead_secs
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(overhead_secs)
+            .clamp(0.0, 180.0);
+        total_wall_secs += dur + ovh;
+    }
+    if runs >= 5 && total_climb > 0 && total_wall_secs >= 60.0 {
+        Some(("avg", total_climb as f64 / (total_wall_secs / 3600.0)))
+    } else {
+        None
+    }
+}
+
+/// Compute the "Next Rank" tooltip breakdown (live gap, scenarios left, active grind time, pace check).
 pub fn compute_next_rank_breakdown(
     stats: &GlobalStats,
     target_next_points: Option<f64>,
+) -> NextRankBreakdown {
+    compute_next_rank_breakdown_with_context(stats, target_next_points, NextRankPaceContext::default())
+}
+
+/// Compute the "Next Rank" breakdown with empirical `score_events` calibration & recent pace check.
+pub fn compute_next_rank_breakdown_with_context(
+    stats: &GlobalStats,
+    target_next_points: Option<f64>,
+    ctx: NextRankPaceContext<'_>,
 ) -> NextRankBreakdown {
     if stats.points <= 0 {
         return NextRankBreakdown::default();
@@ -435,8 +839,80 @@ pub fn compute_next_rank_breakdown(
             live_gap,
             global_avg_pct,
             required_avg_pct: "0.00%".to_string(),
+            grind_time_short: Some("0m".to_string()),
+            grind_time_detail: "0m (next daily sync)".to_string(),
+            pace_eta: None,
+            grind_calibration_note: None,
         };
     }
+
+    let cal = calibrate_grind_from_events(ctx.local_run_events, ctx.default_overhead_secs);
+    let cal_runs = cal.unplayed_samples + cal.played_samples;
+
+    let (grind_time_short, grind_time_detail, grind_calibration_note) =
+        if stats.queue_candidates.is_empty() {
+            (None, "N/A".to_string(), None)
+        } else {
+            let sim = simulate_queue_grind_time(&stats.queue_candidates, diff, cal);
+            let note = if cal_runs >= 5 {
+                Some(format!(
+                    "Queue model · calibrated on {} runs ({:.0}s ovh)",
+                    format_with_commas(cal_runs as i64),
+                    cal.overhead_secs
+                ))
+            } else {
+                Some(format!(
+                    "Queue model · {:.0}s run overhead",
+                    cal.overhead_secs
+                ))
+            };
+            if sim.exhausted {
+                let base_str = format_duration_compact(sim.expected_secs);
+                let runs_lbl = if sim.runs == 1 {
+                    "1 run".to_string()
+                } else {
+                    format!("{} runs", format_with_commas(sim.runs as i64))
+                };
+                (
+                    Some(format!(">{base_str}")),
+                    format!(
+                        ">{base_str} ({runs_lbl} · {} pts short)",
+                        format_with_commas(sim.shortfall_pts)
+                    ),
+                    note,
+                )
+            } else {
+                let mid_str = format_duration_compact(sim.expected_secs);
+                let lo_str = format_duration_compact(sim.optimistic_secs);
+                let hi_str = sim.conservative_secs.map(format_duration_compact);
+                let runs_lbl = if sim.runs == 1 {
+                    "1 run".to_string()
+                } else {
+                    format!("{} runs", format_with_commas(sim.runs as i64))
+                };
+                let detail = match hi_str {
+                    Some(ref h) if lo_str == mid_str && h == &mid_str => {
+                        format!("~{mid_str} · {runs_lbl}")
+                    }
+                    Some(ref h) => format!("~{mid_str} ({lo_str} - {h}) · {runs_lbl}"),
+                    None => format!("~{mid_str} ({lo_str}+) · {runs_lbl}"),
+                };
+                (Some(format!("~{mid_str}")), detail, note)
+            }
+        };
+
+    let pace_eta = ctx
+        .recent_pace
+        .filter(|&(_, pph)| pph.is_finite() && pph >= 1.0)
+        .or_else(|| fallback_logged_pace(ctx.local_run_events, cal.overhead_secs))
+        .map(|(lbl, pph)| {
+            let secs = (diff as f64 / pph) * 3600.0;
+            format!(
+                "~{} ({lbl}: {}/hr)",
+                format_duration_compact(secs),
+                format_with_commas(pph.round() as i64)
+            )
+        });
 
     if stats.scenarios_expected_gains.is_empty() {
         return NextRankBreakdown {
@@ -444,6 +920,10 @@ pub fn compute_next_rank_breakdown(
             live_gap,
             global_avg_pct,
             required_avg_pct: "N/A".to_string(),
+            grind_time_short,
+            grind_time_detail,
+            pace_eta,
+            grind_calibration_note,
         };
     }
 
@@ -478,5 +958,9 @@ pub fn compute_next_rank_breakdown(
         live_gap,
         global_avg_pct,
         required_avg_pct,
+        grind_time_short,
+        grind_time_detail,
+        pace_eta,
+        grind_calibration_note,
     }
 }
