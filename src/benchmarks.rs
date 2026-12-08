@@ -2715,7 +2715,8 @@ pub fn extract_evxl_asset_urls(text: &str, base_url: &str) -> Vec<String> {
                     && (candidate.contains("_app/immutable/")
                         || candidate.starts_with("./")
                         || candidate.starts_with("../chunks/")
-                        || candidate.starts_with("../nodes/"));
+                        || candidate.starts_with("../nodes/")
+                        || candidate.starts_with("../entry/"));
                 if is_svelte_js
                     && !candidate.contains(' ')
                     && let Some(resolved) = resolve_asset_url(candidate, base_url)
@@ -2731,6 +2732,92 @@ pub fn extract_evxl_asset_urls(text: &str, base_url: &str) -> Vec<String> {
         i += 1;
     }
 
+    out
+}
+
+/// Extract prioritized SvelteKit route node IDs (e.g. `node_ids: [0, 8]` from page HTML or
+/// `"/benchmark-builder":[8]` from `entry/app.*.js`) so chunk discovery jumps straight to the
+/// KovaaK's benchmark route bundle instead of blindly scanning unrelated chunks.
+pub fn extract_evxl_priority_node_ids(text: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut push_unique = |id: u32| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+
+    // 1. SvelteKit route dictionary in `entry/app.*.js`, ordered by KovaaK's relevance.
+    const PRIORITY_ROUTES: &[&str] = &[
+        "\"/benchmark-builder\":[",
+        "\"/benchmarks/[benchmarkName]\":[",
+        "\"/u/[id]/[benchmarkName]/[difficulty]\":[",
+        "\"/hidden-benchmarks\":[",
+    ];
+    for pat in PRIORITY_ROUTES {
+        if let Some(pos) = text.find(pat) {
+            let rest = &text[pos + pat.len()..];
+            let digits: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(id) = digits.parse::<u32>() {
+                push_unique(id);
+            }
+        }
+    }
+
+    // 2. SvelteKit HTML bootstrap `node_ids: [0, 8]` (leaf page node is last, so prioritize it first).
+    if let Some(pos) = text.find("node_ids:") {
+        let rest = &text[pos + "node_ids:".len()..];
+        if let Some(open) = rest.find('[')
+            && let Some(close_rel) = rest[open + 1..].find(']')
+        {
+            let inside = &rest[open + 1..open + 1 + close_rel];
+            let parsed: Vec<u32> = inside
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u32>().ok())
+                .collect();
+            for id in parsed.into_iter().rev() {
+                push_unique(id);
+            }
+        }
+    }
+
+    ids
+}
+
+/// Extract the numeric SvelteKit node ID from a `/nodes/<id>.<hash>.js` URL.
+pub fn parse_evxl_node_id_from_url(url: &str) -> Option<u32> {
+    let pos = url.find("/nodes/")?;
+    let rest = &url[pos + "/nodes/".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+/// Extract SvelteKit `/_app/immutable/*.js` URLs from an HTTP `Link` preload header
+/// (e.g. `<./_app/immutable/nodes/8.CAlm672q.js>; rel="modulepreload"; nopush`).
+pub fn extract_evxl_link_header_urls(link_header: &str, base_url: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = link_header;
+    while let Some(lt) = rest.find('<') {
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let candidate = after_lt[..gt].trim();
+        if candidate.ends_with(".js")
+            && candidate.contains("_app/immutable/")
+            && !candidate.contains(' ')
+            && let Some(resolved) = resolve_asset_url(candidate, base_url)
+            && resolved.contains("/_app/immutable/")
+            && seen.insert(resolved.clone())
+        {
+            out.push(resolved);
+        }
+        rest = &after_lt[gt + 1..];
+    }
     out
 }
 
@@ -4137,12 +4224,40 @@ mod tests {
     #[test]
     fn evxl_chunk_discovery_extraction_and_catalog_merge() {
         let html = r##"
-            <link rel="modulepreload" href="./_app/immutable/nodes/8.CAlm672q.js">
-            <link rel="modulepreload" href="/_app/immutable/chunks/COVyg3py.js">
+            <script>
+                Promise.all([
+                    import("./_app/immutable/entry/start.awntjlBa.js"),
+                    import("./_app/immutable/entry/app.mglucJu0.js")
+                ]).then(([kit, app]) => {
+                    kit.start(app, element, { node_ids: [0, 8], data: [null,null] });
+                });
+            </script>
         "##;
         let urls = extract_evxl_asset_urls(html, "https://evxl.app/benchmark-builder");
-        assert!(urls.contains(&"https://evxl.app/_app/immutable/nodes/8.CAlm672q.js".to_string()));
-        assert!(urls.contains(&"https://evxl.app/_app/immutable/chunks/COVyg3py.js".to_string()));
+        assert!(urls.contains(&"https://evxl.app/_app/immutable/entry/app.mglucJu0.js".to_string()));
+        assert!(urls.contains(&"https://evxl.app/_app/immutable/entry/start.awntjlBa.js".to_string()));
+        assert_eq!(extract_evxl_priority_node_ids(html), vec![8, 0]);
+
+        let app_js = r#"const nodes=[()=>import("../nodes/0.By11SrVM.js"),()=>import("../nodes/8.CAlm672q.js"),()=>import("../nodes/9.4dpRo1yQ.js")];const dict={"/benchmark-builder":[8],"/benchmarks/[benchmarkName]":[9]};"#;
+        let app_urls =
+            extract_evxl_asset_urls(app_js, "https://evxl.app/_app/immutable/entry/app.mglucJu0.js");
+        assert!(app_urls.contains(&"https://evxl.app/_app/immutable/nodes/8.CAlm672q.js".to_string()));
+        assert_eq!(extract_evxl_priority_node_ids(app_js), vec![8, 9]);
+        assert_eq!(
+            parse_evxl_node_id_from_url("https://evxl.app/_app/immutable/nodes/8.CAlm672q.js"),
+            Some(8)
+        );
+        let link_urls = extract_evxl_link_header_urls(
+            r#"<./_app/immutable/assets/8.css>; rel="preload", <./_app/immutable/nodes/8.CAlm672q.js>; rel="modulepreload"; nopush, <./_app/immutable/chunks/COVyg3py.js>; rel="modulepreload""#,
+            "https://evxl.app/benchmark-builder",
+        );
+        assert_eq!(
+            link_urls,
+            vec![
+                "https://evxl.app/_app/immutable/nodes/8.CAlm672q.js".to_string(),
+                "https://evxl.app/_app/immutable/chunks/COVyg3py.js".to_string(),
+            ]
+        );
 
         let node_js = r#"import{c as o}from"../chunks/COVyg3py.js";"#;
         let child_urls =

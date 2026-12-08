@@ -21,7 +21,8 @@ use serde_json::Value;
 use crate::benchmarks::{
     BenchmarkDefinition, KovaaksCatalogBenchmark, ProfileBenchmark, ScenarioTopMeta,
     TopLeaderboardPlayer, compute_sensitivity_distribution, extract_evxl_asset_urls,
-    extract_evxl_benchmarks_from_chunk, parse_benchmark_progress_bytes,
+    extract_evxl_benchmarks_from_chunk, extract_evxl_link_header_urls,
+    extract_evxl_priority_node_ids, parse_benchmark_progress_bytes, parse_evxl_node_id_from_url,
 };
 use crate::constants::{
     API_FETCH_WORKERS, GITHUB_DATA_BASE, MAX_HISTORY_POINTS,
@@ -2381,14 +2382,26 @@ pub fn evxl_fetch_benchmark_catalog(
     client: &Client,
     cancel: &AtomicBool,
 ) -> Result<Vec<ProfileBenchmark>, ApiError> {
+    evxl_fetch_benchmark_catalog_from_origin(client, "https://evxl.app", cancel)
+}
+
+fn evxl_fetch_benchmark_catalog_from_origin(
+    client: &Client,
+    base_origin: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<ProfileBenchmark>, ApiError> {
+    let origin = base_origin.trim_end_matches('/');
     let evxl_headers = vec![
-        ("Referer", "https://evxl.app/".to_string()),
+        ("Referer", format!("{origin}/")),
         ("Accept", "text/html,application/javascript,*/*;q=0.8".to_string()),
     ];
 
     let mut page_html = None;
-    let mut page_url = "https://evxl.app/benchmark-builder";
-    for url in ["https://evxl.app/benchmark-builder", "https://evxl.app/"] {
+    let mut link_header_urls: Vec<String> = Vec::new();
+    let builder_url = format!("{origin}/benchmark-builder");
+    let root_url = format!("{origin}/");
+    let mut page_url = builder_url.as_str();
+    for url in [builder_url.as_str(), root_url.as_str()] {
         if is_cancelled(cancel) {
             return Err(ApiError::Cancelled);
         }
@@ -2404,10 +2417,17 @@ pub fn evxl_fetch_benchmark_catalog(
             true,
         ) {
             Ok(resp) => {
+                let mut hdr_links = Vec::new();
+                for val in resp.headers().get_all(reqwest::header::LINK) {
+                    if let Ok(s) = val.to_str() {
+                        hdr_links.extend(extract_evxl_link_header_urls(s, url));
+                    }
+                }
                 if let Ok(text) = resp.text()
-                    && text.contains("_app/immutable/")
+                    && (text.contains("_app/immutable/") || !hdr_links.is_empty())
                 {
                     page_html = Some(text);
+                    link_header_urls = hdr_links;
                     page_url = url;
                     break;
                 }
@@ -2425,74 +2445,167 @@ pub fn evxl_fetch_benchmark_catalog(
         )
     })?;
 
-    let initial_assets = extract_evxl_asset_urls(&html, page_url);
+    let mut initial_assets = extract_evxl_asset_urls(&html, page_url);
+    for u in link_header_urls {
+        if !initial_assets.contains(&u) {
+            initial_assets.push(u);
+        }
+    }
     if initial_assets.is_empty() {
         return Err(ApiError::Parse(
             "No SvelteKit chunk links found on evxl.app".to_string(),
         ));
     }
 
-    // Separate route `nodes/*.js` from preloaded `chunks/*.js`. Checking the route node first
-    // discovers directly-imported chunks (including the KovaaK's benchmarks bundle) immediately.
-    let mut node_urls: Vec<String> = Vec::new();
-    let mut chunk_queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut priority_node_ids = extract_evxl_priority_node_ids(&html);
+    let mut entry_urls: Vec<String> = Vec::new();
+    let mut discovered_nodes: Vec<String> = Vec::new();
+    let mut seen_nodes: HashSet<String> = HashSet::new();
+    let mut direct_chunk_queue: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
+    let mut fallback_chunk_queue: std::collections::VecDeque<String> =
+        std::collections::VecDeque::new();
     let mut seen_chunks: HashSet<String> = HashSet::new();
 
     for url in initial_assets {
-        if url.contains("/nodes/") {
-            node_urls.push(url);
+        if url.contains("/entry/") {
+            if url.contains("/entry/app.") {
+                entry_urls.insert(0, url);
+            } else {
+                entry_urls.push(url);
+            }
+        } else if url.contains("/nodes/") && seen_nodes.insert(url.clone()) {
+            discovered_nodes.push(url);
         } else if url.contains("/chunks/") && seen_chunks.insert(url.clone()) {
-            chunk_queue.push_back(url);
+            fallback_chunk_queue.push_back(url);
         }
     }
 
-    // Inspect up to 4 route node modules first and prepend their imported chunks.
-    for node_url in node_urls.into_iter().take(4) {
+    // 1. Traverse SvelteKit's `entry/app.*.js` manifest whenever the target route node wasn't
+    //    already surfaced via HTTP `Link` preload headers.
+    let have_priority_node = priority_node_ids.first().is_some_and(|&top_id| {
+        discovered_nodes
+            .iter()
+            .any(|u| parse_evxl_node_id_from_url(u) == Some(top_id))
+    });
+    if !have_priority_node {
+        for entry_url in entry_urls.into_iter().take(2) {
+            if is_cancelled(cancel) {
+                return Err(ApiError::Cancelled);
+            }
+            let Ok(resp) = api_request_with_retry_priority(
+                client,
+                reqwest::Method::GET,
+                &entry_url,
+                &[],
+                &evxl_headers,
+                Duration::from_secs(15),
+                1,
+                cancel,
+                true,
+            ) else {
+                continue;
+            };
+            let Ok(js) = resp.text() else {
+                continue;
+            };
+            if let Ok(profiles) = extract_evxl_benchmarks_from_chunk(&js)
+                && profiles.len() >= 5
+            {
+                return Ok(profiles);
+            }
+            let mut route_ids = extract_evxl_priority_node_ids(&js);
+            for id in priority_node_ids {
+                if !route_ids.contains(&id) {
+                    route_ids.push(id);
+                }
+            }
+            priority_node_ids = route_ids;
+
+            for child in extract_evxl_asset_urls(&js, &entry_url) {
+                if child.contains("/nodes/") && seen_nodes.insert(child.clone()) {
+                    discovered_nodes.push(child);
+                } else if child.contains("/chunks/") && seen_chunks.insert(child.clone()) {
+                    fallback_chunk_queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    // Order discovered route nodes so `/benchmark-builder` and `/benchmarks/*` nodes go first.
+    discovered_nodes.sort_by_key(|url| {
+        let rank = parse_evxl_node_id_from_url(url)
+            .and_then(|id| priority_node_ids.iter().position(|&p| p == id))
+            .unwrap_or(usize::MAX);
+        (rank, url.clone())
+    });
+
+    let mut inspected_chunks = 0usize;
+    let max_chunk_fetches = 80usize;
+
+    let scan_chunk_queue = |queue: &mut std::collections::VecDeque<String>,
+                            seen: &mut HashSet<String>,
+                            inspected: &mut usize,
+                            follow_children: bool|
+     -> Result<Option<Vec<ProfileBenchmark>>, ApiError> {
+        while let Some(chunk_url) = queue.pop_front() {
+            if *inspected >= max_chunk_fetches {
+                break;
+            }
+            if is_cancelled(cancel) {
+                return Err(ApiError::Cancelled);
+            }
+            *inspected += 1;
+            let Ok(resp) = api_request_with_retry_priority(
+                client,
+                reqwest::Method::GET,
+                &chunk_url,
+                &[],
+                &evxl_headers,
+                Duration::from_secs(20),
+                1,
+                cancel,
+                true,
+            ) else {
+                continue;
+            };
+            let Ok(js) = resp.text() else {
+                continue;
+            };
+            if let Ok(profiles) = extract_evxl_benchmarks_from_chunk(&js)
+                && profiles.len() >= 5
+            {
+                log::info!(
+                    "Loaded {} KovaaK's benchmarks live from evxl.app ({chunk_url})",
+                    profiles.len()
+                );
+                return Ok(Some(profiles));
+            }
+            if follow_children {
+                for child in extract_evxl_asset_urls(&js, &chunk_url) {
+                    if child.contains("/chunks/") && seen.insert(child.clone()) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    };
+
+    // 2. Inspect prioritized route nodes one by one; after each node, immediately scan its
+    //    directly imported chunks so we hit the KovaaK's benchmarks bundle on the very first node!
+    let mut node_seen_chunks: HashSet<String> = HashSet::new();
+    for node_url in discovered_nodes.into_iter().take(6) {
         if is_cancelled(cancel) {
             return Err(ApiError::Cancelled);
         }
-        if let Ok(resp) = api_request_with_retry_priority(
+        let Ok(resp) = api_request_with_retry_priority(
             client,
             reqwest::Method::GET,
             &node_url,
             &[],
             &evxl_headers,
             Duration::from_secs(15),
-            1,
-            cancel,
-            true,
-        ) && let Ok(js) = resp.text()
-        {
-            if let Ok(profiles) = extract_evxl_benchmarks_from_chunk(&js)
-                && profiles.len() >= 5
-            {
-                return Ok(profiles);
-            }
-            for child in extract_evxl_asset_urls(&js, &node_url) {
-                if child.contains("/chunks/") && seen_chunks.insert(child.clone()) {
-                    chunk_queue.push_front(child);
-                }
-            }
-        }
-    }
-
-    // Scan discovered chunks (bounded to 40 fetches) until we hit the KovaaK's benchmark bundle.
-    let mut inspected = 0usize;
-    while let Some(chunk_url) = chunk_queue.pop_front() {
-        if inspected >= 40 {
-            break;
-        }
-        if is_cancelled(cancel) {
-            return Err(ApiError::Cancelled);
-        }
-        inspected += 1;
-        let Ok(resp) = api_request_with_retry_priority(
-            client,
-            reqwest::Method::GET,
-            &chunk_url,
-            &[],
-            &evxl_headers,
-            Duration::from_secs(20),
             1,
             cancel,
             true,
@@ -2505,12 +2618,34 @@ pub fn evxl_fetch_benchmark_catalog(
         if let Ok(profiles) = extract_evxl_benchmarks_from_chunk(&js)
             && profiles.len() >= 5
         {
-            log::info!(
-                "Loaded {} KovaaK's benchmarks live from evxl.app ({chunk_url})",
-                profiles.len()
-            );
             return Ok(profiles);
         }
+        // Vite/Rollup emits Svelte runtime imports first and page-specific data chunks last,
+        // so reverse-enqueueing checks the benchmarks bundle in just a handful of requests.
+        for child in extract_evxl_asset_urls(&js, &node_url).into_iter().rev() {
+            if child.contains("/chunks/") && node_seen_chunks.insert(child.clone()) {
+                direct_chunk_queue.push_back(child);
+            }
+        }
+        if let Some(found) = scan_chunk_queue(
+            &mut direct_chunk_queue,
+            &mut node_seen_chunks,
+            &mut inspected_chunks,
+            true,
+        )? {
+            return Ok(found);
+        }
+    }
+
+    // 3. Fallback: scan remaining chunks referenced in `entry/app.*.js`.
+    fallback_chunk_queue.retain(|u| !node_seen_chunks.contains(u));
+    if let Some(found) = scan_chunk_queue(
+        &mut fallback_chunk_queue,
+        &mut node_seen_chunks,
+        &mut inspected_chunks,
+        false,
+    )? {
+        return Ok(found);
     }
 
     Err(ApiError::Parse(
@@ -2565,5 +2700,87 @@ mod tests {
         assert_eq!(rows[1].rank, 1917);
         assert_eq!(rows[1].plays, 19);
         assert_eq!(rows[1].score, "141");
+    }
+
+    #[test]
+    fn evxl_fetch_traverses_sveltekit_entry_app_to_route_node_and_chunk() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+
+        let chunk_payload = r##"const o=JSON.parse(`[{"benchmarkName":"Bench 1","rankCalculation":"vt-energy","abbreviation":"B1","color":"#02A2DA","difficulties":[{"difficultyName":"Main","kovaaksBenchmarkId":101}]},{"benchmarkName":"Bench 2","rankCalculation":"basic","abbreviation":"B2","color":"#FF0000","difficulties":[{"difficultyName":"Main","kovaaksBenchmarkId":102}]},{"benchmarkName":"Bench 3","rankCalculation":"basic","abbreviation":"B3","color":"#00FF00","difficulties":[{"difficultyName":"Main","kovaaksBenchmarkId":103}]},{"benchmarkName":"Bench 4","rankCalculation":"basic","abbreviation":"B4","color":"#0000FF","difficulties":[{"difficultyName":"Main","kovaaksBenchmarkId":104}]},{"benchmarkName":"Bench 5","rankCalculation":"basic","abbreviation":"B5","color":"#FFFF00","difficulties":[{"difficultyName":"Main","kovaaksBenchmarkId":105}]}]`);export{o as c};"##;
+
+        let html_body = r##"<!doctype html><html><body><script>
+            Promise.all([
+                import("./_app/immutable/entry/start.abc.js"),
+                import("./_app/immutable/entry/app.xyz.js")
+            ]).then(([kit, app]) => {
+                kit.start(app, el, { node_ids: [0, 8] });
+            });
+        </script></body></html>"##;
+
+        let app_body = r#"const n=[()=>import("../nodes/0.zero.js"),()=>import("../nodes/8.bldr.js")];const d={"/benchmark-builder":[8]};"#;
+        let node8_body = r#"import"../chunks/other.js";import{c as b}from"../chunks/benchdata.js";"#;
+        let other_body = "export const x = 1;";
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, ctype, body) = match path {
+                    "/benchmark-builder" => ("200 OK", "text/html", html_body),
+                    "/_app/immutable/entry/app.xyz.js" => ("200 OK", "application/javascript", app_body),
+                    "/_app/immutable/entry/start.abc.js" => ("200 OK", "application/javascript", other_body),
+                    "/_app/immutable/nodes/8.bldr.js" => ("200 OK", "application/javascript", node8_body),
+                    "/_app/immutable/chunks/other.js" => ("200 OK", "application/javascript", other_body),
+                    "/_app/immutable/chunks/benchdata.js" => ("200 OK", "application/javascript", chunk_payload),
+                    _ => ("404 Not Found", "text/plain", "not found"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                if path == "/_app/immutable/chunks/benchdata.js" {
+                    break;
+                }
+            }
+        });
+
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let profiles =
+            evxl_fetch_benchmark_catalog_from_origin(&client, &origin, &cancel).unwrap();
+        let _ = server.join();
+        assert_eq!(profiles.len(), 5);
+        assert_eq!(profiles[0].benchmark_name, "Bench 1");
+        assert!(profiles.iter().all(|p| p.is_evxl_catalog));
+    }
+
+    #[test]
+    #[ignore = "hits live https://evxl.app over the network"]
+    fn live_evxl_catalog_fetch() {
+        let client = build_http_client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let profiles = evxl_fetch_benchmark_catalog(&client, &cancel).unwrap();
+        eprintln!("Fetched {} live KovaaK's benchmarks from evxl.app", profiles.len());
+        assert!(profiles.len() >= 100, "expected 100+ evxl benchmarks, got {}", profiles.len());
+        assert!(profiles.iter().any(|p| p.benchmark_name.contains("Voltaic")));
     }
 }
