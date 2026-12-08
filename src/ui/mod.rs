@@ -1281,12 +1281,24 @@ impl KovaaksApp {
         }
     }
 
+    fn set_status_info(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        log::info!("{s}");
+        self.status_text = s;
+    }
+
+    fn set_status_warn(&mut self, msg: impl Into<String>) {
+        let s = msg.into();
+        log::warn!("{s}");
+        self.status_text = s;
+    }
+
     fn jump_to_next_easy_win(&mut self) {
         let ordered = self
             .benchmark_opportunities
             .ordered_difficulty_indices(BenchmarkSortMode::EasyWins);
         if ordered.is_empty() {
-            self.status_text = "No benchmarks available to evaluate for Easy Wins.".to_string();
+            self.set_status_info("No benchmarks available to evaluate for Easy Wins.");
             return;
         }
         let mut candidates: Vec<usize> = ordered
@@ -1326,13 +1338,13 @@ impl KovaaksApp {
         } else {
             " (syncing thresholds...)".to_string()
         };
-        self.status_text = format!(
+        self.set_status_info(format!(
             "Easy Win #{}: {} {} — {}{sync_note}",
             next_pos + 1,
             opp.benchmark_name,
             opp.difficulty_name,
             opp.summary_badge
-        );
+        ));
     }
 
     fn jump_to_benchmark(&mut self, benchmark_name: &str, difficulty_name: &str) {
@@ -2615,6 +2627,9 @@ impl KovaaksApp {
                                 rep.results.first().map(|r| r.webapp_username.clone());
                             self.global_twin_report = Some(rep);
                         } else {
+                            if let Some(ref err) = error {
+                                log::warn!("Global Aimer Twin scan failed: {err}");
+                            }
                             self.global_twin_status.error = error;
                         }
                     }
@@ -2649,27 +2664,27 @@ impl KovaaksApp {
                     if let Some(def) = definition {
                         self.benchmark_definitions.insert(benchmark_id, def);
                         self.benchmark_sync_error = None;
-                        self.status_text = format!("Synced benchmark #{benchmark_id}");
+                        self.set_status_info(format!("Synced benchmark #{benchmark_id}"));
                         needs_rebuild = true;
                         self.request_active_benchmark_rank_history();
                     } else if let Some(err) = error {
                         self.benchmark_sync_error = Some(err.clone());
-                        self.status_text = format!("Benchmark #{benchmark_id} sync error: {err}");
+                        self.set_status_warn(format!("Benchmark #{benchmark_id} sync error: {err}"));
                     }
                 }
                 WorkerEvent::BenchmarkCatalogLoaded { catalog } => {
                     self.benchmark_catalog_loading = false;
                     match catalog {
                         Ok(list) => {
-                            self.status_text = format!(
+                            self.set_status_info(format!(
                                 "Loaded {} benchmarks from KovaaK's catalog",
                                 list.len()
-                            );
+                            ));
                             self.benchmark_catalog = Some(list);
                             self.recompute_benchmark_opportunities();
                         }
                         Err(err) => {
-                            self.status_text = format!("Benchmark catalog fetch failed: {err}");
+                            self.set_status_warn(format!("Benchmark catalog fetch failed: {err}"));
                         }
                     }
                 }
@@ -2695,13 +2710,13 @@ impl KovaaksApp {
                             }
                             needs_rebuild = true;
                             self.recompute_active_benchmark();
-                            self.status_text = format!(
+                            self.set_status_info(format!(
                                 "Loaded {evxl_count} benchmarks live from evxl.app ({} total available)",
                                 self.benchmark_profiles.len()
-                            );
+                            ));
                         }
                         Err(err) => {
-                            self.status_text = format!("evxl.app catalog load failed: {err}");
+                            self.set_status_warn(format!("evxl.app catalog load failed: {err}"));
                         }
                     }
                 }
@@ -2714,9 +2729,9 @@ impl KovaaksApp {
                     if fetched > 0 {
                         needs_rebuild = true;
                     }
-                    self.status_text = format!(
+                    self.set_status_info(format!(
                         "Top-100 sensitivity ready: {fetched} fetched, {skipped} cached ({total} scenarios)"
-                    );
+                    ));
                 }
                 WorkerEvent::BenchmarkRankHistoryLoaded { benchmark_id, runs } => {
                     if self.benchmark_rank_history_bid == Some(benchmark_id) {
@@ -2739,7 +2754,8 @@ impl KovaaksApp {
                             self.selected_top_meta = Some(m);
                             self.selected_top_meta_error = None;
                             self.pending_top_meta_auto_fetch = None;
-                        } else if error.is_some() {
+                        } else if let Some(ref err) = error {
+                            log::warn!("Top-100 sensitivity fetch failed for lid {lid}: {err}");
                             self.selected_top_meta_error = error;
                             self.pending_top_meta_auto_fetch = None;
                         } else if self.allow_auto_network
@@ -7128,10 +7144,10 @@ impl KovaaksApp {
                                 {
                                     let count = actions.sync_benchmark_ids.len();
                                     self.sync_specific_benchmark_ids(actions.sync_benchmark_ids);
-                                    self.status_text = format!(
+                                    self.set_status_info(format!(
                                         "Syncing {count} benchmark{} from KovaaK's API...",
                                         if count == 1 { "" } else { "s" }
-                                    );
+                                    ));
                                 }
                                 if actions.sync_active_difficulty {
                                     self.sync_benchmark_difficulties(false);
@@ -7209,9 +7225,9 @@ impl KovaaksApp {
                                                 if let Some(name) = last_name {
                                                     self.jump_to_benchmark(&name, "");
                                                     self.sync_benchmark_difficulties(false);
-                                                    self.status_text = format!(
+                                                    self.set_status_info(format!(
                                                         "Imported benchmark '{name}' and syncing thresholds..."
-                                                    );
+                                                    ));
                                                 }
                                             }
                                         }
@@ -7232,8 +7248,9 @@ impl KovaaksApp {
                                 if actions.fetch_evxl_catalog && !self.evxl_catalog_loading {
                                     self.evxl_catalog_auto_attempted = true;
                                     self.evxl_catalog_loading = true;
-                                    self.status_text =
-                                        "Loading KovaaK's benchmarks live from evxl.app...".to_string();
+                                    self.set_status_info(
+                                        "Loading KovaaK's benchmarks live from evxl.app...",
+                                    );
                                     spawn_fetch_evxl_catalog(
                                         self.data_dir.clone(),
                                         Arc::clone(&self.shutdown),
@@ -7252,10 +7269,10 @@ impl KovaaksApp {
                                         .collect();
                                     if !lids.is_empty() {
                                         self.benchmark_sens_prefetch_in_progress = true;
-                                        self.status_text = format!(
+                                        self.set_status_info(format!(
                                             "Prefetching Top-100 sensitivity for {} benchmark scenarios...",
                                             lids.len()
-                                        );
+                                        ));
                                         spawn_prefetch_benchmark_top_meta(
                                             self.db.clone(),
                                             lids,
@@ -7295,9 +7312,9 @@ impl KovaaksApp {
                                             self.benchmarks_ui_state.import_open = false;
                                             self.jump_to_benchmark(&name, "");
                                             self.sync_benchmark_difficulties(false);
-                                            self.status_text = format!(
+                                            self.set_status_info(format!(
                                                 "Added grouped pack '{name}' and syncing..."
-                                            );
+                                            ));
                                         }
                                         Err(err) => {
                                             self.benchmarks_ui_state.import_error =
@@ -7316,9 +7333,9 @@ impl KovaaksApp {
                                             self.benchmarks_ui_state.import_open = false;
                                             self.jump_to_benchmark(&name, "");
                                             self.sync_benchmark_difficulties(false);
-                                            self.status_text = format!(
+                                            self.set_status_info(format!(
                                                 "Added '{name}' from KovaaK's catalog and syncing..."
-                                            );
+                                            ));
                                         }
                                         Err(err) => {
                                             self.benchmarks_ui_state.import_error =
@@ -7334,8 +7351,9 @@ impl KovaaksApp {
                                         self.benchmarks_ui_state.selected_difficulty_idx = 0;
                                         self.recompute_active_benchmark();
                                         self.recompute_benchmark_opportunities();
-                                        self.status_text =
-                                            format!("Removed custom benchmark '{del_name}'");
+                                        self.set_status_info(format!(
+                                            "Removed custom benchmark '{del_name}'"
+                                        ));
                                     }
                                 }
                             }

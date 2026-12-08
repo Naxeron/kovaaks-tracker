@@ -2336,10 +2336,36 @@ pub fn kovaaks_fetch_benchmark_definition(
     parse_benchmark_progress_bytes(benchmark_id, &bytes, now, clean_sid).map_err(ApiError::Parse)
 }
 
-#[derive(serde::Deserialize)]
-struct RawBenchmarkListResponse {
-    #[serde(default)]
-    benchmarks: Vec<KovaaksCatalogBenchmark>,
+/// Parse `/webapp-backend/benchmarks/benchmark-list` JSON bytes, tolerating explicit `null`
+/// fields (e.g. `"description": null`, `"author": null`, `"scenarios": null`) and skipping any
+/// malformed individual entries instead of aborting the whole catalog.
+pub fn parse_kovaaks_catalog_bytes(bytes: &[u8]) -> Result<Vec<KovaaksCatalogBenchmark>, String> {
+    let root: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid benchmark catalog JSON: {e}"))?;
+    let raw_list = if let Some(arr) = root.get("benchmarks").and_then(Value::as_array) {
+        arr.as_slice()
+    } else if let Some(arr) = root.as_array() {
+        arr.as_slice()
+    } else {
+        return Err("Benchmark catalog JSON missing 'benchmarks' array".to_string());
+    };
+
+    let mut items = Vec::with_capacity(raw_list.len());
+    let mut skipped = 0usize;
+    for raw in raw_list {
+        match serde_json::from_value::<KovaaksCatalogBenchmark>(raw.clone()) {
+            Ok(b) if b.id > 0 && !b.name.trim().is_empty() => items.push(b),
+            Ok(_) => {}
+            Err(_) => {
+                skipped += 1;
+            }
+        }
+    }
+    if skipped > 0 {
+        log::debug!("Skipped {skipped} malformed benchmark catalog entries");
+    }
+    items.sort_by(|a, b| b.play_count.cmp(&a.play_count).then_with(|| a.name.cmp(&b.name)));
+    Ok(items)
 }
 
 /// Fetch the public catalog of KovaaK's benchmarks (`/webapp-backend/benchmarks/benchmark-list`).
@@ -2362,15 +2388,7 @@ pub fn kovaaks_fetch_benchmark_catalog(
     let bytes = resp
         .bytes()
         .map_err(|e| ApiError::Transport(format!("Failed reading benchmark catalog: {e}")))?;
-    let parsed: RawBenchmarkListResponse = serde_json::from_slice(&bytes)
-        .map_err(|e| ApiError::Parse(format!("Invalid benchmark catalog JSON: {e}")))?;
-    let mut items: Vec<KovaaksCatalogBenchmark> = parsed
-        .benchmarks
-        .into_iter()
-        .filter(|b| b.id > 0 && !b.name.trim().is_empty())
-        .collect();
-    items.sort_by(|a, b| b.play_count.cmp(&a.play_count).then_with(|| a.name.cmp(&b.name)));
-    Ok(items)
+    parse_kovaaks_catalog_bytes(&bytes).map_err(ApiError::Parse)
 }
 
 /// Live-load all public KovaaK's `ProfileBenchmark` definitions (~151 visible benchmarks) from
@@ -2771,6 +2789,51 @@ mod tests {
         assert_eq!(profiles.len(), 5);
         assert_eq!(profiles[0].benchmark_name, "Bench 1");
         assert!(profiles.iter().all(|p| p.is_evxl_catalog));
+    }
+
+    #[test]
+    fn parses_kovaaks_catalog_bytes_with_null_fields_and_scenarios() {
+        let raw = br#"{
+            "benchmarks": [
+                {
+                    "id": 460,
+                    "name": "VT S5 Advanced",
+                    "description": null,
+                    "author": null,
+                    "playCount": null,
+                    "algorithm": null,
+                    "scenarios": ["1w4ts reload", null, "Smoothbot Voltaic"]
+                },
+                {
+                    "id": 459,
+                    "name": "VT S5 Novice",
+                    "description": "Novice pack",
+                    "author": "Voltaic",
+                    "playCount": 120000,
+                    "algorithm": "vt-energy",
+                    "scenarios": null
+                }
+            ]
+        }"#;
+        let parsed = parse_kovaaks_catalog_bytes(raw).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, 459);
+        assert!(parsed[0].scenarios.is_empty());
+        assert_eq!(parsed[1].id, 460);
+        assert_eq!(parsed[1].description, "");
+        assert_eq!(parsed[1].author, "");
+        assert_eq!(parsed[1].play_count, 0);
+        assert_eq!(parsed[1].scenarios, vec!["1w4ts reload", "Smoothbot Voltaic"]);
+    }
+
+    #[test]
+    #[ignore = "hits live https://kovaaks.com benchmark-list over the network"]
+    fn live_kovaaks_catalog_fetch() {
+        let client = build_http_client().unwrap();
+        let cancel = AtomicBool::new(false);
+        let items = kovaaks_fetch_benchmark_catalog(&client, &cancel).unwrap();
+        eprintln!("Fetched {} live KovaaK's catalog benchmarks", items.len());
+        assert!(items.len() >= 100, "expected 100+ catalog benchmarks, got {}", items.len());
     }
 
     #[test]

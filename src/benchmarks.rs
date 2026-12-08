@@ -206,21 +206,53 @@ fn default_subcat_color() -> String {
     "#606078".to_string()
 }
 
+fn de_null_default_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn de_null_default_i64<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or(0))
+}
+
+fn de_null_default_string_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<Vec<Option<String>>>::deserialize(deserializer)?;
+    Ok(opt
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .collect())
+}
+
 /// Summary row returned by `https://kovaaks.com/webapp-backend/benchmarks/benchmark-list`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KovaaksCatalogBenchmark {
+    #[serde(default)]
     pub id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default_string")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default_string")]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default_string")]
     pub author: String,
-    #[serde(rename = "playCount", default)]
+    #[serde(
+        rename = "playCount",
+        default,
+        deserialize_with = "de_null_default_i64"
+    )]
     pub play_count: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default_string")]
     pub algorithm: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default_string_vec")]
     pub scenarios: Vec<String>,
 }
 
