@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::benchmarks::BenchmarkTaxonomy;
 use crate::constants::ALL_COLUMNS;
 use crate::db::{ScenarioRecord, ScoreEventRecord, ScoreRecord};
 use crate::formula_expr::CompiledFormula;
@@ -215,13 +216,53 @@ pub fn build_table_rows_with_extras(
     rules: Option<Arc<PotentialRules>>,
     user_played_lids: &HashSet<String>,
 ) -> (Vec<TableRow>, GlobalStats) {
+    build_table_rows_with_taxonomy(
+        scenarios,
+        scores,
+        local_stats,
+        zombies,
+        hidden,
+        show_hidden,
+        global_points_sum,
+        profile,
+        formula,
+        rules,
+        None,
+        user_played_lids,
+    )
+}
+
+/// Build display rows and global stats with optional [`BenchmarkTaxonomy`] injected into `PotentialModel`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_rows_with_taxonomy(
+    scenarios: &[ScenarioRecord],
+    scores: &HashMap<String, ScoreRecord>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    zombies: &HashSet<String>,
+    hidden: &HashSet<String>,
+    show_hidden: bool,
+    global_points_sum: i64,
+    profile: &PotentialProfile,
+    formula: Option<Arc<CompiledFormula>>,
+    rules: Option<Arc<PotentialRules>>,
+    taxonomy: Option<Arc<BenchmarkTaxonomy>>,
+    user_played_lids: &HashSet<String>,
+) -> (Vec<TableRow>, GlobalStats) {
     let mut stats = GlobalStats {
         points: global_points_sum,
         ..Default::default()
     };
 
-    // Pass 1: fit the self-calibrating Potential v2 model & compute global average percentile.
-    let model = PotentialModel::fit_with_extras(scenarios, scores, profile.clone(), formula, rules);
+    // Pass 1: fit the self-calibrating Potential v3 model & compute global average percentile.
+    let model = PotentialModel::fit_with_context(
+        scenarios,
+        scores,
+        profile.clone(),
+        formula,
+        rules,
+        taxonomy,
+        Some(local_stats),
+    );
     stats.fitted_curve = model.curve.clone();
 
     let mut total_pct = 0.0f64;

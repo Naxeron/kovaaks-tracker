@@ -23,7 +23,8 @@ use serde_json::{Map, Value, json};
 
 use crate::constants::{API_FETCH_WORKERS, GITHUB_DATA_TAG, MAX_HISTORY_POINTS};
 use crate::http::{
-    ApiError, api_request_with_retry, build_http_client, get_accurate_entry_count_from_url,
+    ApiError, CompactTopMeta, api_request_with_retry, build_http_client,
+    get_accurate_entry_count_and_meta_from_url, get_accurate_entry_count_from_url,
     json_value_to_display_string,
 };
 
@@ -38,6 +39,10 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const GH_TIMEOUT: Duration = Duration::from_secs(180);
 pub const SHARD_BATCH_SIZE: usize = 200;
 pub const SHARD_PROGRESS_INTERVAL: usize = 500;
+/// Minimum raw `/scenario/popular` `counts.entries` to request `max=100` (extracting compact
+/// Top-100 `cm/360` quantiles + score anchors) instead of `max=1`. Set to `500` (half of the
+/// default `1000` tracker floor) so even occasionally under-counted popular scenarios get coverage.
+pub const TOP_META_MIN_RAW_ENTRIES: i64 = 500;
 
 const POPULAR_URL: &str = "https://kovaaks.com/webapp-backend/scenario/popular";
 const GLOBAL_COUNT_URL: &str = "https://kovaaks.com/webapp-backend/leaderboard/scores/global";
@@ -175,6 +180,42 @@ pub fn apply_accurate_count(
             scenario_counts.insert("entries".to_string(), Value::from(count));
         }
     }
+}
+
+/// Attach compact Top-100 telemetry (`topMeta`) to a scenario JSON object, falling back to any
+/// previously published `topMeta` if the current fetch did not return fresh telemetry.
+pub fn apply_top_meta(
+    item: &mut Value,
+    top_meta: Option<&CompactTopMeta>,
+    existing_scenarios: Option<&BTreeMap<String, Value>>,
+) {
+    let lid = truthy_leaderboard_id(item);
+    let Some(obj) = item.as_object_mut() else {
+        return;
+    };
+    if let Some(meta) = top_meta
+        && meta.is_useful()
+        && let Ok(val) = serde_json::to_value(meta)
+    {
+        obj.insert("topMeta".to_string(), val);
+        return;
+    }
+    if !obj.contains_key("topMeta")
+        && let (Some(existing), Some(lid)) = (existing_scenarios, lid)
+        && let Some(old_meta) = existing.get(&lid).and_then(|old| old.get("topMeta"))
+        && old_meta.is_object()
+    {
+        obj.insert("topMeta".to_string(), old_meta.clone());
+    }
+}
+
+fn raw_popular_entries(item: &Value) -> i64 {
+    safe_i64(
+        item.get("counts")
+            .and_then(|c| c.as_object())
+            .and_then(|c| c.get("entries")),
+        0,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -369,11 +410,13 @@ impl HistoryDataset {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShardPayload {
     pub shard_index: usize,
     pub shard_count: usize,
     pub counts: BTreeMap<String, Option<i64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub top_meta: BTreeMap<String, CompactTopMeta>,
 }
 
 /// Parse an ISO-8601 timestamp string into a UTC naive datetime (matching Python's `fromisoformat`).
@@ -709,6 +752,15 @@ pub fn validate_dataset(name: &str, content: &[u8]) -> Result<Value, PublishErro
 pub trait KovaaKsSource: Sync {
     fn fetch_popular_page(&self, page: usize) -> Result<Value, PublishError>;
     fn fetch_accurate_count(&self, leaderboard_id: &str) -> Result<Option<i64>, PublishError>;
+
+    /// Fetch accurate entry count and optional compact Top-100 metadata in one request.
+    fn fetch_accurate_count_and_meta(
+        &self,
+        leaderboard_id: &str,
+        _fetch_top_meta: bool,
+    ) -> Result<(Option<i64>, Option<CompactTopMeta>), PublishError> {
+        Ok((self.fetch_accurate_count(leaderboard_id)?, None))
+    }
 }
 
 pub struct LiveKovaaKsSource {
@@ -756,6 +808,21 @@ impl KovaaKsSource for LiveKovaaKsSource {
             &self.client,
             &self.global_count_url,
             leaderboard_id,
+            &self.cancel,
+        )
+        .map_err(PublishError::from)
+    }
+
+    fn fetch_accurate_count_and_meta(
+        &self,
+        leaderboard_id: &str,
+        fetch_top_meta: bool,
+    ) -> Result<(Option<i64>, Option<CompactTopMeta>), PublishError> {
+        get_accurate_entry_count_and_meta_from_url(
+            &self.client,
+            &self.global_count_url,
+            leaderboard_id,
+            fetch_top_meta,
             &self.cancel,
         )
         .map_err(PublishError::from)
@@ -848,7 +915,7 @@ pub fn count_scenarios_shard(
         )));
     }
 
-    let mut shard_lids = Vec::new();
+    let mut shard_items: Vec<(String, bool)> = Vec::new();
     let mut seen = BTreeSet::new();
     for (idx, item) in scenarios.iter().enumerate() {
         if idx % shard_count != shard_index {
@@ -857,13 +924,15 @@ pub fn count_scenarios_shard(
         if let Some(lid) = truthy_leaderboard_id(item)
             && seen.insert(lid.clone())
         {
-            shard_lids.push(lid);
+            let want_meta = raw_popular_entries(item) >= TOP_META_MIN_RAW_ENTRIES;
+            shard_items.push((lid, want_meta));
         }
     }
 
-    let total = shard_lids.len();
+    let total = shard_items.len();
+    let meta_targets = shard_items.iter().filter(|(_, w)| *w).count();
     log::info!(
-        "Shard {shard_index}/{shard_count}: fetching accurate entry counts for {total} scenarios"
+        "Shard {shard_index}/{shard_count}: fetching accurate entry counts for {total} scenarios ({meta_targets} with Top-100 meta)"
     );
 
     if total == 0 {
@@ -871,15 +940,17 @@ pub fn count_scenarios_shard(
             shard_index,
             shard_count,
             counts: BTreeMap::new(),
+            top_meta: BTreeMap::new(),
         });
     }
 
     let counts = Mutex::new(BTreeMap::new());
+    let top_meta = Mutex::new(BTreeMap::new());
     let completed = AtomicUsize::new(0);
     let first_err: Mutex<Option<PublishError>> = Mutex::new(None);
     let start_time = Instant::now();
 
-    for batch in shard_lids.chunks(SHARD_BATCH_SIZE) {
+    for batch in shard_items.chunks(SHARD_BATCH_SIZE) {
         let next_idx = AtomicUsize::new(0);
         let worker_count = API_FETCH_WORKERS.min(batch.len()).max(1);
 
@@ -894,13 +965,21 @@ pub fn count_scenarios_shard(
                         if i >= batch.len() {
                             break;
                         }
-                        let lid = &batch[i];
-                        match source.fetch_accurate_count(lid) {
-                            Ok(count) => {
+                        let (lid, want_meta) = &batch[i];
+                        match source.fetch_accurate_count_and_meta(lid, *want_meta) {
+                            Ok((count, meta)) => {
                                 counts
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .insert(lid.clone(), count);
+                                if let Some(m) = meta
+                                    && m.is_useful()
+                                {
+                                    top_meta
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(lid.clone(), m);
+                                }
                                 let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
                                 if done.is_multiple_of(SHARD_PROGRESS_INTERVAL) || done == total {
                                     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
@@ -937,6 +1016,7 @@ pub fn count_scenarios_shard(
         shard_index,
         shard_count,
         counts: counts.into_inner().unwrap_or_else(|e| e.into_inner()),
+        top_meta: top_meta.into_inner().unwrap_or_else(|e| e.into_inner()),
     })
 }
 
@@ -966,12 +1046,24 @@ pub fn load_shard_counts(
     shards_dir: &Path,
     shard_count: usize,
 ) -> Result<BTreeMap<String, Option<i64>>, PublishError> {
+    let (counts, _) = load_shard_payloads(shards_dir, shard_count)?;
+    Ok(counts)
+}
+
+/// Load and validate all shard files, returning `(counts, optional_top_meta)`.
+///
+/// Backward-compatible with legacy shard files that omit the `top_meta` map.
+pub fn load_shard_payloads(
+    shards_dir: &Path,
+    shard_count: usize,
+) -> Result<(BTreeMap<String, Option<i64>>, BTreeMap<String, CompactTopMeta>), PublishError> {
     if shard_count < 1 {
         return Err(PublishError::InvalidArg(
             "shard_count must be at least 1".to_string(),
         ));
     }
     let mut combined = BTreeMap::new();
+    let mut combined_meta = BTreeMap::new();
     for shard_index in 0..shard_count {
         let shard_path = shards_dir.join(format!("shard-{shard_index}.json.gz"));
         if !shard_path.exists() {
@@ -1031,8 +1123,17 @@ pub fn load_shard_counts(
             };
             combined.insert(key.clone(), parsed_val);
         }
+        if let Some(meta_obj) = obj.get("top_meta").and_then(|v| v.as_object()) {
+            for (key, value) in meta_obj {
+                if let Ok(meta) = serde_json::from_value::<CompactTopMeta>(value.clone())
+                    && meta.is_useful()
+                {
+                    combined_meta.insert(key.clone(), meta);
+                }
+            }
+        }
     }
-    Ok(combined)
+    Ok((combined, combined_meta))
 }
 
 /// Apply sharded accurate counts onto discovered scenarios and update release datasets.
@@ -1051,7 +1152,7 @@ pub fn merge_sharded_datasets(
     let history_data = load_history(&history_path)?;
 
     let discovered = load_discovered_scenarios(discovered_path)?;
-    let shard_counts = load_shard_counts(shards_dir, shard_count)?;
+    let (shard_counts, shard_top_meta) = load_shard_payloads(shards_dir, shard_count)?;
 
     let missing_lids: Vec<String> = discovered
         .iter()
@@ -1073,6 +1174,7 @@ pub fn merge_sharded_datasets(
         };
         let count = shard_counts.get(&lid).copied().flatten();
         apply_accurate_count(&mut item, count, Some(&existing_scenarios));
+        apply_top_meta(&mut item, shard_top_meta.get(&lid), Some(&existing_scenarios));
         updated_scenarios.push(item);
     }
 
@@ -1147,8 +1249,16 @@ pub fn fetch_all_scenarios(
             .unwrap_or(0);
         let should_stop = max_on_page < entries_limit;
 
-        let lids: Vec<Option<String>> = items.iter().map(truthy_leaderboard_id).collect();
-        let results: Vec<Mutex<Option<Option<i64>>>> =
+        let lids: Vec<(Option<String>, bool)> = items
+            .iter()
+            .map(|it| {
+                (
+                    truthy_leaderboard_id(it),
+                    raw_popular_entries(it) >= TOP_META_MIN_RAW_ENTRIES,
+                )
+            })
+            .collect();
+        let results: Vec<Mutex<Option<(Option<i64>, Option<CompactTopMeta>)>>> =
             (0..items.len()).map(|_| Mutex::new(None)).collect();
         let first_err: Mutex<Option<PublishError>> = Mutex::new(None);
         let next_idx = AtomicUsize::new(0);
@@ -1165,10 +1275,11 @@ pub fn fetch_all_scenarios(
                         if i >= lids.len() {
                             break;
                         }
-                        let lid_str = lids[i].as_deref().unwrap_or("");
-                        match source.fetch_accurate_count(lid_str) {
-                            Ok(count) => {
-                                *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(count);
+                        let lid_str = lids[i].0.as_deref().unwrap_or("");
+                        let want_meta = lids[i].1;
+                        match source.fetch_accurate_count_and_meta(lid_str, want_meta) {
+                            Ok(pair) => {
+                                *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
                             }
                             Err(err) => {
                                 let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
@@ -1188,8 +1299,12 @@ pub fn fetch_all_scenarios(
         }
 
         for (item, slot) in items.iter_mut().zip(results) {
-            let count = slot.into_inner().unwrap_or_else(|e| e.into_inner()).flatten();
+            let (count, meta) = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or((None, None));
             apply_accurate_count(item, count, existing_scenarios);
+            apply_top_meta(item, meta.as_ref(), existing_scenarios);
         }
 
         all_data.extend(items);

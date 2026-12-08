@@ -1,0 +1,2305 @@
+//! Native Benchmarks dashboard & Top-100 Sensitivity boxplot painter.
+//!
+//! Renders four sub-views inside the main central panel using `egui::Painter` with zero
+//! extra crate dependencies:
+//! - `Sheet`: `evxl.app`-style category/subcategory benchmark table with colored rank bars,
+//!   inline What-If score editing, friend comparison, and Benchmark Potential badges.
+//! - `Benchmark Potential`: priority grind queue combining marginal Energy / Rank-Up / Complete
+//!   impact with empirical hit probability and Potential v3 practice signals.
+//! - `Rank History`: instant live progression chart replayed from local SQLite `run_history`
+//!   (no manual stats-folder upload required), with optional `cm/360` & date filtering.
+//! - `Radar & Breakdown`: native spider chart (with optional friend overlay) and weakest-first
+//!   subcategory bottleneck bars.
+
+use std::collections::HashMap;
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Shape, Stroke, Vec2,
+};
+
+use crate::benchmarks::{
+    BenchmarkRankHistory, EvaluatedBenchmark, KovaaksCatalogBenchmark, ProfileBenchmark,
+    RankHistoryFilter, SensitivityDistribution, group_kovaaks_catalog_benchmarks, parse_hex_rgb,
+};
+use crate::scoring::format_with_commas;
+use crate::ui::theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchmarkSubTab {
+    #[default]
+    Sheet,
+    Potential,
+    History,
+    Radar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RadarGrouping {
+    #[default]
+    Subcategories,
+    Categories,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImportModalTab {
+    #[default]
+    EvxlJson,
+    KovaaksCatalog,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchmarksViewState {
+    pub sub_tab: BenchmarkSubTab,
+    pub selected_benchmark_idx: usize,
+    pub selected_difficulty_idx: usize,
+    pub benchmark_search: String,
+    pub compare_friend: Option<String>,
+    pub what_if_overrides: HashMap<String, f64>,
+    pub editing_scenario: Option<String>,
+    pub edit_buf: String,
+    pub radar_grouping: RadarGrouping,
+    pub history_min_cm: String,
+    pub history_max_cm: String,
+    pub history_start_date: String,
+    pub history_end_date: String,
+    pub import_open: bool,
+    pub import_tab: ImportModalTab,
+    pub import_json_buf: String,
+    pub import_error: Option<String>,
+    pub catalog_search: String,
+    pub catalog_grouped: bool,
+}
+
+impl Default for BenchmarksViewState {
+    fn default() -> Self {
+        Self {
+            sub_tab: BenchmarkSubTab::default(),
+            selected_benchmark_idx: 0,
+            selected_difficulty_idx: 0,
+            benchmark_search: String::new(),
+            compare_friend: None,
+            what_if_overrides: HashMap::new(),
+            editing_scenario: None,
+            edit_buf: String::new(),
+            radar_grouping: RadarGrouping::default(),
+            history_min_cm: String::new(),
+            history_max_cm: String::new(),
+            history_start_date: String::new(),
+            history_end_date: String::new(),
+            import_open: false,
+            import_tab: ImportModalTab::default(),
+            import_json_buf: String::new(),
+            import_error: None,
+            catalog_search: String::new(),
+            catalog_grouped: true,
+        }
+    }
+}
+
+impl BenchmarksViewState {
+    pub fn history_filter(&self) -> RankHistoryFilter {
+        RankHistoryFilter {
+            min_cm360: self
+                .history_min_cm
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0),
+            max_cm360: self
+                .history_max_cm
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0),
+            start_date: (!self.history_start_date.trim().is_empty())
+                .then(|| self.history_start_date.trim().to_string()),
+            end_date: (!self.history_end_date.trim().is_empty())
+                .then(|| self.history_end_date.trim().to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct BenchmarksActions {
+    pub selection_changed: bool,
+    pub sync_active_difficulty: bool,
+    pub sync_all_difficulties: bool,
+    pub play_scenario: Option<String>,
+    pub launch_playlist: Option<String>,
+    pub inspect_scenario: Option<String>,
+    pub copy_scores: bool,
+    pub open_evxl_url: bool,
+    pub open_spreadsheet_url: Option<String>,
+    pub toggle_benchmark_autoplay: bool,
+    pub import_evxl_json: Option<String>,
+    pub fetch_catalog: bool,
+    pub fetch_evxl_catalog: bool,
+    pub prefetch_top_meta: bool,
+    pub add_catalog_benchmark: Option<KovaaksCatalogBenchmark>,
+    pub add_grouped_profile: Option<ProfileBenchmark>,
+    pub delete_custom_benchmark: Option<String>,
+    pub set_benchmark_boost: Option<f64>,
+}
+
+pub fn hex_to_color32(hex: &str, fallback: Color32) -> Color32 {
+    parse_hex_rgb(hex)
+        .map(|(r, g, b)| Color32::from_rgb(r, g, b))
+        .unwrap_or(fallback)
+}
+
+/// Ensure saturated/dark rank hex colors (e.g. Nova `#7900FF`) maintain crisp text contrast on dark UI cards.
+fn readable_on_dark(c: Color32) -> Color32 {
+    let luma = 0.2126 * (c.r() as f32 / 255.0)
+        + 0.7152 * (c.g() as f32 / 255.0)
+        + 0.0722 * (c.b() as f32 / 255.0);
+    if luma >= 0.34 {
+        return c;
+    }
+    let lift = ((0.38 - luma) * 1.45).clamp(0.18, 0.55);
+    let mix = |ch: u8| -> u8 {
+        ((ch as f32) + (255.0 - ch as f32) * lift)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+}
+
+fn card_frame() -> Frame {
+    Frame::new()
+        .fill(theme::INPUT_BG)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 8))
+}
+
+fn fmt_score(val: f64) -> String {
+    if !val.is_finite() || val <= 0.0 {
+        "—".to_string()
+    } else if val >= 1000.0 && (val - val.round()).abs() < 0.05 {
+        format_with_commas(val.round() as i64)
+    } else if (val - val.round()).abs() < 0.005 {
+        format!("{:.0}", val)
+    } else {
+        format!("{:.1}", val)
+    }
+}
+
+fn fmt_threshold(val: f64) -> String {
+    if !val.is_finite() {
+        "—".to_string()
+    } else if (val - val.round()).abs() < 0.005 {
+        if val >= 10_000.0 {
+            format!("{:.1}k", val / 1000.0)
+        } else {
+            format!("{:.0}", val)
+        }
+    } else {
+        format!("{:.1}", val)
+    }
+}
+
+/// Paint a crisp, compact Top-100 Sensitivity (`cm/360`) box-and-whisker + histogram widget
+/// (shared by the Potential Inspector and Benchmark views).
+pub fn paint_sensitivity_boxplot(
+    ui: &mut egui::Ui,
+    dist: &SensitivityDistribution,
+    user_cm360: Option<f64>,
+) {
+    if dist.sample_count == 0 {
+        ui.label(
+            RichText::new("No cm/360 samples found in top-100 leaderboard attributes.")
+                .color(theme::TEXT_MUTED)
+                .size(10.8),
+        );
+        return;
+    }
+
+    let w = ui.available_width().max(160.0);
+    let h = 64.0_f32;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let painter = ui.painter();
+
+    painter.rect_filled(rect, CornerRadius::same(4), theme::INPUT_BG);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, theme::BORDER_COLOR),
+        egui::StrokeKind::Inside,
+    );
+
+    let pad_x = 10.0_f32;
+    let plot_left = rect.left() + pad_x;
+    let plot_right = rect.right() - pad_x;
+    let plot_w = (plot_right - plot_left).max(20.0);
+
+    // Extend axis slightly if user's own cm/360 falls outside top-100 range.
+    let mut lo = dist.min;
+    let mut hi = dist.max;
+    if let Some(ucm) = user_cm360.filter(|v| v.is_finite() && *v > 0.0) {
+        lo = lo.min(ucm);
+        hi = hi.max(ucm);
+    }
+    let span = (hi - lo).max(1.0);
+    let map_x = |v: f64| -> f32 {
+        let t = ((v - lo) / span).clamp(0.0, 1.0) as f32;
+        plot_left + t * plot_w
+    };
+
+    // Subtle 12-bin histogram backdrop over `[dist.min, dist.max]`.
+    let max_bin = dist.hist_counts.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let hist_top = rect.top() + 7.0;
+    let hist_bot = rect.bottom() - 22.0;
+    let hist_h = (hist_bot - hist_top).max(12.0);
+    let bins = dist.hist_counts.len().max(1);
+    let bin_span = (dist.max - dist.min).max(1e-6) / bins as f64;
+    for (i, &cnt) in dist.hist_counts.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        let bx0 = map_x(dist.min + i as f64 * bin_span);
+        let bx1 = map_x(dist.min + (i + 1) as f64 * bin_span).max(bx0 + 2.0);
+        let bh = (cnt as f32 / max_bin) * hist_h * 0.85;
+        let brect = Rect::from_min_max(Pos2::new(bx0 + 0.5, hist_bot - bh), Pos2::new(bx1 - 0.5, hist_bot));
+        painter.rect_filled(
+            brect,
+            CornerRadius::same(1),
+            Color32::from_rgba_unmultiplied(96, 165, 250, 48),
+        );
+    }
+
+    // Box-and-whisker centered cleanly inside the upper plot zone (clear of bottom axis labels).
+    let cy = hist_top + hist_h * 0.52;
+    let x_min = map_x(dist.min);
+    let x_q1 = map_x(dist.q1);
+    let x_med = map_x(dist.median);
+    let x_q3 = map_x(dist.q3);
+    let x_max = map_x(dist.max);
+
+    let whisker_stroke = Stroke::new(1.5_f32, theme::TEXT_SECONDARY);
+    painter.line_segment([Pos2::new(x_min, cy), Pos2::new(x_q1, cy)], whisker_stroke);
+    painter.line_segment([Pos2::new(x_q3, cy), Pos2::new(x_max, cy)], whisker_stroke);
+    painter.line_segment(
+        [Pos2::new(x_min, cy - 4.5), Pos2::new(x_min, cy + 4.5)],
+        whisker_stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(x_max, cy - 4.5), Pos2::new(x_max, cy + 4.5)],
+        whisker_stroke,
+    );
+
+    // IQR box
+    let box_rect = Rect::from_min_max(
+        Pos2::new(x_q1, cy - 6.0),
+        Pos2::new(x_q3.max(x_q1 + 2.0), cy + 6.0),
+    );
+    painter.rect_filled(
+        box_rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(96, 165, 250, 95),
+    );
+    painter.rect_stroke(
+        box_rect,
+        CornerRadius::same(2),
+        Stroke::new(1.4_f32, theme::LOG_TEXT),
+        egui::StrokeKind::Inside,
+    );
+
+    // Median line
+    painter.line_segment(
+        [Pos2::new(x_med, cy - 7.0), Pos2::new(x_med, cy + 7.0)],
+        Stroke::new(2.2_f32, theme::AUTOPLAY_GREEN),
+    );
+
+    // User's own cm/360 marker triangle
+    if let Some(ucm) = user_cm360.filter(|v| v.is_finite() && *v > 0.0) {
+        let ux = map_x(ucm);
+        let tip = Pos2::new(ux, hist_top + 1.0);
+        let tri = vec![
+            Pos2::new(ux - 4.5, tip.y),
+            Pos2::new(ux + 4.5, tip.y),
+            Pos2::new(ux, tip.y + 6.5),
+        ];
+        painter.add(Shape::convex_polygon(tri, theme::PRIMARY_RED, Stroke::NONE));
+        painter.line_segment(
+            [Pos2::new(ux, tip.y + 6.0), Pos2::new(ux, hist_bot)],
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(242, 66, 93, 175)),
+        );
+    }
+
+    // Bottom axis labels
+    let font = FontId::proportional(9.5);
+    painter.text(
+        Pos2::new(plot_left, rect.bottom() - 4.0),
+        Align2::LEFT_BOTTOM,
+        format!("{:.0}cm", lo),
+        font.clone(),
+        theme::TEXT_MUTED,
+    );
+    painter.text(
+        Pos2::new(x_med.clamp(plot_left + 32.0, plot_right - 32.0), rect.bottom() - 4.0),
+        Align2::CENTER_BOTTOM,
+        format!("Med {:.1}cm", dist.median),
+        font.clone(),
+        theme::AUTOPLAY_GREEN,
+    );
+    painter.text(
+        Pos2::new(plot_right, rect.bottom() - 4.0),
+        Align2::RIGHT_BOTTOM,
+        format!("{:.0}cm", hi),
+        font,
+        theme::TEXT_MUTED,
+    );
+
+    let mut tip = format!(
+        "Top-100 Sensitivity ({} samples{}):\nMin {:.1} · Q1 {:.1} · Median {:.1} · Mean {:.1} · Q3 {:.1} · Max {:.1} cm/360",
+        dist.sample_count,
+        if dist.excluded_outliers > 0 {
+            format!(", {} outliers trimmed", dist.excluded_outliers)
+        } else {
+            String::new()
+        },
+        dist.min,
+        dist.q1,
+        dist.median,
+        dist.mean,
+        dist.q3,
+        dist.max,
+    );
+    if let Some(ucm) = user_cm360 {
+        let delta = ucm - dist.median;
+        tip.push_str(&format!(
+            "\nYour sens: {ucm:.1} cm/360 ({:+.1} cm vs top-100 median)",
+            delta
+        ));
+    }
+    if let Some(fov) = dist.median_fov {
+        tip.push_str(&format!("\nMedian FOV: {fov:.0}"));
+    }
+    if let Some(fps) = dist.median_fps {
+        tip.push_str(&format!(" · Median FPS: {:.0}", fps));
+    }
+    resp.on_hover_text(tip);
+}
+
+/// Render the complete Benchmarks dashboard tab.
+#[allow(clippy::too_many_arguments)]
+pub fn render_benchmarks_view(
+    ui: &mut egui::Ui,
+    profiles: &[ProfileBenchmark],
+    eval: Option<&EvaluatedBenchmark>,
+    rank_history: &BenchmarkRankHistory,
+    available_friends: &[String],
+    catalog: Option<&[KovaaksCatalogBenchmark]>,
+    catalog_loading: bool,
+    evxl_catalog_loading: bool,
+    sens_prefetch_in_progress: bool,
+    sync_in_progress: bool,
+    sync_error: Option<&str>,
+    benchmark_autoplay_active: bool,
+    benchmark_boost: f64,
+    steam_id: Option<&str>,
+    state: &mut BenchmarksViewState,
+) -> BenchmarksActions {
+    let mut actions = BenchmarksActions::default();
+
+    if profiles.is_empty() {
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(
+                RichText::new("No benchmark definitions loaded.")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(13.0),
+            );
+        });
+        return actions;
+    }
+
+    if state.selected_benchmark_idx >= profiles.len() {
+        state.selected_benchmark_idx = 0;
+        state.selected_difficulty_idx = 0;
+    }
+    let active_profile = &profiles[state.selected_benchmark_idx];
+    if state.selected_difficulty_idx >= active_profile.difficulties.len() {
+        state.selected_difficulty_idx = 0;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Top Control Strip (Benchmark picker, Difficulty pills, Quick Actions)
+    // -----------------------------------------------------------------------
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+        let cur_name = if profiles.len() > 12 {
+            format!("{} ({})", active_profile.benchmark_name, profiles.len())
+        } else {
+            active_profile.benchmark_name.clone()
+        };
+        egui::ComboBox::from_id_salt("benchmark_selector_combo")
+            .selected_text(theme::bold_text(&cur_name, 12.2, theme::TEXT_PRIMARY))
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                if profiles.len() > 8 {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.benchmark_search)
+                            .desired_width(220.0)
+                            .hint_text("Filter benchmarks (Voltaic, Aimerz, Viscose...)"),
+                    );
+                    ui.add_space(3.0);
+                }
+                let q = state.benchmark_search.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical()
+                    .id_salt("benchmark_selector_scroll")
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        let mut shown = 0usize;
+                        for (idx, p) in profiles.iter().enumerate() {
+                            if !q.is_empty()
+                                && !p.benchmark_name.to_ascii_lowercase().contains(&q)
+                                && !p.abbreviation.to_ascii_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            let badge = if p.abbreviation.is_empty() {
+                                p.benchmark_name.clone()
+                            } else {
+                                format!("[{}] {}", p.abbreviation, p.benchmark_name)
+                            };
+                            let selected = idx == state.selected_benchmark_idx;
+                            if ui.selectable_label(selected, badge).clicked() && !selected {
+                                state.selected_benchmark_idx = idx;
+                                state.selected_difficulty_idx = 0;
+                                state.what_if_overrides.clear();
+                                state.editing_scenario = None;
+                                actions.selection_changed = true;
+                            }
+                            shown += 1;
+                        }
+                        if shown == 0 {
+                            ui.label(
+                                RichText::new("No matching benchmarks")
+                                    .color(theme::TEXT_MUTED)
+                                    .size(11.0),
+                            );
+                        }
+                    });
+            });
+
+        // Difficulty selector pills
+        for (didx, diff) in active_profile.difficulties.iter().enumerate() {
+            let mut active = didx == state.selected_difficulty_idx;
+            let accent = hex_to_color32(&active_profile.color, theme::LOG_TEXT);
+            if theme::filter_chip(ui, &diff.difficulty_name, &mut active, accent)
+                && didx != state.selected_difficulty_idx
+            {
+                state.selected_difficulty_idx = didx;
+                state.what_if_overrides.clear();
+                state.editing_scenario = None;
+                actions.selection_changed = true;
+            }
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // + Import / Catalog toggle
+            if theme::compact_secondary_button(
+                ui,
+                if state.import_open { "Close Import" } else { "+ Import" },
+                true,
+            )
+            .on_hover_text("Import evxl.app Benchmark Builder JSON or browse all 772 KovaaK's benchmarks")
+            .clicked()
+            {
+                state.import_open = !state.import_open;
+                if state.import_open
+                    && state.import_tab == ImportModalTab::KovaaksCatalog
+                    && catalog.is_none()
+                    && !catalog_loading
+                {
+                    actions.fetch_catalog = true;
+                }
+            }
+
+            // Live evxl.app catalog sync button (loads all ~151 KovaaK's benchmarks)
+            let evxl_loaded = profiles.iter().filter(|p| p.is_evxl_catalog).count();
+            let evxl_btn = if evxl_catalog_loading {
+                "Loading evxl...".to_string()
+            } else if evxl_loaded > 0 {
+                format!("↻ evxl ({evxl_loaded})")
+            } else {
+                "Load evxl (151+)".to_string()
+            };
+            if theme::compact_secondary_button(ui, &evxl_btn, !evxl_catalog_loading)
+                .on_hover_text(
+                    "Live-load all ~151 KovaaK's community benchmarks from evxl.app (cached locally in data/benchmarks/)",
+                )
+                .clicked()
+            {
+                actions.fetch_evxl_catalog = true;
+            }
+
+            // Sync button
+            let sync_label = if sync_in_progress { "Syncing..." } else { "Sync" };
+            let sync_resp = theme::icon_button(
+                ui,
+                theme::ButtonIcon::Refresh,
+                Some(sync_label),
+                if sync_in_progress {
+                    theme::ButtonStyle::subtle()
+                } else {
+                    theme::ButtonStyle::solid(theme::PRIMARY_RED)
+                },
+            )
+            .on_hover_text(
+                "Fetch thresholds & live scores from KovaaK's API (Shift+click to sync all difficulties)",
+            );
+            if sync_resp.clicked() && !sync_in_progress {
+                if ui.input(|i| i.modifiers.shift) {
+                    actions.sync_all_difficulties = true;
+                } else {
+                    actions.sync_active_difficulty = true;
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Optional inline Import / KovaaK's Catalog panel
+    if state.import_open {
+        render_import_panel(
+            ui,
+            profiles,
+            catalog,
+            catalog_loading,
+            evxl_catalog_loading,
+            state,
+            &mut actions,
+        );
+        ui.add_space(6.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Empty / Unsynced State Card
+    // -----------------------------------------------------------------------
+    let Some(ev) = eval else {
+        let diff = &active_profile.difficulties[state.selected_difficulty_idx];
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(18.0);
+                ui.label(theme::bold_text(
+                    format!(
+                        "{} — {}",
+                        active_profile.benchmark_name, diff.difficulty_name
+                    ),
+                    15.0,
+                    theme::TEXT_PRIMARY,
+                ));
+                ui.add_space(6.0);
+                if let Some(err) = sync_error {
+                    ui.label(RichText::new(format!("Sync error: {err}")).color(theme::PRIMARY_RED).size(12.0));
+                    ui.add_space(6.0);
+                }
+                let hint = if sync_in_progress {
+                    format!(
+                        "Fetching benchmark #{} thresholds & scores from KovaaK's API...",
+                        diff.kovaaks_benchmark_id
+                    )
+                } else {
+                    format!(
+                        "Benchmark #{} isn't cached yet. Click Sync to download scenario thresholds from KovaaK's API (cached offline in SQLite afterward).",
+                        diff.kovaaks_benchmark_id
+                    )
+                };
+                ui.label(RichText::new(hint).color(theme::TEXT_SECONDARY).size(12.0));
+                ui.add_space(10.0);
+                if !sync_in_progress {
+                    ui.horizontal(|ui| {
+                        if theme::action_button(ui, "Sync This Difficulty", theme::PRIMARY_RED, true)
+                            .clicked()
+                        {
+                            actions.sync_active_difficulty = true;
+                        }
+                        if active_profile.difficulties.len() > 1
+                            && theme::secondary_button(ui, "Sync All Difficulties", true).clicked()
+                        {
+                            actions.sync_all_difficulties = true;
+                        }
+                    });
+                }
+                ui.add_space(18.0);
+            });
+        });
+        return actions;
+    };
+
+    // -----------------------------------------------------------------------
+    // 3. Hero Rank & Energy Summary Card + Top Push Recommendation
+    // -----------------------------------------------------------------------
+    render_hero_summary(ui, ev, available_friends, state, &mut actions);
+    ui.add_space(6.0);
+
+    // Sub-tab switcher & benchmark utility actions bar
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        let tabs: &[(BenchmarkSubTab, &str, Color32)] = &[
+            (BenchmarkSubTab::Sheet, "Benchmark Sheet", theme::LOG_TEXT),
+            (BenchmarkSubTab::Potential, "Benchmark Potential", theme::AUTOPLAY_GREEN),
+            (BenchmarkSubTab::History, "Live Rank History", theme::ORANGE),
+            (BenchmarkSubTab::Radar, "Radar & Balance", theme::YELLOW),
+        ];
+        theme::segmented_control(ui, tabs, &mut state.sub_tab, true);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Benchmark Smart Autoplay toggle
+            let auto_style = if benchmark_autoplay_active {
+                theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN)
+            } else {
+                theme::ButtonStyle::accent_outline(theme::ORANGE)
+            };
+            if theme::icon_button(
+                ui,
+                if benchmark_autoplay_active {
+                    theme::ButtonIcon::Stop
+                } else {
+                    theme::ButtonIcon::Play
+                },
+                Some(if benchmark_autoplay_active {
+                    "Stop Autoplay"
+                } else {
+                    "Bench Autoplay"
+                }),
+                auto_style,
+            )
+            .on_hover_text(
+                "Run Smart Autoplay strictly inside this benchmark ordered by Benchmark Potential",
+            )
+            .clicked()
+            {
+                actions.toggle_benchmark_autoplay = true;
+            }
+
+            // Spreadsheet link
+            if let Some(ref url) = ev.spreadsheet_url
+                && !url.trim().is_empty()
+                && theme::compact_secondary_button(ui, "Sheet ↗", true)
+                    .on_hover_text("Open original community benchmark spreadsheet")
+                    .clicked()
+            {
+                actions.open_spreadsheet_url = Some(url.clone());
+            }
+
+            // evxl.app deep-link
+            if theme::compact_secondary_button(ui, "evxl ↗", true)
+                .on_hover_text(if steam_id.is_some() {
+                    "Open this benchmark for your Steam ID on evxl.app (global leaderboards & heatmaps)"
+                } else {
+                    "Open KovaaK's benchmarks on evxl.app (set Steam ID in Settings for direct profile links)"
+                })
+                .clicked()
+            {
+                actions.open_evxl_url = true;
+            }
+
+            // Copy Scores
+            if theme::compact_secondary_button(ui, "Copy", true)
+                .on_hover_text("Copy all scenario scores (one per line) for spreadsheets")
+                .clicked()
+            {
+                actions.copy_scores = true;
+            }
+
+            // Prefetch Top-100 Sensitivity for active benchmark difficulty
+            let sens_lbl = if sens_prefetch_in_progress {
+                "Sens..."
+            } else {
+                "Sens"
+            };
+            if theme::compact_secondary_button(ui, sens_lbl, !sens_prefetch_in_progress)
+                .on_hover_text(
+                    "Prefetch Top-100 cm/360, FOV, FPS & score curves for every scenario in this benchmark (~5–7s once, cached in SQLite)",
+                )
+                .clicked()
+            {
+                actions.prefetch_top_meta = true;
+            }
+
+            // Playlist launch button
+            if let Some(ref sc) = ev.sharecode
+                && !sc.trim().is_empty()
+                && theme::compact_secondary_button(ui, "Playlist ▶", true)
+                    .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
+                    .clicked()
+            {
+                actions.launch_playlist = Some(sc.clone());
+            }
+
+            if ev.has_what_if_edits {
+                if theme::compact_action_button(ui, "Reset What-If", theme::ORANGE, true)
+                    .on_hover_text("Clear simulated score edits and return to live scores")
+                    .clicked()
+                {
+                    state.what_if_overrides.clear();
+                    state.editing_scenario = None;
+                }
+            } else if let Some(err) = sync_error {
+                ui.label(
+                    RichText::new(format!("Sync warning: {err}"))
+                        .color(theme::ORANGE)
+                        .size(10.8),
+                );
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // -----------------------------------------------------------------------
+    // 4. Active Sub-View Content
+    // -----------------------------------------------------------------------
+    let content_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(260.0);
+    egui::ScrollArea::vertical()
+        .id_salt("benchmarks_main_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(content_w);
+            ui.set_max_width(content_w);
+
+            match state.sub_tab {
+                BenchmarkSubTab::Sheet => render_sheet_table(ui, ev, state, &mut actions),
+                BenchmarkSubTab::Potential => {
+                    render_potential_queue(ui, ev, benchmark_boost, &mut actions)
+                }
+                BenchmarkSubTab::History => render_rank_history_view(ui, ev, rank_history, state),
+                BenchmarkSubTab::Radar => render_radar_and_breakdown(ui, ev, state, &mut actions),
+            }
+        });
+
+    actions
+}
+
+fn render_import_panel(
+    ui: &mut egui::Ui,
+    profiles: &[ProfileBenchmark],
+    catalog: Option<&[KovaaksCatalogBenchmark]>,
+    catalog_loading: bool,
+    evxl_catalog_loading: bool,
+    state: &mut BenchmarksViewState,
+    actions: &mut BenchmarksActions,
+) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(theme::bold_text(
+                "Add or Import Benchmarks",
+                12.5,
+                theme::TEXT_PRIMARY,
+            ));
+            ui.add_space(8.0);
+            let prev = state.import_tab;
+            let import_tabs: &[(ImportModalTab, &str, Color32)] = &[
+                (ImportModalTab::EvxlJson, "evxl.app / JSON", theme::LOG_TEXT),
+                (
+                    ImportModalTab::KovaaksCatalog,
+                    "KovaaK's Catalog (772)",
+                    theme::AUTOPLAY_GREEN,
+                ),
+            ];
+            theme::segmented_control(ui, import_tabs, &mut state.import_tab, true);
+            if state.import_tab != prev
+                && state.import_tab == ImportModalTab::KovaaksCatalog
+                && catalog.is_none()
+                && !catalog_loading
+            {
+                actions.fetch_catalog = true;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let sel = &profiles[state.selected_benchmark_idx];
+                if !sel.is_bundled && !sel.is_evxl_catalog {
+                    let bname = sel.benchmark_name.clone();
+                    if theme::compact_action_button(ui, "Remove Selected", theme::PRIMARY_RED, true)
+                        .on_hover_text("Delete this user-imported benchmark JSON from data/benchmarks/")
+                        .clicked()
+                    {
+                        actions.delete_custom_benchmark = Some(bname);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        match state.import_tab {
+            ImportModalTab::EvxlJson => {
+                ui.horizontal_wrapped(|ui| {
+                    let evxl_cnt = profiles.iter().filter(|p| p.is_evxl_catalog).count();
+                    let sync_lbl = if evxl_catalog_loading {
+                        "Syncing evxl.app catalog..."
+                    } else if evxl_cnt > 0 {
+                        "Refresh Live evxl.app Catalog"
+                    } else {
+                        "Live-Load All ~151 evxl.app Benchmarks"
+                    };
+                    if theme::compact_action_button(
+                        ui,
+                        sync_lbl,
+                        theme::LOG_TEXT,
+                        !evxl_catalog_loading,
+                    )
+                    .clicked()
+                    {
+                        actions.fetch_evxl_catalog = true;
+                    }
+                    ui.label(
+                        RichText::new(if evxl_cnt > 0 {
+                            format!("{evxl_cnt} live evxl.app benchmarks cached — or paste custom evxl.app/benchmark-builder JSON below.")
+                        } else {
+                            "Loads all public KovaaK's benchmarks directly from evxl.app, or paste any custom JSON below.".to_string()
+                        })
+                        .color(theme::TEXT_SECONDARY)
+                        .size(11.0),
+                    );
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("evxl_json_import_scroll")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut state.import_json_buf)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4)
+                                .code_editor()
+                                .hint_text(
+                                    r#"{ "benchmarkName": "My Benchmark", "rankCalculation": "generic-energy", "difficulties": [...] }"#,
+                                ),
+                        );
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if theme::compact_action_button(
+                        ui,
+                        "Import & Save JSON",
+                        theme::AUTOPLAY_GREEN,
+                        !state.import_json_buf.trim().is_empty(),
+                    )
+                    .clicked()
+                    {
+                        actions.import_evxl_json = Some(state.import_json_buf.clone());
+                    }
+                    if let Some(ref err) = state.import_error {
+                        ui.label(RichText::new(err).color(theme::PRIMARY_RED).size(11.0));
+                    }
+                });
+            }
+            ImportModalTab::KovaaksCatalog => {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.catalog_search)
+                            .desired_width(240.0)
+                            .hint_text("Search KovaaK's benchmarks (name, author, scenario)..."),
+                    );
+                    if theme::compact_secondary_button(
+                        ui,
+                        if catalog_loading { "Loading..." } else { "Reload List" },
+                        !catalog_loading,
+                    )
+                    .clicked()
+                    {
+                        actions.fetch_catalog = true;
+                    }
+                    theme::filter_chip(
+                        ui,
+                        "Group Difficulties",
+                        &mut state.catalog_grouped,
+                        theme::LOG_TEXT,
+                    );
+                    if let Some(list) = catalog {
+                        ui.label(
+                            RichText::new(format!("{} benchmarks available", list.len()))
+                                .color(theme::TEXT_MUTED)
+                                .size(11.0),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                if catalog_loading {
+                    ui.label(
+                        RichText::new("Downloading KovaaK's public benchmark catalog...")
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                } else if let Some(list) = catalog {
+                    let q = state.catalog_search.trim().to_ascii_lowercase();
+                    if state.catalog_grouped {
+                        let grouped = group_kovaaks_catalog_benchmarks(list);
+                        let matches: Vec<ProfileBenchmark> = grouped
+                            .into_iter()
+                            .filter(|p| {
+                                q.is_empty()
+                                    || p.benchmark_name.to_ascii_lowercase().contains(&q)
+                                    || p.difficulties.iter().any(|d| {
+                                        d.difficulty_name.to_ascii_lowercase().contains(&q)
+                                    })
+                            })
+                            .take(30)
+                            .collect();
+                        egui::ScrollArea::vertical()
+                            .id_salt("kovaaks_catalog_grouped_scroll")
+                            .max_height(145.0)
+                            .show(ui, |ui| {
+                                for pack in matches {
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::bold_text(
+                                            &pack.benchmark_name,
+                                            11.5,
+                                            theme::TEXT_PRIMARY,
+                                        ));
+                                        let diffs: Vec<&str> = pack
+                                            .difficulties
+                                            .iter()
+                                            .map(|d| d.difficulty_name.as_str())
+                                            .collect();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} diff(s): {}",
+                                                diffs.len(),
+                                                diffs.join(", ")
+                                            ))
+                                            .color(theme::TEXT_MUTED)
+                                            .size(10.8),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if theme::compact_secondary_button(ui, "+ Add Pack", true)
+                                                .clicked()
+                                            {
+                                                actions.add_grouped_profile = Some(pack.clone());
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    } else {
+                        let matches: Vec<&KovaaksCatalogBenchmark> = list
+                            .iter()
+                            .filter(|b| {
+                                q.is_empty()
+                                    || b.name.to_ascii_lowercase().contains(&q)
+                                    || b.author.to_ascii_lowercase().contains(&q)
+                                    || b.scenarios
+                                        .iter()
+                                        .any(|s| s.to_ascii_lowercase().contains(&q))
+                            })
+                            .take(30)
+                            .collect();
+                        egui::ScrollArea::vertical()
+                            .id_salt("kovaaks_catalog_list_scroll")
+                            .max_height(145.0)
+                            .show(ui, |ui| {
+                                for b in matches {
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::bold_text(&b.name, 11.5, theme::TEXT_PRIMARY));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "by {} · {} plays · {} scenarios",
+                                                if b.author.is_empty() { "?" } else { &b.author },
+                                                format_with_commas(b.play_count),
+                                                b.scenarios.len()
+                                            ))
+                                            .color(theme::TEXT_MUTED)
+                                            .size(10.8),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if theme::compact_secondary_button(ui, "+ Add", true)
+                                                .clicked()
+                                            {
+                                                actions.add_catalog_benchmark = Some(b.clone());
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Click Reload List to browse all 772 public KovaaK's benchmarks.")
+                            .color(theme::TEXT_MUTED)
+                            .size(11.0),
+                    );
+                }
+            }
+        }
+    });
+}
+
+fn render_hero_summary(
+    ui: &mut egui::Ui,
+    ev: &EvaluatedBenchmark,
+    available_friends: &[String],
+    state: &mut BenchmarksViewState,
+    actions: &mut BenchmarksActions,
+) {
+    let rank_col = hex_to_color32(&ev.overall_rank_color, theme::TEXT_PRIMARY);
+    let rank_text_col = readable_on_dark(rank_col);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
+
+            // Overall Rank pill
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(
+                    rank_col.r(),
+                    rank_col.g(),
+                    rank_col.b(),
+                    42,
+                ))
+                .stroke(Stroke::new(1.3_f32, rank_text_col))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new("OVERALL RANK")
+                                .color(theme::TEXT_SECONDARY)
+                                .size(9.5),
+                        );
+                        ui.label(theme::bold_text(&ev.overall_rank_name, 16.0, rank_text_col));
+                    });
+                });
+
+            // Energy / Progress summary
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text(
+                        format!("{:.1} Energy", ev.overall_energy),
+                        14.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.add_space(4.0);
+                    let calc_badge = ui
+                        .label(
+                            RichText::new(format!("[{}]", ev.calc_kind.label()))
+                                .color(theme::TEXT_MUTED)
+                                .size(11.0),
+                        )
+                        .on_hover_text(format!(
+                            "Formula: {} ({})\n{}",
+                            ev.calc_kind.label(),
+                            ev.calc_raw,
+                            ev.calc_kind.description()
+                        ));
+                    let _ = calc_badge;
+                });
+
+                // Compact overall progress bar toward next rank
+                let bar_w = 185.0_f32;
+                let (brect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 8.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(brect, CornerRadius::same(3), theme::SURFACE_COLOR);
+                let fill_w = (brect.width() * ev.overall_progress_to_next as f32).clamp(0.0, brect.width());
+                if fill_w > 0.5 {
+                    let frect = Rect::from_min_size(brect.min, Vec2::new(fill_w, brect.height()));
+                    ui.painter()
+                        .rect_filled(frect, CornerRadius::same(3), rank_col);
+                }
+                let next_lbl = match &ev.next_overall_rank_name {
+                    Some(n) => format!(
+                        "{:.0}% -> {n}",
+                        ev.overall_progress_to_next * 100.0
+                    ),
+                    None => "Max tier reached".to_string(),
+                };
+                ui.label(RichText::new(next_lbl).color(theme::TEXT_SECONDARY).size(10.5));
+            });
+
+            // Top Recommended Benchmark Push Callout
+            if let Some(top_idx) = ev.top_push_scenario_idx
+                && let Some(top_sc) = ev.scenarios.get(top_idx)
+            {
+                Frame::new()
+                    .fill(theme::SURFACE_COLOR)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("BEST NEXT PUSH (BENCHMARK POTENTIAL)")
+                                        .color(theme::AUTOPLAY_GREEN)
+                                        .size(9.5),
+                                );
+                                ui.label(theme::bold_text(
+                                    &top_sc.name,
+                                    12.0,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · Pot {}",
+                                        top_sc.potential.reason_tag,
+                                        format_with_commas(top_sc.potential.score)
+                                    ))
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(10.8),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            if theme::icon_button(
+                                ui,
+                                theme::ButtonIcon::Play,
+                                Some("Play"),
+                                theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN),
+                            )
+                            .clicked()
+                            {
+                                actions.play_scenario = Some(top_sc.name.clone());
+                            }
+                        });
+                    });
+            }
+
+            // Friend comparison selector on the right
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let cmp_text = state
+                    .compare_friend
+                    .as_deref()
+                    .unwrap_or("Compare Friend...");
+                egui::ComboBox::from_id_salt("bench_compare_friend_combo")
+                    .selected_text(RichText::new(cmp_text).size(11.5).color(theme::TEXT_PRIMARY))
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(state.compare_friend.is_none(), "None")
+                            .clicked()
+                        {
+                            state.compare_friend = None;
+                        }
+                        for f in available_friends {
+                            let sel = state.compare_friend.as_deref() == Some(f.as_str());
+                            if ui.selectable_label(sel, f).clicked() {
+                                state.compare_friend = Some(f.clone());
+                            }
+                        }
+                    });
+                if let (Some(fname), Some(fe), Some(fr)) = (
+                    &ev.friend_name,
+                    ev.friend_overall_energy,
+                    &ev.friend_overall_rank_name,
+                ) {
+                    let delta = ev.overall_energy - fe;
+                    let col = if delta >= 0.0 {
+                        theme::AUTOPLAY_GREEN
+                    } else {
+                        theme::PRIMARY_RED
+                    };
+                    ui.label(
+                        RichText::new(format!("vs {fname}: {fr} ({delta:+.1}E)"))
+                            .color(col)
+                            .size(11.0),
+                    );
+                }
+            });
+        });
+    });
+}
+
+fn render_sheet_table(
+    ui: &mut egui::Ui,
+    ev: &EvaluatedBenchmark,
+    state: &mut BenchmarksViewState,
+    actions: &mut BenchmarksActions,
+) {
+    let avail_w = ui.available_width().max(520.0);
+    let num_ranks = ev.ranks.len().max(1);
+    let has_friend = ev.friend_name.is_some();
+
+    // Responsive column widths
+    let w_cat = 78.0_f32;
+    let w_act = 44.0_f32;
+    let w_score = 72.0_f32;
+    let w_pot = 56.0_f32;
+    let w_energy = 58.0_f32;
+    let w_friend = if has_friend { 76.0_f32 } else { 0.0_f32 };
+    let fixed = w_cat + w_act + w_score + w_pot + w_energy + w_friend + 28.0;
+    let flex_pool = (avail_w - fixed).max(220.0);
+    let w_name = (flex_pool * 0.40).clamp(135.0, 250.0);
+    let w_rank_col = ((flex_pool - w_name) / num_ranks as f32).clamp(46.0, 118.0);
+
+    // Table header bar
+    Frame::new()
+        .fill(theme::HEADER_ROW_BG)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+        .corner_radius(CornerRadius {
+            nw: 4,
+            ne: 4,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(ui, |ui| {
+            ui.set_width(avail_w - 14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (h_sub, _) = ui.allocate_exact_size(Vec2::new(w_cat, 16.0), Sense::hover());
+                ui.painter().text(
+                    Pos2::new(h_sub.left() + 7.0, h_sub.center().y),
+                    Align2::LEFT_CENTER,
+                    "Subcat",
+                    FontId::new(10.5, theme::bold_family()),
+                    theme::TEXT_MUTED,
+                );
+                let (h_act, _) = ui.allocate_exact_size(Vec2::new(w_act, 16.0), Sense::hover());
+                ui.painter().text(
+                    h_act.center(),
+                    Align2::CENTER_CENTER,
+                    "Play",
+                    FontId::new(10.5, theme::bold_family()),
+                    theme::TEXT_MUTED,
+                );
+                let (h_name, _) = ui.allocate_exact_size(Vec2::new(w_name, 16.0), Sense::hover());
+                ui.painter().text(
+                    Pos2::new(h_name.left() + 2.0, h_name.center().y),
+                    Align2::LEFT_CENTER,
+                    "Scenario",
+                    FontId::new(10.5, theme::bold_family()),
+                    theme::TEXT_MUTED,
+                );
+                ui.add_sized([w_score, 16.0], egui::Label::new(theme::bold_text("Score", 10.5, theme::TEXT_MUTED)));
+                ui.add_sized([w_pot, 16.0], egui::Label::new(theme::bold_text("B-Pot", 10.5, theme::TEXT_MUTED)));
+                for r in &ev.ranks {
+                    let rcol = readable_on_dark(hex_to_color32(&r.color, theme::TEXT_PRIMARY));
+                    ui.add_sized(
+                        [w_rank_col, 16.0],
+                        egui::Label::new(theme::bold_text(&r.name, 10.5, rcol)).truncate(),
+                    );
+                }
+                ui.add_sized([w_energy, 16.0], egui::Label::new(theme::bold_text("Sub E", 10.5, theme::TEXT_MUTED)));
+                if has_friend {
+                    ui.add_sized(
+                        [w_friend, 16.0],
+                        egui::Label::new(theme::bold_text("Friend", 10.5, theme::YELLOW)),
+                    );
+                }
+            });
+        });
+
+    // Subcategory index lookup for displaying subcategory energy once per group
+    let mut first_in_sub: HashMap<usize, (usize, f64)> = HashMap::new();
+    for (si, sub) in ev.subcategories.iter().enumerate() {
+        if let Some(&first_idx) = sub.scenario_indices.first() {
+            first_in_sub.insert(first_idx, (si, sub.energy));
+        }
+    }
+
+    let mut prev_cat = "";
+    for (row_i, sc) in ev.scenarios.iter().enumerate() {
+        if !prev_cat.is_empty() && prev_cat != sc.category_name {
+            ui.add_space(4.0);
+        }
+        prev_cat = &sc.category_name;
+
+        let row_bg = if row_i % 2 == 0 {
+            theme::SURFACE_COLOR
+        } else {
+            theme::ROW_ALT_BG
+        };
+        let sub_col = hex_to_color32(&sc.subcategory_color, theme::LOG_TEXT);
+        let cat_col = hex_to_color32(&sc.category_color, theme::BORDER_COLOR);
+
+        Frame::new()
+            .fill(row_bg)
+            .stroke(Stroke::new(0.5_f32, theme::GRID_LINE))
+            .inner_margin(Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.set_width(avail_w - 14.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    // Category/Subcategory pill cell
+                    let (sub_rect, _) = ui.allocate_exact_size(Vec2::new(w_cat, 22.0), Sense::hover());
+                    let bar = Rect::from_min_size(sub_rect.min, Vec2::new(3.5, sub_rect.height()));
+                    ui.painter().rect_filled(bar, CornerRadius::same(1), cat_col);
+                    ui.painter().text(
+                        Pos2::new(sub_rect.left() + 7.0, sub_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &sc.subcategory_name,
+                        FontId::proportional(10.8),
+                        sub_col,
+                    );
+
+                    // Play + Inspect buttons
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w_act, 22.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if theme::play_icon_button(ui, 20.0)
+                                .on_hover_text(format!("Play '{}' in KovaaK's", sc.name))
+                                .clicked()
+                            {
+                                actions.play_scenario = Some(sc.name.clone());
+                            }
+                            if ui
+                                .add_sized(
+                                    [20.0, 20.0],
+                                    egui::Button::new(
+                                        RichText::new("⌖").size(11.0).color(theme::TEXT_SECONDARY),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Inspect in Tracker & Potential Inspector")
+                                .clicked()
+                            {
+                                actions.inspect_scenario = Some(sc.name.clone());
+                            }
+                        },
+                    );
+
+                    // Scenario Name (exact fixed column width so every column aligns pixel-perfectly)
+                    let (nrect, name_resp) =
+                        ui.allocate_exact_size(Vec2::new(w_name, 22.0), Sense::hover());
+                    ui.painter().with_clip_rect(nrect).text(
+                        Pos2::new(nrect.left() + 2.0, nrect.center().y),
+                        Align2::LEFT_CENTER,
+                        &sc.name,
+                        FontId::proportional(11.5),
+                        theme::TEXT_PRIMARY,
+                    );
+                    let mut name_tip = format!(
+                        "{} ({} / {})\nScore: {} ({})\nRank: {} · Energy: {:.1}",
+                        sc.name,
+                        sc.category_name,
+                        sc.subcategory_name,
+                        fmt_score(sc.score),
+                        sc.source.label(),
+                        sc.rank_name,
+                        sc.energy
+                    );
+                    if let Some(gp) = sc.global_potential {
+                        name_tip.push_str(&format!(
+                            "\nGlobal Potential: {} · Local runs: {}",
+                            format_with_commas(gp),
+                            sc.local_runs
+                        ));
+                    }
+                    name_resp.on_hover_text(name_tip);
+
+                    // Click-to-edit What-If Score cell
+                    let is_editing = state.editing_scenario.as_deref() == Some(sc.name.as_str());
+                    if is_editing {
+                        let resp = ui.add_sized(
+                            [w_score, 22.0],
+                            egui::TextEdit::singleline(&mut state.edit_buf)
+                                .font(FontId::proportional(11.5)),
+                        );
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if esc {
+                            state.editing_scenario = None;
+                        } else if enter || resp.lost_focus() {
+                            let trimmed = state.edit_buf.trim();
+                            if trimmed.is_empty() {
+                                state.what_if_overrides.remove(&sc.name);
+                            } else if let Ok(v) = trimmed.replace(',', "").parse::<f64>()
+                                && v.is_finite()
+                                && v >= 0.0
+                            {
+                                state.what_if_overrides.insert(sc.name.clone(), v);
+                            }
+                            state.editing_scenario = None;
+                        }
+                    } else {
+                        let score_col = match sc.source {
+                            crate::benchmarks::ScoreSource::WhatIf => theme::ORANGE,
+                            crate::benchmarks::ScoreSource::LocalCsv => theme::AUTOPLAY_GREEN,
+                            crate::benchmarks::ScoreSource::None => theme::TEXT_MUTED,
+                            _ => theme::TEXT_PRIMARY,
+                        };
+                        let btn = ui
+                            .add_sized(
+                                [w_score, 22.0],
+                                egui::Button::new(theme::bold_text(
+                                    fmt_score(sc.score),
+                                    11.5,
+                                    score_col,
+                                ))
+                                .fill(theme::INPUT_BG)
+                                .stroke(Stroke::new(
+                                    0.8_f32,
+                                    if sc.source == crate::benchmarks::ScoreSource::WhatIf {
+                                        theme::ORANGE
+                                    } else {
+                                        theme::BORDER_COLOR
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(3)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!(
+                                "Source: {}\nClick to edit score locally (What-If simulation). Clear to reset.",
+                                sc.source.label()
+                            ));
+                        if btn.clicked() {
+                            state.editing_scenario = Some(sc.name.clone());
+                            state.edit_buf = if sc.score > 0.0 {
+                                format!("{:.1}", sc.score)
+                            } else {
+                                String::new()
+                            };
+                        }
+                    }
+
+                    // Benchmark Potential badge
+                    let pot = sc.potential.score;
+                    let pot_col = if sc.potential.unblocks_overall_rank || sc.potential.unblocks_complete {
+                        theme::AUTOPLAY_GREEN
+                    } else if pot >= 300 {
+                        theme::YELLOW
+                    } else if pot >= 120 {
+                        theme::LOG_TEXT
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    let (prect, presp) = ui.allocate_exact_size(Vec2::new(w_pot, 22.0), Sense::hover());
+                    ui.painter().text(
+                        prect.center(),
+                        Align2::CENTER_CENTER,
+                        if pot > 0 {
+                            format_with_commas(pot)
+                        } else {
+                            "—".to_string()
+                        },
+                        FontId::new(11.0, theme::bold_family()),
+                        pot_col,
+                    );
+                    presp.on_hover_text(format!(
+                        "Benchmark Potential: {}\n{}\nMarginal Overall Energy: +{:.1}\nEst. hit probability: {:.0}%",
+                        format_with_commas(pot),
+                        sc.potential.reason_tag,
+                        sc.potential.marginal_energy,
+                        sc.potential.hit_prob * 100.0
+                    ));
+
+                    // Rank threshold progress bar cells
+                    for (ri, rmeta) in ev.ranks.iter().enumerate() {
+                        let threshold = sc.rank_maxes.get(ri).copied().unwrap_or(0.0);
+                        let fill = sc.tier_fills.get(ri).copied().unwrap_or(0.0);
+                        let rcol = hex_to_color32(&rmeta.color, theme::LOG_TEXT);
+                        let (trect, tresp) =
+                            ui.allocate_exact_size(Vec2::new(w_rank_col, 22.0), Sense::hover());
+
+                        ui.painter()
+                            .rect_filled(trect, CornerRadius::same(2), theme::INPUT_BG);
+                        if fill > 0.001 {
+                            let fw = (trect.width() * fill as f32).clamp(2.0, trect.width());
+                            let frect = Rect::from_min_size(trect.min, Vec2::new(fw, trect.height()));
+                            let alpha = if fill >= 0.999 { 185 } else { 95 };
+                            ui.painter().rect_filled(
+                                frect,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(rcol.r(), rcol.g(), rcol.b(), alpha),
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            trect,
+                            CornerRadius::same(2),
+                            Stroke::new(0.6_f32, theme::BORDER_COLOR),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let txt_col = if fill >= 0.999 {
+                            theme::ink_on_accent(rcol)
+                        } else {
+                            theme::TEXT_SECONDARY
+                        };
+                        ui.painter().text(
+                            trect.center(),
+                            Align2::CENTER_CENTER,
+                            fmt_threshold(threshold),
+                            FontId::proportional(10.8),
+                            txt_col,
+                        );
+                        tresp.on_hover_text(format!(
+                            "{}: {} ({:.0}% filled)",
+                            rmeta.name,
+                            fmt_score(threshold),
+                            fill * 100.0
+                        ));
+                    }
+
+                    // Subcategory energy cell (shown cleanly on first row of each subcategory)
+                    let (erect, _) = ui.allocate_exact_size(Vec2::new(w_energy, 22.0), Sense::hover());
+                    if let Some(&(_, sub_e)) = first_in_sub.get(&sc.index) {
+                        ui.painter().text(
+                            erect.center(),
+                            Align2::CENTER_CENTER,
+                            format!("{sub_e:.0}"),
+                            FontId::new(11.0, theme::bold_family()),
+                            theme::TEXT_PRIMARY,
+                        );
+                    }
+
+                    // Optional Friend comparison delta cell
+                    if has_friend {
+                        let (frect, fresp) =
+                            ui.allocate_exact_size(Vec2::new(w_friend, 22.0), Sense::hover());
+                        if let Some(fs) = sc.friend_score {
+                            let diff = sc.score - fs;
+                            let fcol = if diff >= 0.0 {
+                                theme::AUTOPLAY_GREEN
+                            } else {
+                                theme::PRIMARY_RED
+                            };
+                            ui.painter().text(
+                                frect.center(),
+                                Align2::CENTER_CENTER,
+                                format!("{diff:+.1}"),
+                                FontId::proportional(10.8),
+                                fcol,
+                            );
+                            fresp.on_hover_text(format!(
+                                "{}: {} (You {:+.1})",
+                                ev.friend_name.as_deref().unwrap_or("Friend"),
+                                fmt_score(fs),
+                                diff
+                            ));
+                        } else {
+                            ui.painter().text(
+                                frect.center(),
+                                Align2::CENTER_CENTER,
+                                "—",
+                                FontId::proportional(10.8),
+                                theme::TEXT_MUTED,
+                            );
+                        }
+                    }
+                });
+            });
+    }
+}
+
+fn render_potential_queue(
+    ui: &mut egui::Ui,
+    ev: &EvaluatedBenchmark,
+    benchmark_boost: f64,
+    actions: &mut BenchmarksActions,
+) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::bold_text(
+                "Benchmark Potential Grind Queue",
+                13.0,
+                theme::TEXT_PRIMARY,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for &(val, lbl) in &[(1.0, "100%"), (0.5, "50%"), (0.25, "25%"), (0.0, "Off")] {
+                    let mut active = (benchmark_boost - val).abs() < 0.05;
+                    if theme::filter_chip(ui, lbl, &mut active, theme::ORANGE) && !((benchmark_boost - val).abs() < 0.05) {
+                        actions.set_benchmark_boost = Some(val);
+                    }
+                }
+                ui.label(
+                    RichText::new("Main Tracker Boost:")
+                        .color(theme::TEXT_MUTED)
+                        .size(10.8),
+                )
+                .on_hover_text(
+                    "Blend active-benchmark priority into the main Tracker Potential column & Global Autoplay",
+                );
+            });
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(
+                "Ranked by expected marginal Energy & Rank-Up/Complete unblock value per wall-minute, combining your empirical run distribution (normal_cdf), global Potential skill curve, readiness, PB age, and plateau decay.",
+            )
+            .color(theme::TEXT_SECONDARY)
+            .size(11.0),
+        );
+    });
+    ui.add_space(6.0);
+
+    let mut ordered: Vec<usize> = (0..ev.scenarios.len()).collect();
+    ordered.sort_by(|&a, &b| {
+        let sa = &ev.scenarios[a];
+        let sb = &ev.scenarios[b];
+        sb.potential
+            .score
+            .cmp(&sa.potential.score)
+            .then_with(|| sb.potential.marginal_energy.total_cmp(&sa.potential.marginal_energy))
+            .then_with(|| a.cmp(&b))
+    });
+
+    for (rank_pos, &idx) in ordered.iter().enumerate() {
+        let sc = &ev.scenarios[idx];
+        let p = &sc.potential;
+        let row_bg = if rank_pos % 2 == 0 {
+            theme::SURFACE_COLOR
+        } else {
+            theme::ROW_ALT_BG
+        };
+        let accent = if p.unblocks_overall_rank || p.unblocks_complete {
+            theme::AUTOPLAY_GREEN
+        } else if p.score >= 300 {
+            theme::YELLOW
+        } else {
+            theme::LOG_TEXT
+        };
+
+        Frame::new()
+            .fill(row_bg)
+            .stroke(Stroke::new(0.8_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text(
+                        format!("#{}", rank_pos + 1),
+                        12.5,
+                        theme::TEXT_MUTED,
+                    ));
+                    ui.add_space(4.0);
+                    if theme::play_icon_button(ui, 22.0)
+                        .on_hover_text(format!("Launch '{}' in KovaaK's", sc.name))
+                        .clicked()
+                    {
+                        actions.play_scenario = Some(sc.name.clone());
+                    }
+                    ui.add_space(4.0);
+
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::bold_text(&sc.name, 12.5, theme::TEXT_PRIMARY));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    sc.category_name, sc.subcategory_name
+                                ))
+                                .color(theme::TEXT_MUTED)
+                                .size(10.8),
+                            );
+                        });
+                        let target_str = match (&p.next_rank_name, p.next_threshold, p.gap_to_next) {
+                            (Some(nr), Some(nt), Some(g)) => format!(
+                                "{} -> {} {} (need +{:.1})",
+                                fmt_score(sc.score),
+                                nr,
+                                fmt_score(nt),
+                                g
+                            ),
+                            _ => fmt_score(sc.score),
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{target_str} · Hit {:.0}% · ΔE +{:.1} · ~{:.0}s/run",
+                                p.hit_prob * 100.0,
+                                p.marginal_energy,
+                                p.duration_secs
+                            ))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.0),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::compact_secondary_button(ui, "Inspect", true)
+                            .on_hover_text("Open in Tracker & Potential Inspector")
+                            .clicked()
+                        {
+                            actions.inspect_scenario = Some(sc.name.clone());
+                        }
+                        ui.add_space(10.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(210.0, 32.0),
+                            Layout::top_down(Align::RIGHT),
+                            |ui| {
+                                ui.label(theme::bold_text(
+                                    format!("Pot {}", format_with_commas(p.score)),
+                                    13.0,
+                                    accent,
+                                ));
+                                ui.label(RichText::new(&p.reason_tag).color(accent).size(10.5));
+                            },
+                        );
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+}
+
+fn render_rank_history_view(
+    ui: &mut egui::Ui,
+    ev: &EvaluatedBenchmark,
+    history: &BenchmarkRankHistory,
+    state: &mut BenchmarksViewState,
+) {
+    // Filter & KPI card
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+            ui.label(theme::bold_text(
+                "Live Local-CSV Rank History",
+                12.5,
+                theme::TEXT_PRIMARY,
+            ));
+            ui.label(
+                RichText::new(format!(
+                    "{} runs · {} PB milestones · {:.1}h playtime",
+                    format_with_commas(history.total_matching_runs as i64),
+                    history.total_pb_events,
+                    history.total_playtime_secs / 3600.0
+                ))
+                .color(theme::TEXT_SECONDARY)
+                .size(11.2),
+            );
+        });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.label(RichText::new("cm/360:").color(theme::TEXT_MUTED).size(11.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.history_min_cm)
+                    .desired_width(48.0)
+                    .hint_text("Min"),
+            );
+            ui.label(RichText::new("–").color(theme::TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.history_max_cm)
+                    .desired_width(48.0)
+                    .hint_text("Max"),
+            );
+            ui.add_space(8.0);
+            ui.label(RichText::new("Dates:").color(theme::TEXT_MUTED).size(11.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.history_start_date)
+                    .desired_width(86.0)
+                    .hint_text("YYYY-MM-DD"),
+            );
+            ui.label(RichText::new("to").color(theme::TEXT_MUTED).size(11.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut state.history_end_date)
+                    .desired_width(86.0)
+                    .hint_text("YYYY-MM-DD"),
+            );
+            if (!state.history_min_cm.is_empty()
+                || !state.history_max_cm.is_empty()
+                || !state.history_start_date.is_empty()
+                || !state.history_end_date.is_empty())
+                && theme::compact_secondary_button(ui, "Clear", true).clicked()
+            {
+                state.history_min_cm.clear();
+                state.history_max_cm.clear();
+                state.history_start_date.clear();
+                state.history_end_date.clear();
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    if history.points.is_empty() {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                ui.label(
+                    RichText::new(
+                        "No local stats CSV runs matched this benchmark difficulty (or current filter) yet.",
+                    )
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+                );
+                ui.label(
+                    RichText::new(
+                        "Runs recorded in your KovaaK's stats/ folder appear here automatically in real time.",
+                    )
+                    .color(theme::TEXT_MUTED)
+                    .size(11.0),
+                );
+                ui.add_space(24.0);
+            });
+        });
+        return;
+    }
+
+    // Progression Chart Card
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let chart_w = ui.available_width().max(260.0);
+        let chart_h = 230.0_f32;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(chart_w, chart_h), Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(4), theme::SURFACE_COLOR);
+
+        let pad_l = 52.0_f32;
+        let pad_r = 16.0_f32;
+        let pad_t = 16.0_f32;
+        let pad_b = 26.0_f32;
+        let plot = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_l, rect.top() + pad_t),
+            Pos2::new(rect.right() - pad_r, rect.bottom() - pad_b),
+        );
+
+        let max_tier_e = (ev.ranks.len() as f64 * 100.0).max(100.0);
+        let max_pt_e = history
+            .points
+            .iter()
+            .map(|p| p.overall_energy)
+            .fold(0.0_f64, f64::max);
+        let y_max = (max_pt_e.max(max_tier_e) * 1.06).max(100.0);
+        let map_y = |e: f64| -> f32 {
+            let t = (e / y_max).clamp(0.0, 1.0) as f32;
+            plot.bottom() - t * plot.height()
+        };
+
+        // Horizontal rank tier guide lines + colored labels
+        for (ri, rmeta) in ev.ranks.iter().enumerate() {
+            let tier_e = (ri + 1) as f64 * 100.0;
+            if tier_e > y_max {
+                continue;
+            }
+            let y = map_y(tier_e);
+            let rcol = hex_to_color32(&rmeta.color, theme::TEXT_MUTED);
+            painter.line_segment(
+                [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(rcol.r(), rcol.g(), rcol.b(), 75),
+                ),
+            );
+            painter.text(
+                Pos2::new(plot.left() - 6.0, y),
+                Align2::RIGHT_CENTER,
+                format!("{tier_e:.0}"),
+                FontId::proportional(9.8),
+                rcol,
+            );
+            painter.text(
+                Pos2::new(plot.right() - 4.0, y - 2.0),
+                Align2::RIGHT_BOTTOM,
+                &rmeta.name,
+                FontId::proportional(9.5),
+                Color32::from_rgba_unmultiplied(rcol.r(), rcol.g(), rcol.b(), 195),
+            );
+        }
+
+        // Plot polyline across chronological PB events
+        let n = history.points.len();
+        let mut pts = Vec::with_capacity(n);
+        for (i, pt) in history.points.iter().enumerate() {
+            let frac = if n <= 1 {
+                0.5
+            } else {
+                i as f32 / (n - 1) as f32
+            };
+            let x = plot.left() + frac * plot.width();
+            let y = map_y(pt.overall_energy);
+            pts.push(Pos2::new(x, y));
+        }
+
+        if pts.len() >= 2 {
+            painter.add(Shape::line(
+                pts.clone(),
+                Stroke::new(2.0_f32, theme::LOG_TEXT),
+            ));
+        }
+
+        // Markers (rank-ups get glowing colored rings)
+        for (i, &pos) in pts.iter().enumerate() {
+            let pt = &history.points[i];
+            let col = hex_to_color32(&pt.rank_color, theme::LOG_TEXT);
+            if pt.is_rank_up {
+                painter.circle_filled(pos, 4.8, col);
+                painter.circle_stroke(pos, 6.2, Stroke::new(1.2_f32, theme::TEXT_PRIMARY));
+            } else if n <= 60 {
+                painter.circle_filled(pos, 2.4, theme::LOG_TEXT);
+            }
+        }
+
+        // First / last date labels on X axis
+        if let (Some(first), Some(last)) = (history.points.first(), history.points.last()) {
+            let d0 = first.played_at.get(..10).unwrap_or(&first.played_at);
+            let d1 = last.played_at.get(..10).unwrap_or(&last.played_at);
+            painter.text(
+                Pos2::new(plot.left(), rect.bottom() - 6.0),
+                Align2::LEFT_BOTTOM,
+                d0,
+                FontId::proportional(10.0),
+                theme::TEXT_MUTED,
+            );
+            painter.text(
+                Pos2::new(plot.right(), rect.bottom() - 6.0),
+                Align2::RIGHT_BOTTOM,
+                d1,
+                FontId::proportional(10.0),
+                theme::TEXT_MUTED,
+            );
+        }
+
+        // Hover nearest point
+        if let Some(hover_pos) = resp.hover_pos()
+            && plot.contains(hover_pos)
+            && let Some((best_i, best_pos)) = pts
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (a.x - hover_pos.x)
+                        .abs()
+                        .total_cmp(&(b.x - hover_pos.x).abs())
+                })
+        {
+            let pt = &history.points[best_i];
+            painter.line_segment(
+                [Pos2::new(best_pos.x, plot.top()), Pos2::new(best_pos.x, plot.bottom())],
+                Stroke::new(1.0_f32, theme::BORDER_COLOR),
+            );
+            painter.circle_filled(*best_pos, 5.0, theme::YELLOW);
+            let mut tip = format!(
+                "{}\nRank: {} · Energy: {:.1}\nPB: {} -> {}",
+                pt.played_at.replace('T', " "),
+                pt.rank_name,
+                pt.overall_energy,
+                pt.trigger_scenario,
+                fmt_score(pt.trigger_score)
+            );
+            if let Some(cm) = pt.cm360 {
+                tip.push_str(&format!(" ({cm:.1} cm/360)"));
+            }
+            resp.on_hover_text(tip);
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // Recent Milestones Table (newest first)
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::bold_text(
+            "Recent Benchmark PB & Rank-Up Log",
+            12.0,
+            theme::TEXT_PRIMARY,
+        ));
+        ui.add_space(4.0);
+        for pt in history.points.iter().rev().take(25) {
+            ui.horizontal(|ui| {
+                let col = hex_to_color32(&pt.rank_color, theme::TEXT_SECONDARY);
+                ui.label(
+                    RichText::new(pt.played_at.replace('T', " "))
+                        .color(theme::TEXT_MUTED)
+                        .size(10.8),
+                );
+                if pt.is_rank_up {
+                    ui.label(theme::bold_text("★ RANK UP", 10.5, col));
+                }
+                ui.label(theme::bold_text(&pt.trigger_scenario, 11.2, theme::TEXT_PRIMARY));
+                ui.label(
+                    RichText::new(format!("-> {}", fmt_score(pt.trigger_score)))
+                        .color(theme::AUTOPLAY_GREEN)
+                        .size(11.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(theme::bold_text(
+                        format!("{} ({:.1}E)", pt.rank_name, pt.overall_energy),
+                        11.0,
+                        col,
+                    ));
+                });
+            });
+        }
+    });
+}
+
+fn render_radar_and_breakdown(
+    ui: &mut egui::Ui,
+    ev: &EvaluatedBenchmark,
+    state: &mut BenchmarksViewState,
+    actions: &mut BenchmarksActions,
+) {
+    let avail_w = ui.available_width().max(480.0);
+    let side_by_side = avail_w >= 760.0;
+    let max_e = (ev.ranks.len().max(1) as f64) * 100.0;
+
+    let axes: Vec<(String, Color32, f64, Option<f64>)> = match state.radar_grouping {
+        RadarGrouping::Subcategories => ev
+            .subcategories
+            .iter()
+            .map(|s| {
+                (
+                    s.subcategory_name.clone(),
+                    hex_to_color32(&s.subcategory_color, theme::LOG_TEXT),
+                    s.energy,
+                    s.friend_energy,
+                )
+            })
+            .collect(),
+        RadarGrouping::Categories => ev
+            .categories
+            .iter()
+            .map(|c| {
+                (
+                    c.category_name.clone(),
+                    hex_to_color32(&c.category_color, theme::LOG_TEXT),
+                    c.avg_energy,
+                    c.friend_avg_energy,
+                )
+            })
+            .collect(),
+    };
+
+    let render_radar = |ui: &mut egui::Ui, state: &mut BenchmarksViewState, w: f32| {
+        let card_inner_w = (w - 22.0).max(200.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_max_width(w);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold_text("Skill Radar", 12.5, theme::TEXT_PRIMARY));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let radar_opts: &[(RadarGrouping, &str, Color32)] = &[
+                                (RadarGrouping::Subcategories, "Subcategories", theme::LOG_TEXT),
+                                (RadarGrouping::Categories, "Categories", theme::YELLOW),
+                            ];
+                            theme::segmented_control(ui, radar_opts, &mut state.radar_grouping, true);
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    let size = (card_inner_w - 8.0).clamp(240.0, 340.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(card_inner_w, size), Sense::hover());
+                    let painter = ui.painter();
+                    let center = rect.center();
+                    let radius = (size * 0.34).max(58.0);
+
+                    let m = axes.len().max(3);
+                    let angle_for = |i: usize| -> f32 { -FRAC_PI_2 + (i as f32 / m as f32) * TAU };
+
+                    // Concentric rank polygons
+                    for (ri, rmeta) in ev.ranks.iter().enumerate() {
+                        let frac =
+                            ((ri + 1) as f32 / ev.ranks.len().max(1) as f32).clamp(0.1, 1.0);
+                        let ring_r = radius * frac;
+                        let rcol = hex_to_color32(&rmeta.color, theme::BORDER_COLOR);
+                        let poly: Vec<Pos2> = (0..m)
+                            .map(|i| {
+                                let a = angle_for(i);
+                                Pos2::new(center.x + ring_r * a.cos(), center.y + ring_r * a.sin())
+                            })
+                            .collect();
+                        painter.add(Shape::closed_line(
+                            poly,
+                            Stroke::new(
+                                0.9_f32,
+                                Color32::from_rgba_unmultiplied(rcol.r(), rcol.g(), rcol.b(), 85),
+                            ),
+                        ));
+                    }
+
+                    // Spokes & axis labels
+                    for (i, (label, col, val, _)) in axes.iter().enumerate() {
+                        let a = angle_for(i);
+                        let tip =
+                            Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin());
+                        painter.line_segment([center, tip], Stroke::new(0.8_f32, theme::GRID_LINE));
+
+                        let lbl_pos = Pos2::new(
+                            center.x + (radius + 14.0) * a.cos(),
+                            center.y + (radius + 14.0) * a.sin(),
+                        );
+                        let align = if a.cos() > 0.25 {
+                            Align2::LEFT_CENTER
+                        } else if a.cos() < -0.25 {
+                            Align2::RIGHT_CENTER
+                        } else if a.sin() < 0.0 {
+                            Align2::CENTER_BOTTOM
+                        } else {
+                            Align2::CENTER_TOP
+                        };
+                        painter.text(
+                            lbl_pos,
+                            align,
+                            format!("{label} ({val:.0})"),
+                            FontId::proportional(10.0),
+                            readable_on_dark(*col),
+                        );
+                    }
+
+                    // Optional Friend polygon
+                    if ev.friend_name.is_some() && axes.len() >= 3 {
+                        let fpoly: Vec<Pos2> = axes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, _, _, fe))| {
+                                let frac = (fe.unwrap_or(0.0) / max_e).clamp(0.0, 1.08) as f32;
+                                let a = angle_for(i);
+                                Pos2::new(
+                                    center.x + radius * frac * a.cos(),
+                                    center.y + radius * frac * a.sin(),
+                                )
+                            })
+                            .collect();
+                        painter.add(Shape::closed_line(
+                            fpoly,
+                            Stroke::new(1.6_f32, theme::YELLOW),
+                        ));
+                    }
+
+                    // Player polygon
+                    if axes.len() >= 3 {
+                        let ppoly: Vec<Pos2> = axes
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, _, val, _))| {
+                                let frac = (*val / max_e).clamp(0.0, 1.08) as f32;
+                                let a = angle_for(i);
+                                Pos2::new(
+                                    center.x + radius * frac * a.cos(),
+                                    center.y + radius * frac * a.sin(),
+                                )
+                            })
+                            .collect();
+                        let accent = readable_on_dark(hex_to_color32(
+                            &ev.overall_rank_color,
+                            theme::LOG_TEXT,
+                        ));
+                        let fill =
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55);
+                        // Fan triangles from center so concave star-shaped radar polygons tessellate cleanly.
+                        for i in 0..ppoly.len() {
+                            let a = ppoly[i];
+                            let b = ppoly[(i + 1) % ppoly.len()];
+                            painter.add(Shape::convex_polygon(
+                                vec![center, a, b],
+                                fill,
+                                Stroke::NONE,
+                            ));
+                        }
+                        painter.add(Shape::closed_line(
+                            ppoly.clone(),
+                            Stroke::new(2.0_f32, accent),
+                        ));
+                        for &pt in &ppoly {
+                            painter.circle_filled(pt, 3.2, accent);
+                        }
+                    }
+                });
+            },
+        );
+    };
+
+    let render_breakdown = |ui: &mut egui::Ui, actions: &mut BenchmarksActions, w: f32| {
+        let card_inner_w = (w - 22.0).max(200.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(w, 0.0),
+            Layout::top_down(Align::LEFT),
+            |ui| {
+                ui.set_max_width(w);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(card_inner_w);
+                    ui.set_max_width(card_inner_w);
+                    ui.label(theme::bold_text(
+                        "Subcategory Bottlenecks (Weakest First)",
+                        12.5,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.add_space(6.0);
+
+                    let mut sorted_subs: Vec<usize> = (0..ev.subcategories.len()).collect();
+                    sorted_subs.sort_by(|&a, &b| {
+                        ev.subcategories[a]
+                            .energy
+                            .total_cmp(&ev.subcategories[b].energy)
+                    });
+
+                    for si in sorted_subs {
+                        let sub = &ev.subcategories[si];
+                        let scol = readable_on_dark(hex_to_color32(
+                            &sub.subcategory_color,
+                            theme::LOG_TEXT,
+                        ));
+                        let best_push = sub
+                            .scenario_indices
+                            .iter()
+                            .map(|&i| &ev.scenarios[i])
+                            .max_by_key(|s| s.potential.score);
+
+                        ui.horizontal(|ui| {
+                            ui.label(theme::bold_text(
+                                format!("{} · {}", sub.category_name, sub.subcategory_name),
+                                11.2,
+                                scol,
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(bp) = best_push
+                                    && theme::play_icon_button(ui, 18.0)
+                                        .on_hover_text(format!("Play '{}'", bp.name))
+                                        .clicked()
+                                {
+                                    actions.play_scenario = Some(bp.name.clone());
+                                }
+                                ui.label(theme::bold_text(
+                                    format!("{} ({:.0}E)", sub.rank_name, sub.energy),
+                                    11.0,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                            });
+                        });
+
+                        let bw = card_inner_w.max(120.0);
+                        let (brect, _) =
+                            ui.allocate_exact_size(Vec2::new(bw, 8.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            brect,
+                            CornerRadius::same(3),
+                            theme::SURFACE_COLOR,
+                        );
+                        let frac = (sub.energy / max_e).clamp(0.0, 1.0) as f32;
+                        if frac > 0.005 {
+                            let frect =
+                                Rect::from_min_size(brect.min, Vec2::new(bw * frac, brect.height()));
+                            ui.painter()
+                                .rect_filled(frect, CornerRadius::same(3), scol);
+                        }
+                        if let Some(fe) = sub.friend_energy {
+                            let fx = brect.left() + bw * (fe / max_e).clamp(0.0, 1.0) as f32;
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(fx, brect.top() - 1.0),
+                                    Pos2::new(fx, brect.bottom() + 1.0),
+                                ],
+                                Stroke::new(2.0_f32, theme::YELLOW),
+                            );
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            },
+        );
+    };
+
+    if side_by_side {
+        let half = (avail_w - 8.0) * 0.5;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            render_radar(ui, state, half);
+            render_breakdown(ui, actions, half);
+        });
+    } else {
+        render_radar(ui, state, avail_w);
+        ui.add_space(6.0);
+        render_breakdown(ui, actions, avail_w);
+    }
+}

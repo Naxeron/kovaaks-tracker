@@ -26,6 +26,10 @@ pub struct CsvRunMetrics {
     pub accuracy: Option<f64>,
     pub pause_count: Option<u32>,
     pub pause_duration_secs: Option<f64>,
+    pub horiz_sens: Option<f64>,
+    pub sens_scale: Option<String>,
+    pub fov: Option<f64>,
+    pub cm360: Option<f64>,
 }
 
 /// Append-only per-run row persisted into the `run_history` SQLite table.
@@ -45,6 +49,14 @@ pub struct RunHistoryRow {
     pub pause_duration_secs: Option<f64>,
     pub is_pb: bool,
     pub is_aborted: bool,
+    #[serde(default)]
+    pub horiz_sens: Option<f64>,
+    #[serde(default)]
+    pub sens_scale: Option<String>,
+    #[serde(default)]
+    pub fov: Option<f64>,
+    #[serde(default)]
+    pub cm360: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +78,8 @@ pub struct LocalStatRecord {
     pub recent_median_score: Option<f64>,
     #[serde(default)]
     pub aborted_count: u32,
+    #[serde(default)]
+    pub recent_cm360: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +97,58 @@ pub struct LocalScenarioStats {
     pub recent_median_score: Option<f64>,
     pub clean_recent_scores: Vec<f64>,
     pub aborted_count: u32,
+    pub recent_cm360: Option<f64>,
+}
+
+/// Convert KovaaK's `(Horiz Sens, Sens Scale)` + `mouse_dpi` into physical `cm/360`.
+pub fn compute_cm360(horiz_sens: f64, sens_scale: Option<&str>, mouse_dpi: u32) -> Option<f64> {
+    if !horiz_sens.is_finite() || horiz_sens <= 0.0 || mouse_dpi == 0 {
+        return None;
+    }
+    let scale = sens_scale.unwrap_or("").trim().to_ascii_lowercase();
+    if scale.contains("cm/360") || scale == "cm360" || scale == "cm" {
+        return (2.0..=250.0).contains(&horiz_sens).then_some(horiz_sens);
+    }
+    if scale.contains("in/360") || scale == "inch" || scale == "inches" {
+        let cm = horiz_sens * 2.54;
+        return (2.0..=250.0).contains(&cm).then_some(cm);
+    }
+    let yaw = if scale.contains("valorant") {
+        0.07
+    } else if scale.contains("overwatch")
+        || scale.contains("cod")
+        || scale.contains("warzone")
+        || scale.contains("destiny")
+    {
+        0.0066
+    } else if scale.contains("quake")
+        || scale.contains("source")
+        || scale.contains("cs")
+        || scale.contains("apex")
+        || scale.contains("tf2")
+        || scale.contains("titanfall")
+        || scale.contains("splitgate")
+    {
+        0.022
+    } else if scale.contains("fortnite") && scale.contains("slider") {
+        0.5555
+    } else if scale.contains("fortnite") {
+        0.005555
+    } else if scale.contains("rainbow") || scale.contains("r6") || scale.contains("reflex") {
+        0.005729578
+    } else if scale.contains("diabotical") {
+        0.0044
+    } else if scale.contains("paladins") {
+        0.011
+    } else if scale.contains("marvel") {
+        0.0175
+    } else if scale.contains("pubg") {
+        0.002222
+    } else {
+        return None;
+    };
+    let cm = (360.0 * 2.54) / (horiz_sens * yaw * mouse_dpi as f64);
+    (cm.is_finite() && (2.0..=250.0).contains(&cm)).then_some(cm)
 }
 
 impl LocalScenarioStats {
@@ -343,6 +409,11 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
     let mut kills: Option<u32> = None;
     let mut pause_count: Option<u32> = None;
     let mut pause_duration_secs: Option<f64> = None;
+    let mut horiz_sens: Option<f64> = None;
+    let mut sens_scale: Option<String> = None;
+    let mut fov: Option<f64> = None;
+    let mut explicit_cm360: Option<f64> = None;
+    let mut csv_dpi: Option<u32> = None;
     let mut dmg_done_footer: Option<f64> = None;
     let mut dmg_possible_footer: Option<f64> = None;
     let mut efficiency_footer: Option<f64> = None;
@@ -426,6 +497,23 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
             pause_count = parse_first_u32(rest);
         } else if let Some(rest) = line.strip_prefix("Pause Duration:,") {
             pause_duration_secs = parse_first_f64(rest).filter(|&v| v >= 0.0);
+        } else if let Some(rest) = line.strip_prefix("Horiz Sens:,") {
+            horiz_sens = parse_first_f64(rest).filter(|&v| v > 0.0);
+        } else if let Some(rest) = line.strip_prefix("Sens Scale:,") {
+            let tok = rest.split(',').next().unwrap_or("").trim();
+            if !tok.is_empty() {
+                sens_scale = Some(tok.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("FOV:,") {
+            fov = parse_first_f64(rest).filter(|&v| (20.0..=180.0).contains(&v));
+        } else if let Some(rest) = line
+            .strip_prefix("cm/360:,")
+            .or_else(|| line.strip_prefix("CM/360:,"))
+            .or_else(|| line.strip_prefix("cm360:,"))
+        {
+            explicit_cm360 = parse_first_f64(rest).filter(|&v| (2.0..=250.0).contains(&v));
+        } else if let Some(rest) = line.strip_prefix("DPI:,") {
+            csv_dpi = parse_first_u32(rest).filter(|&d| (100..=32_000).contains(&d));
         }
     }
 
@@ -463,6 +551,20 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
         None
     };
 
+    let cm360 = explicit_cm360.or_else(|| {
+        let hs = horiz_sens?;
+        if let Some(dpi) = csv_dpi {
+            compute_cm360(hs, sens_scale.as_deref(), dpi)
+        } else if sens_scale
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("cm/360") || s.eq_ignore_ascii_case("cm360"))
+        {
+            compute_cm360(hs, sens_scale.as_deref(), 800)
+        } else {
+            None
+        }
+    });
+
     Some(CsvRunMetrics {
         score,
         duration_secs,
@@ -474,6 +576,10 @@ pub fn read_run_metrics_from_csv(path: &Path) -> Option<CsvRunMetrics> {
         accuracy,
         pause_count,
         pause_duration_secs,
+        horiz_sens,
+        sens_scale,
+        fov,
+        cm360,
     })
 }
 
@@ -512,6 +618,18 @@ pub fn parse_local_stats_incremental(
     cached_records: &mut HashMap<String, LocalStatRecord>,
     known_files: &mut HashSet<String>,
     now_local: Option<NaiveDateTime>,
+) -> IncrementalStatsUpdate {
+    parse_local_stats_incremental_with_dpi(stats_dir, cached_records, known_files, now_local, 800)
+}
+
+/// Same as [`parse_local_stats_incremental`], converting CSV `(Horiz Sens, Sens Scale)` to `cm/360`
+/// with `mouse_dpi` whenever the CSV doesn't report `cm/360` directly.
+pub fn parse_local_stats_incremental_with_dpi(
+    stats_dir: &Path,
+    cached_records: &mut HashMap<String, LocalStatRecord>,
+    known_files: &mut HashSet<String>,
+    now_local: Option<NaiveDateTime>,
+    mouse_dpi: u32,
 ) -> IncrementalStatsUpdate {
     let mut result = IncrementalStatsUpdate::default();
     if !stats_dir.exists() {
@@ -577,10 +695,17 @@ pub fn parse_local_stats_incremental(
                 recent_durations: Vec::new(),
                 recent_median_score: None,
                 aborted_count: 0,
+                recent_cm360: None,
             });
 
         let last_played_dt = NaiveDateTime::parse_from_str(&entry.last_played, "%Y-%m-%dT%H:%M:%S")
             .unwrap_or(dt);
+
+        let resolved_cm360 = metrics.cm360.or_else(|| {
+            metrics
+                .horiz_sens
+                .and_then(|hs| compute_cm360(hs, metrics.sens_scale.as_deref(), mouse_dpi))
+        });
 
         let mut is_pb = false;
         if aborted {
@@ -588,6 +713,9 @@ pub fn parse_local_stats_incremental(
             aborted_new_files.insert(fname.clone());
         } else {
             entry.count += 1;
+            if let Some(cm) = resolved_cm360 {
+                entry.recent_cm360 = Some(cm);
+            }
             let (pb_now, needs_recount) =
                 record_pb_observation(entry, metrics.score, &fname, dt, last_played_dt);
             is_pb = pb_now;
@@ -652,6 +780,10 @@ pub fn parse_local_stats_incremental(
             pause_duration_secs: metrics.pause_duration_secs,
             is_pb,
             is_aborted: aborted,
+            horiz_sens: metrics.horiz_sens,
+            sens_scale: metrics.sens_scale,
+            fov: metrics.fov,
+            cm360: resolved_cm360,
         });
 
         touched_scenarios.insert(sname);
@@ -715,6 +847,7 @@ pub fn parse_local_stats_incremental(
                 recent_median_score,
                 clean_recent_scores: clean_vals,
                 aborted_count: entry.aborted_count,
+                recent_cm360: entry.recent_cm360,
             },
         );
     }

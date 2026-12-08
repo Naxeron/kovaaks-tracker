@@ -9,6 +9,7 @@ use egui::{CursorIcon, Key, Pos2, Vec2};
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use kovaaks_tracker::ui::benchmarks::BenchmarkSubTab;
 use kovaaks_tracker::ui::headless::{HeadlessModal, HeadlessViewOptions};
 use kovaaks_tracker::ui::twin::{FriendArchetype, TwinSourceTab};
 use kovaaks_tracker::ui::ui_probe::{
@@ -144,6 +145,38 @@ fn wgpu_renders_all_primary_views_to_png_headlessly() {
             },
         ),
         (
+            "benchmarks_sheet",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Sheet,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks_potential",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Potential,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks_history",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::History,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks_radar",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Radar,
+                ..Default::default()
+            },
+        ),
+        (
             "settings",
             HeadlessViewOptions {
                 modal: Some(HeadlessModal::Settings),
@@ -249,21 +282,21 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
     });
     narrow.run_steps(3);
 
-    let twin_tab_bounds = narrow
-        .query_all_by_label("Aimer Twin")
+    let bench_tab_bounds = narrow
+        .query_all_by_label("Benchmarks")
         .next()
-        .expect("Aimer Twin tab should exist")
+        .expect("Benchmarks tab should exist")
         .raw_bounds()
-        .expect("Aimer Twin tab should have bounds");
+        .expect("Benchmarks tab should have bounds");
 
     // Collect every header-row node strictly to the right of the tabs (y < 45).
     let mut min_right_action_x0 = f64::INFINITY;
     for child in narrow.node().query_all(by().recursive(false)) {
         if let Some(r) = child.raw_bounds()
             && r.y0 < 45.0
-            && r.x0 > twin_tab_bounds.x0 + 40.0
+            && r.x0 > bench_tab_bounds.x0 + 40.0
             && r.x1 <= 800.0
-            && child.label().as_deref() != Some("Aimer Twin")
+            && child.label().as_deref() != Some("Benchmarks")
         {
             min_right_action_x0 = min_right_action_x0.min(r.x0);
         }
@@ -273,24 +306,66 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
         "expected right-aligned header buttons"
     );
     assert!(
-        twin_tab_bounds.x1 < min_right_action_x0,
-        "Header overlap at 800px: Aimer Twin ends at {:.1} but right actions start at {:.1}",
-        twin_tab_bounds.x1,
+        bench_tab_bounds.x1 < min_right_action_x0,
+        "Header overlap at 800px: Benchmarks ends at {:.1} but right actions start at {:.1}",
+        bench_tab_bounds.x1,
         min_right_action_x0
     );
     narrow.state_mut().shutdown_background();
 
-    // 2. Twin Friends & Twin Global at 1200x800: verify no text/widget clips past viewport right edge.
+    // 2. Twin & Benchmarks views at 1200x800: verify no text/widget clips past viewport right edge.
     let mut wide = build_wgpu_harness(&scratch, Vec2::new(1200.0, 800.0), 1.0, false);
-    for (label, source) in [
-        ("twin-friends", TwinSourceTab::Friends),
-        ("twin-global", TwinSourceTab::Global),
+    for (label, opts) in [
+        (
+            "twin-friends",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Friends,
+                ..Default::default()
+            },
+        ),
+        (
+            "twin-global",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Global,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-sheet",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Sheet,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-potential",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Potential,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-history",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::History,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-radar",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Radar,
+                ..Default::default()
+            },
+        ),
     ] {
-        wide.state_mut().apply_headless_view(&HeadlessViewOptions {
-            tab: ActiveTab::AimerTwin,
-            twin_source: source,
-            ..Default::default()
-        });
+        wide.state_mut().apply_headless_view(&opts);
         wide.run_steps(3);
 
         for node in wide.node().query_all(by()) {
@@ -303,6 +378,27 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
                     r.x1
                 );
             }
+        }
+        if label == "benchmarks-sheet" {
+            let elite = find_node(&wide, "Elite (Unofficial)")
+                .expect("Benchmarks Elite difficulty chip should exist");
+            let sync = find_node(&wide, "Sync").expect("Benchmarks Sync button should exist");
+            assert!(
+                elite.rect.right() <= sync.rect.left() + 1.0,
+                "Benchmarks Row 1 difficulty pills overlapped Sync button ({:.1} > {:.1})",
+                elite.rect.right(),
+                sync.rect.left()
+            );
+            let radar = find_node(&wide, "Radar & Balance")
+                .expect("Benchmarks Radar sub-tab should exist");
+            let playlist = find_node(&wide, "Playlist")
+                .expect("Benchmarks Playlist action button should exist");
+            assert!(
+                radar.rect.right() <= playlist.rect.left() + 1.0,
+                "Benchmarks sub-tab bar overlapped Playlist button ({:.1} > {:.1})",
+                radar.rect.right(),
+                playlist.rect.left()
+            );
         }
     }
     wide.state_mut().shutdown_background();
@@ -634,6 +730,13 @@ fn interactive_tracker_workflows_search_sort_right_click_and_modals() {
         harness.state().selected_scenario_name().map(str::to_owned),
         sel_before
     );
+
+    // Tab 4 switches to Benchmarks and hides Inspector.
+    press_key(&mut harness, Key::Num4);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Benchmarks);
+    assert!(find_node(&harness, "Potential Inspector").is_none());
+    press_key(&mut harness, Key::Num1);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
 
     harness.state_mut().shutdown_background();
 }

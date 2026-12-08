@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::constants::API_FETCH_WORKERS;
@@ -339,6 +340,238 @@ pub fn json_value_to_i64(val: Option<&Value>) -> Option<i64> {
     }
 }
 
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round_score(v: f64) -> f64 {
+    if v.abs() >= 1000.0 {
+        (v * 10.0).round() / 10.0
+    } else {
+        (v * 100.0).round() / 100.0
+    }
+}
+
+fn quantile_sorted_f64(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+fn median_in_range(values: &[f64], lo: f64, hi: f64) -> Option<f64> {
+    let mut clean: Vec<f64> = values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= lo && *v <= hi)
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    clean.sort_by(|a, b| a.total_cmp(b));
+    Some(quantile_sorted_f64(&clean, 0.5))
+}
+
+/// Compact top-100 global leaderboard telemetry (`cm/360` quantiles, FOV, FPS, score anchors).
+///
+/// Published inline on popular scenarios inside `scenarios.json.gz` at zero extra HTTP request
+/// cost during `scenario-publisher`'s accurate entry-count sweep, and consumed directly by both
+/// the Potential model and the Potential Inspector sensitivity boxplot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CompactTopMeta {
+    /// Count of valid `cm/360` samples (post-IQR trimming) in the top-100 page.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub n: u16,
+    /// `[p10, p25, p50, p75, p90]` sensitivity quantiles in `cm/360`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cm: Option<[f64; 5]>,
+    /// Median top-100 FOV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov: Option<f64>,
+    /// Median top-100 average FPS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
+    /// Score anchors `[rank_1, rank_10, rank_25, rank_50, rank_100]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sc: Option<[f64; 5]>,
+}
+
+impl CompactTopMeta {
+    pub fn is_useful(&self) -> bool {
+        self.cm.is_some() || self.sc.is_some() || self.fov.is_some() || self.fps.is_some()
+    }
+
+    /// Relative spread across the top-100 score ladder: `(rank_1 - rank_100) / rank_100`.
+    pub fn top100_score_spread(&self) -> Option<f64> {
+        let [s1, _, _, _, s100] = self.sc?;
+        if s1.is_finite() && s100.is_finite() && s100 > 1e-6 && s1 >= s100 {
+            Some((s1 - s100) / s100)
+        } else {
+            None
+        }
+    }
+
+    /// Approximate local score density at the top of the leaderboard: score drop from `#10` to `#100`
+    /// normalized by `#100` (robust to #1 outliers/cheaters).
+    pub fn robust_top100_spread(&self) -> Option<f64> {
+        let [_, s10, _, _, s100] = self.sc?;
+        if s10.is_finite() && s100.is_finite() && s100 > 1e-6 && s10 >= s100 {
+            Some((s10 - s100) / s100)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawGlobalMetaPage {
+    #[serde(default)]
+    total: Option<Value>,
+    #[serde(default)]
+    data: Option<Vec<RawGlobalMetaRow>>,
+}
+
+#[derive(Deserialize)]
+struct RawGlobalMetaRow {
+    #[serde(default)]
+    score: Option<Value>,
+    #[serde(default)]
+    attributes: Option<RawGlobalMetaAttrs>,
+}
+
+#[derive(Deserialize)]
+struct RawGlobalMetaAttrs {
+    #[serde(default)]
+    cm360: Option<Value>,
+    #[serde(default)]
+    fov: Option<Value>,
+    #[serde(rename = "avgFps", default)]
+    avg_fps: Option<Value>,
+}
+
+fn json_val_f64(val: Option<&Value>) -> Option<f64> {
+    match val? {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+/// Parse `/webapp-backend/leaderboard/scores/global` bytes into `(accurate_total, compact_top_meta)`.
+///
+/// When `extract_meta` is `false`, only `total` is returned (matching `max=1` behavior).
+pub fn parse_accurate_count_and_meta_bytes(
+    bytes: &[u8],
+    extract_meta: bool,
+) -> Result<(Option<i64>, Option<CompactTopMeta>), ApiError> {
+    let parsed: RawGlobalMetaPage = serde_json::from_slice(bytes)
+        .map_err(|e| ApiError::Parse(format!("Invalid global leaderboard JSON: {e}")))?;
+    let total = json_value_to_i64(parsed.total.as_ref());
+    if !extract_meta {
+        return Ok((total, None));
+    }
+
+    let rows = parsed.data.unwrap_or_default();
+    if rows.is_empty() {
+        return Ok((total, None));
+    }
+
+    let mut raw_cm: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut raw_fov: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut raw_fps: Vec<f64> = Vec::with_capacity(rows.len());
+    let mut scores: Vec<f64> = Vec::with_capacity(rows.len());
+
+    for row in &rows {
+        if let Some(s) = json_val_f64(row.score.as_ref())
+            && s > 0.0
+        {
+            scores.push(s);
+        }
+        if let Some(ref attrs) = row.attributes {
+            if let Some(c) = json_val_f64(attrs.cm360.as_ref())
+                && (2.0..=250.0).contains(&c)
+            {
+                raw_cm.push(c);
+            }
+            if let Some(f) = json_val_f64(attrs.fov.as_ref()) {
+                raw_fov.push(f);
+            }
+            if let Some(fps) = json_val_f64(attrs.avg_fps.as_ref()) {
+                raw_fps.push(fps);
+            }
+        }
+    }
+
+    raw_cm.sort_by(|a, b| a.total_cmp(b));
+    if raw_cm.len() >= 8 {
+        let q1 = quantile_sorted_f64(&raw_cm, 0.25);
+        let q3 = quantile_sorted_f64(&raw_cm, 0.75);
+        let iqr = (q3 - q1).max(1.0);
+        let lo = (q1 - 1.5 * iqr).max(2.0);
+        let hi = (q3 + 1.5 * iqr).min(250.0);
+        let trimmed: Vec<f64> = raw_cm
+            .iter()
+            .copied()
+            .filter(|&x| x >= lo && x <= hi)
+            .collect();
+        if trimmed.len() >= 4 {
+            raw_cm = trimmed;
+        }
+    }
+
+    let (n, cm) = if raw_cm.is_empty() {
+        (0, None)
+    } else {
+        (
+            raw_cm.len().min(u16::MAX as usize) as u16,
+            Some([
+                round1(quantile_sorted_f64(&raw_cm, 0.10)),
+                round1(quantile_sorted_f64(&raw_cm, 0.25)),
+                round1(quantile_sorted_f64(&raw_cm, 0.50)),
+                round1(quantile_sorted_f64(&raw_cm, 0.75)),
+                round1(quantile_sorted_f64(&raw_cm, 0.90)),
+            ]),
+        )
+    };
+
+    let fov = median_in_range(&raw_fov, 40.0, 179.0).map(round1);
+    let fps = median_in_range(&raw_fps, 15.0, 2500.0).map(|v| v.round());
+
+    let sc = if scores.len() >= 10 {
+        scores.sort_by(|a, b| b.total_cmp(a));
+        let last = scores.len() - 1;
+        Some([
+            round_score(scores[0]),
+            round_score(scores[9.min(last)]),
+            round_score(scores[24.min(last)]),
+            round_score(scores[49.min(last)]),
+            round_score(scores[99.min(last)]),
+        ])
+    } else {
+        None
+    };
+
+    let meta = CompactTopMeta {
+        n,
+        cm,
+        fov,
+        fps,
+        sc,
+    };
+    Ok((total, meta.is_useful().then_some(meta)))
+}
+
 /// Fetch the accurate unique-player entry count from `/leaderboard/scores/global`.
 pub fn get_accurate_entry_count(
     client: &Client,
@@ -359,10 +592,30 @@ pub(crate) fn get_accurate_entry_count_from_url(
     leaderboard_id: &str,
     cancel: &AtomicBool,
 ) -> Result<Option<i64>, ApiError> {
+    let (count, _) = get_accurate_entry_count_and_meta_from_url(
+        client,
+        url,
+        leaderboard_id,
+        false,
+        cancel,
+    )?;
+    Ok(count)
+}
+
+/// Fetch accurate unique-player entry count and (when `fetch_top_meta` is true) compact Top-100
+/// sensitivity/score quantiles in a single `/leaderboard/scores/global` request.
+pub(crate) fn get_accurate_entry_count_and_meta_from_url(
+    client: &Client,
+    url: &str,
+    leaderboard_id: &str,
+    fetch_top_meta: bool,
+    cancel: &AtomicBool,
+) -> Result<(Option<i64>, Option<CompactTopMeta>), ApiError> {
+    let max_param = if fetch_top_meta { "100" } else { "1" };
     let query = [
         ("leaderboardId", leaderboard_id.to_string()),
         ("page", "0".to_string()),
-        ("max", "1".to_string()),
+        ("max", max_param.to_string()),
     ];
     let resp = match api_request_with_retry(
         client,
@@ -378,17 +631,23 @@ pub(crate) fn get_accurate_entry_count_from_url(
         Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
         Err(err) => {
             log::debug!("Failed to fetch accurate count for lid={leaderboard_id}: {err}");
-            return Ok(None);
+            return Ok((None, None));
         }
     };
-    let data: Value = match resp.json() {
-        Ok(v) => v,
+    let bytes = match resp.bytes() {
+        Ok(b) => b,
+        Err(err) => {
+            log::debug!("Failed reading global count body for lid={leaderboard_id}: {err}");
+            return Ok((None, None));
+        }
+    };
+    match parse_accurate_count_and_meta_bytes(&bytes, fetch_top_meta) {
+        Ok(res) => Ok(res),
         Err(err) => {
             log::debug!("Invalid global count JSON for lid={leaderboard_id}: {err}");
-            return Ok(None);
+            Ok((None, None))
         }
-    };
-    Ok(json_value_to_i64(data.get("total")))
+    }
 }
 
 #[cfg(test)]
@@ -734,5 +993,40 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ApiError::Cancelled));
         assert_eq!(server.call_count(), 2);
+    }
+
+    #[test]
+    fn parse_accurate_count_and_meta_extracts_quantiles_and_score_anchors() {
+        let mut rows = Vec::new();
+        for i in 0..20 {
+            let cm = if i == 19 { 245.0 } else { 25.0 + i as f64 }; // 245.0 is a high outlier
+            let score = 1500.0 - (i as f64) * 10.0;
+            rows.push(format!(
+                r#"{{"score":{score},"attributes":{{"cm360":{cm},"fov":103,"avgFps":360}}}}"#
+            ));
+        }
+        let payload = format!(r#"{{"total":12345,"data":[{}]}}"#, rows.join(","));
+
+        // With extract_meta = false (max=1 path), only total is returned.
+        let (total_only, meta_none) =
+            parse_accurate_count_and_meta_bytes(payload.as_bytes(), false).unwrap();
+        assert_eq!(total_only, Some(12_345));
+        assert!(meta_none.is_none());
+
+        // With extract_meta = true (max=100 path), compact quantiles & score anchors are extracted.
+        let (total, meta_opt) =
+            parse_accurate_count_and_meta_bytes(payload.as_bytes(), true).unwrap();
+        assert_eq!(total, Some(12_345));
+        let meta = meta_opt.expect("compact top meta");
+        assert_eq!(meta.n, 19); // outlier 245.0 trimmed
+        let cm = meta.cm.expect("cm360 quantiles");
+        assert!(cm[0] < cm[1] && cm[1] < cm[2] && cm[2] < cm[3] && cm[3] < cm[4]);
+        assert!((cm[2] - 34.0).abs() < 0.2);
+        assert_eq!(meta.fov, Some(103.0));
+        assert_eq!(meta.fps, Some(360.0));
+        let sc = meta.sc.expect("score anchors");
+        assert!((sc[0] - 1500.0).abs() < 0.1);
+        assert!((sc[1] - 1410.0).abs() < 0.1);
+        assert!(meta.robust_top100_spread().unwrap() > 0.05);
     }
 }

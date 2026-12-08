@@ -12,7 +12,9 @@ use chrono::{NaiveDateTime, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::benchmarks::{BenchmarkDefinition, ScenarioTopMeta};
 use crate::constants::{LOCAL_STATS_CACHE_VERSION, MAX_HISTORY_POINTS};
+use crate::http::CompactTopMeta;
 use crate::scoring::{TimelineMetricsPlan, parse_iso_dt};
 use crate::stats::{LocalStatRecord, RunHistoryRow};
 
@@ -40,6 +42,7 @@ pub struct ScenarioRecord {
     pub popularity_trend: f64,
     pub new_entries_24h: i64,
     pub plays: i64,
+    pub top_meta: Option<CompactTopMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -200,7 +203,8 @@ impl CacheDb {
                 aim_type TEXT,
                 popularity_trend REAL NOT NULL DEFAULT 0.0,
                 new_entries_24h INTEGER NOT NULL DEFAULT 0,
-                plays INTEGER NOT NULL DEFAULT 0
+                plays INTEGER NOT NULL DEFAULT 0,
+                top_meta_json TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_scenarios_entries ON scenarios(entries DESC);
 
@@ -341,10 +345,23 @@ impl CacheDb {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS benchmarks_cache (
+                benchmark_id INTEGER PRIMARY KEY,
+                definition_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scenario_top_meta (
+                lid TEXT PRIMARY KEY,
+                meta_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            );
             "#,
         )?;
         Self::ensure_scenarios_columns(&conn)?;
         Self::ensure_local_stats_columns(&conn)?;
+        Self::ensure_run_history_columns(&conn)?;
         Self::ensure_user_played_columns(&conn)?;
         Self::ensure_score_events_columns(&conn)?;
         Ok(())
@@ -357,6 +374,9 @@ impl CacheDb {
                 "ALTER TABLE scenarios ADD COLUMN plays INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !existing.contains("top_meta_json") {
+            conn.execute("ALTER TABLE scenarios ADD COLUMN top_meta_json TEXT", [])?;
         }
         Ok(())
     }
@@ -428,6 +448,30 @@ impl CacheDb {
                 "ALTER TABLE local_stats ADD COLUMN aborted_count INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        if !existing.contains("recent_cm360") {
+            conn.execute(
+                "ALTER TABLE local_stats ADD COLUMN recent_cm360 REAL",
+                [],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_run_history_columns(conn: &Connection) -> rusqlite::Result<()> {
+        let existing = table_columns(conn, "run_history")?;
+        for (col, ty) in [
+            ("horiz_sens", "REAL"),
+            ("sens_scale", "TEXT"),
+            ("fov", "REAL"),
+            ("cm360", "REAL"),
+        ] {
+            if !existing.contains(col) {
+                conn.execute(
+                    &format!("ALTER TABLE run_history ADD COLUMN {col} {ty}"),
+                    [],
+                )?;
+            }
         }
         Ok(())
     }
@@ -514,12 +558,13 @@ impl CacheDb {
              SELECT n.lid, n.name, n.entries, n.aim_type,
                     COALESCE(o.popularity_trend, 0.0) AS popularity_trend,
                     COALESCE(o.new_entries_24h, 0) AS new_entries_24h,
-                    COALESCE(o.plays, 0) AS plays
+                    COALESCE(o.plays, 0) AS plays,
+                    o.top_meta_json AS top_meta_json
              FROM _new_scenarios n
              LEFT JOIN scenarios o ON o.lid = n.lid;
              DELETE FROM scenarios;
-             INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays)
-             SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays FROM _merged_scenarios;
+             INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays, top_meta_json)
+             SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays, top_meta_json FROM _merged_scenarios;
              DROP TABLE _merged_scenarios;
              DELETE FROM _new_scenarios;",
         )?;
@@ -549,22 +594,26 @@ impl CacheDb {
         conn: &Connection,
         min_entries: u32,
     ) -> rusqlite::Result<(Vec<ScenarioRecord>, HashMap<String, ScoreRecord>)> {
-        let has_plays = table_columns(conn, "scenarios")?.contains("plays");
+        let cols = table_columns(conn, "scenarios")?;
+        let has_plays = cols.contains("plays");
+        let has_top_meta = cols.contains("top_meta_json");
         let mut scenarios = Vec::new();
         {
-            let sql = if has_plays {
-                "SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays
+            let plays_expr = if has_plays { "plays" } else { "0" };
+            let meta_expr = if has_top_meta { "top_meta_json" } else { "NULL" };
+            let sql = format!(
+                "SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, {plays_expr}, {meta_expr}
                  FROM scenarios
                  WHERE entries >= ?1
                  ORDER BY entries DESC, lid ASC"
-            } else {
-                "SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, 0
-                 FROM scenarios
-                 WHERE entries >= ?1
-                 ORDER BY entries DESC, lid ASC"
-            };
-            let mut stmt = conn.prepare(sql)?;
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([min_entries as i64], |row| {
+                let raw_meta: Option<String> = row.get(7).unwrap_or(None);
+                let top_meta = raw_meta
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<CompactTopMeta>(s).ok())
+                    .filter(CompactTopMeta::is_useful);
                 Ok(ScenarioRecord {
                     lid: row.get(0)?,
                     name: row.get(1)?,
@@ -573,10 +622,36 @@ impl CacheDb {
                     popularity_trend: row.get(4)?,
                     new_entries_24h: row.get(5)?,
                     plays: row.get::<_, i64>(6).unwrap_or(0),
+                    top_meta,
                 })
             })?;
             for r in rows {
                 scenarios.push(r?);
+            }
+        }
+
+        // Fallback-enrich any scenario lacking inline published `top_meta_json` from `scenario_top_meta`.
+        if table_exists(conn, "scenario_top_meta")? {
+            let mut live_meta: HashMap<String, CompactTopMeta> = HashMap::new();
+            let mut stmt = conn.prepare("SELECT lid, meta_json FROM scenario_top_meta")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                let (lid, raw) = r?;
+                if let Ok(full) = serde_json::from_str::<ScenarioTopMeta>(&raw) {
+                    let compact = full.to_compact();
+                    if compact.is_useful() {
+                        live_meta.insert(lid, compact);
+                    }
+                }
+            }
+            if !live_meta.is_empty() {
+                for sc in &mut scenarios {
+                    if sc.top_meta.is_none()
+                        && let Some(m) = live_meta.remove(&sc.lid)
+                    {
+                        sc.top_meta = Some(m);
+                    }
+                }
             }
         }
 
@@ -1257,11 +1332,16 @@ impl CacheDb {
         } else {
             "0"
         };
+        let cm_col = if cols.contains("recent_cm360") {
+            "recent_cm360"
+        } else {
+            "NULL"
+        };
         let sql = format!(
             "SELECT scenario_name, count, last_played, recent_scores_json, trend,
                     runs_since_recent_pb, best_score, best_score_file,
                     runs_since_pb, pb_observations, recent_sample_count,
-                    {dur_col}, {med_col}, {ab_col}
+                    {dur_col}, {med_col}, {ab_col}, {cm_col}
              FROM local_stats"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -1285,6 +1365,7 @@ impl CacheDb {
                 recent_durations: serde_json::from_str(&durs_json).unwrap_or_default(),
                 recent_median_score: r.get(12)?,
                 aborted_count: r.get::<_, i64>(13)?.max(0) as u32,
+                recent_cm360: r.get(14)?,
             })
         })?;
         for r in rows {
@@ -1417,7 +1498,8 @@ impl CacheDb {
         let mut stmt = conn.prepare(
             "SELECT filename, scenario_name, played_at, score,
                     duration_secs, time_remaining_secs, kills, shots, hits, accuracy,
-                    pause_count, pause_duration_secs, is_pb, is_aborted
+                    pause_count, pause_duration_secs, is_pb, is_aborted,
+                    horiz_sens, sens_scale, fov, cm360
              FROM run_history
              WHERE scenario_name = ?1
              ORDER BY played_at DESC, filename DESC
@@ -1439,9 +1521,218 @@ impl CacheDb {
                 pause_duration_secs: r.get(11)?,
                 is_pb: r.get::<_, i64>(12)? != 0,
                 is_aborted: r.get::<_, i64>(13)? != 0,
+                horiz_sens: r.get(14)?,
+                sens_scale: r.get(15)?,
+                fov: r.get(16)?,
+                cm360: r.get(17)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// Load chronological clean `run_history` rows across a set of scenario names (for Benchmark Rank History).
+    pub fn load_run_history_for_scenarios(
+        &self,
+        scenario_names: &[String],
+    ) -> rusqlite::Result<Vec<RunHistoryRow>> {
+        if scenario_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect()?;
+        Self::query_run_history_for_scenarios_on_conn(&conn, scenario_names)
+    }
+
+    /// Strictly read-only variant of [`Self::load_run_history_for_scenarios`].
+    pub fn load_run_history_for_scenarios_readonly(
+        &self,
+        scenario_names: &[String],
+    ) -> rusqlite::Result<Vec<RunHistoryRow>> {
+        if scenario_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "run_history")? {
+            return Ok(Vec::new());
+        }
+        Self::query_run_history_for_scenarios_on_conn(&conn, scenario_names)
+    }
+
+    fn query_run_history_for_scenarios_on_conn(
+        conn: &Connection,
+        scenario_names: &[String],
+    ) -> rusqlite::Result<Vec<RunHistoryRow>> {
+        let cols = table_columns(conn, "run_history")?;
+        let hs_col = if cols.contains("horiz_sens") { "horiz_sens" } else { "NULL" };
+        let ss_col = if cols.contains("sens_scale") { "sens_scale" } else { "NULL" };
+        let fov_col = if cols.contains("fov") { "fov" } else { "NULL" };
+        let cm_col = if cols.contains("cm360") { "cm360" } else { "NULL" };
+
+        let norm_targets: HashSet<String> = scenario_names
+            .iter()
+            .map(|n| crate::scoring::normalize_scenario_name(n))
+            .collect();
+
+        // Build exact-name SQL IN list when reasonable, falling back to full scan only if needed.
+        // We fetch by exact `scenario_name IN (...)` first; if any benchmark scenario uses subtle
+        // casing differences, we also match case-insensitively with `LOWER(scenario_name)`.
+        let lowered: Vec<String> = scenario_names
+            .iter()
+            .map(|n| n.trim().to_ascii_lowercase())
+            .collect();
+        let placeholders = vec!["?"; lowered.len()].join(", ");
+        let sql = format!(
+            "SELECT filename, scenario_name, played_at, score,
+                    duration_secs, time_remaining_secs, kills, shots, hits, accuracy,
+                    pause_count, pause_duration_secs, is_pb, is_aborted,
+                    {hs_col}, {ss_col}, {fov_col}, {cm_col}
+             FROM run_history
+             WHERE is_aborted = 0 AND LOWER(scenario_name) IN ({placeholders})
+             ORDER BY played_at ASC, filename ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            lowered.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let rows = stmt.query_map(params_refs.as_slice(), |r| {
+            Ok(RunHistoryRow {
+                filename: r.get(0)?,
+                scenario_name: r.get(1)?,
+                played_at: r.get(2)?,
+                score: r.get(3)?,
+                duration_secs: r.get(4)?,
+                time_remaining_secs: r.get(5)?,
+                kills: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+                shots: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u32),
+                hits: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+                accuracy: r.get(9)?,
+                pause_count: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
+                pause_duration_secs: r.get(11)?,
+                is_pb: r.get::<_, i64>(12)? != 0,
+                is_aborted: r.get::<_, i64>(13)? != 0,
+                horiz_sens: r.get(14)?,
+                sens_scale: r.get(15)?,
+                fov: r.get(16)?,
+                cm360: r.get(17)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            if norm_targets.contains(&crate::scoring::normalize_scenario_name(&row.scenario_name)) {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_benchmark_definition(&self, def: &BenchmarkDefinition) -> rusqlite::Result<()> {
+        let Ok(json) = serde_json::to_string(def) else {
+            return Ok(());
+        };
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO benchmarks_cache(benchmark_id, definition_json, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(benchmark_id) DO UPDATE SET
+                definition_json = excluded.definition_json,
+                fetched_at = excluded.fetched_at",
+            params![def.benchmark_id as i64, json, def.fetched_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_all_benchmark_definitions(
+        &self,
+    ) -> rusqlite::Result<HashMap<u64, BenchmarkDefinition>> {
+        let conn = self.connect()?;
+        Self::load_all_benchmark_definitions_on_conn(&conn)
+    }
+
+    pub fn load_all_benchmark_definitions_readonly(
+        &self,
+    ) -> rusqlite::Result<HashMap<u64, BenchmarkDefinition>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "benchmarks_cache")? {
+            return Ok(HashMap::new());
+        }
+        Self::load_all_benchmark_definitions_on_conn(&conn)
+    }
+
+    fn load_all_benchmark_definitions_on_conn(
+        conn: &Connection,
+    ) -> rusqlite::Result<HashMap<u64, BenchmarkDefinition>> {
+        let mut stmt = conn.prepare("SELECT benchmark_id, definition_json FROM benchmarks_cache")?;
+        let rows = stmt.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let raw: String = r.get(1)?;
+            Ok((id, raw))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            let (id, raw) = r?;
+            if id > 0
+                && let Ok(def) = serde_json::from_str::<BenchmarkDefinition>(&raw)
+            {
+                out.insert(id as u64, def);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_scenario_top_meta(&self, meta: &ScenarioTopMeta) -> rusqlite::Result<()> {
+        let Ok(json) = serde_json::to_string(meta) else {
+            return Ok(());
+        };
+        let compact = meta.to_compact();
+        let compact_json = compact
+            .is_useful()
+            .then(|| serde_json::to_string(&compact).ok())
+            .flatten();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO scenario_top_meta(lid, meta_json, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(lid) DO UPDATE SET
+                meta_json = excluded.meta_json,
+                fetched_at = excluded.fetched_at",
+            params![meta.lid, json, meta.fetched_at],
+        )?;
+        if let Some(cj) = compact_json {
+            let _ = conn.execute(
+                "UPDATE scenarios SET top_meta_json = ?2 WHERE lid = ?1",
+                params![meta.lid, cj],
+            );
+        }
+        Ok(())
+    }
+
+    pub fn load_scenario_top_meta(&self, lid: &str) -> rusqlite::Result<Option<ScenarioTopMeta>> {
+        let conn = self.connect()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT meta_json FROM scenario_top_meta WHERE lid = ?1",
+                [lid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn load_scenario_top_meta_readonly(
+        &self,
+        lid: &str,
+    ) -> rusqlite::Result<Option<ScenarioTopMeta>> {
+        let conn = self.connect_readonly()?;
+        if !table_exists(&conn, "scenario_top_meta")? {
+            return Ok(None);
+        }
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT meta_json FROM scenario_top_meta WHERE lid = ?1",
+                [lid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
     /// Sum clean run count & duration for a scenario since `since_iso` (`%Y-%m-%dT%H:%M:%S`).
@@ -1571,7 +1862,8 @@ impl CacheDb {
                 "SELECT scenario_name, count, last_played, recent_scores_json, trend,
                         runs_since_recent_pb, best_score, best_score_file,
                         runs_since_pb, pb_observations, recent_sample_count,
-                        recent_durations_json, recent_median_score, aborted_count
+                        recent_durations_json, recent_median_score, aborted_count,
+                        recent_cm360
                  FROM local_stats",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -1596,6 +1888,7 @@ impl CacheDb {
                     recent_durations,
                     recent_median_score: r.get(12)?,
                     aborted_count: r.get::<_, i64>(13)?.max(0) as u32,
+                    recent_cm360: r.get(14)?,
                 })
             })?;
             for r in rows {
@@ -1656,8 +1949,8 @@ impl CacheDb {
                     scenario_name, count, last_played, recent_scores_json, trend,
                     runs_since_recent_pb, best_score, best_score_file,
                     runs_since_pb, pb_observations, recent_sample_count,
-                    recent_durations_json, recent_median_score, aborted_count
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    recent_durations_json, recent_median_score, aborted_count, recent_cm360
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                  ON CONFLICT(scenario_name) DO UPDATE SET
                     count = excluded.count,
                     last_played = excluded.last_played,
@@ -1671,7 +1964,8 @@ impl CacheDb {
                     recent_sample_count = excluded.recent_sample_count,
                     recent_durations_json = excluded.recent_durations_json,
                     recent_median_score = excluded.recent_median_score,
-                    aborted_count = excluded.aborted_count",
+                    aborted_count = excluded.aborted_count,
+                    recent_cm360 = excluded.recent_cm360",
             )?;
             for rec in records {
                 let recent_json =
@@ -1693,6 +1987,7 @@ impl CacheDb {
                     durations_json,
                     rec.recent_median_score,
                     rec.aborted_count as i64,
+                    rec.recent_cm360,
                 ])?;
             }
         }
@@ -1708,8 +2003,9 @@ impl CacheDb {
                 "INSERT OR REPLACE INTO run_history(
                     filename, scenario_name, played_at, score,
                     duration_secs, time_remaining_secs, kills, shots, hits, accuracy,
-                    pause_count, pause_duration_secs, is_pb, is_aborted
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    pause_count, pause_duration_secs, is_pb, is_aborted,
+                    horiz_sens, sens_scale, fov, cm360
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )?;
             for run in new_runs {
                 stmt.execute(params![
@@ -1727,6 +2023,10 @@ impl CacheDb {
                     run.pause_duration_secs,
                     i64::from(run.is_pb),
                     i64::from(run.is_aborted),
+                    run.horiz_sens,
+                    run.sens_scale,
+                    run.fov,
+                    run.cm360,
                 ])?;
             }
         }

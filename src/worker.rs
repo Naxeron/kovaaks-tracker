@@ -17,11 +17,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{
     ApiError, DatasetDownload, TotalPlayCandidateRow, download_and_merge_history_to_db,
-    download_scenarios_to_db, fetch_all_scenarios_fallback, get_next_leaderboard_position_points,
-    is_cancelled, is_scenario_downloaded, is_scenario_zombie, kovaaks_discover_user_played,
+    download_scenarios_to_db, evxl_fetch_benchmark_catalog, fetch_all_scenarios_fallback,
+    get_next_leaderboard_position_points, is_cancelled, is_scenario_downloaded, is_scenario_zombie,
+    kovaaks_discover_user_played, kovaaks_fetch_benchmark_catalog,
+    kovaaks_fetch_benchmark_definition, kovaaks_fetch_scenario_top_meta,
     kovaaks_get_friends_scores_parsed, kovaaks_get_global_leaderboard_page,
     kovaaks_get_user_played_total, kovaaks_get_user_total_play_top, kovaaks_login,
-    kovaaks_search_global_leaderboard_user, shared_http_client, shared_pacer,
+    kovaaks_resolve_steam_id, kovaaks_search_global_leaderboard_user, shared_http_client,
+    shared_pacer,
+};
+use crate::benchmarks::{
+    BenchmarkDefinition, KovaaksCatalogBenchmark, ProfileBenchmark, ScenarioTopMeta,
+    load_all_benchmark_profiles, save_evxl_catalog_profiles,
 };
 use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
@@ -39,8 +46,9 @@ use crate::potential::{
 };
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{
-    LocalScenarioStats, is_aborted_run, list_stats_files, parse_local_stats_incremental,
-    parse_stats_filename, read_run_metrics_from_csv, read_score_from_csv,
+    LocalScenarioStats, RunHistoryRow, is_aborted_run, list_stats_files,
+    parse_local_stats_incremental_with_dpi, parse_stats_filename, read_run_metrics_from_csv,
+    read_score_from_csv,
 };
 use crate::twin::{
     BroadPairInput, CORE_SUBTAGS, GlobalHuntMode, GlobalLeaderboardRow, GlobalTwinReport,
@@ -472,6 +480,37 @@ pub enum WorkerEvent {
         report: Option<GlobalTwinReport>,
         error: Option<String>,
     },
+    BenchmarksCacheLoaded {
+        profiles: Vec<ProfileBenchmark>,
+        definitions: HashMap<u64, BenchmarkDefinition>,
+    },
+    BenchmarkDefinitionSynced {
+        benchmark_id: u64,
+        definition: Option<BenchmarkDefinition>,
+        error: Option<String>,
+        resolved_steam_id: Option<String>,
+    },
+    BenchmarkCatalogLoaded {
+        catalog: Result<Vec<KovaaksCatalogBenchmark>, String>,
+    },
+    EvxlCatalogLoaded {
+        profiles: Result<Vec<ProfileBenchmark>, String>,
+        evxl_count: usize,
+    },
+    BenchmarkTopMetaPrefetchDone {
+        fetched: usize,
+        skipped: usize,
+        total: usize,
+    },
+    BenchmarkRankHistoryLoaded {
+        benchmark_id: u64,
+        runs: Vec<RunHistoryRow>,
+    },
+    ScenarioTopMetaLoaded {
+        lid: String,
+        meta: Option<ScenarioTopMeta>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -620,6 +659,26 @@ impl CoalescedQueueState {
                 });
                 self.events.push_back(QueuedEvent::Single(Box::new(event)));
             }
+            WorkerEvent::ScenarioTopMetaLoaded { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::ScenarioTopMetaLoaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::BenchmarkRankHistoryLoaded { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::BenchmarkRankHistoryLoaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
             WorkerEvent::RunSyncedFeedback { .. } => {
                 self.events.retain(|e| {
                     !matches!(
@@ -741,8 +800,21 @@ pub fn refresh_local_stats_in_db(
     db: &CacheDb,
     stats_dir: &Path,
 ) -> HashMap<String, LocalScenarioStats> {
+    let mouse_dpi = db
+        .get_meta("mouse_dpi")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&d| (100..=32_000).contains(&d))
+        .unwrap_or(800);
     let (mut records, mut known_files) = db.load_local_stats_cache().unwrap_or_default();
-    let update = parse_local_stats_incremental(stats_dir, &mut records, &mut known_files, None);
+    let update = parse_local_stats_incremental_with_dpi(
+        stats_dir,
+        &mut records,
+        &mut known_files,
+        None,
+        mouse_dpi,
+    );
     if (!update.updated_records.is_empty()
         || !update.newly_parsed_files.is_empty()
         || !update.new_run_rows.is_empty())
@@ -790,6 +862,318 @@ pub fn spawn_load_scenario_history(db: CacheDb, lid: String, notifier: UiNotifie
         .ok();
 }
 
+/// Load bundled + custom `data/benchmarks/*.json` profiles and cached KovaaK's benchmark definitions
+/// from SQLite off the GUI thread.
+pub fn spawn_load_benchmarks_cache(db: CacheDb, data_dir: PathBuf, notifier: UiNotifier) {
+    std::thread::Builder::new()
+        .name("kovaaks-bench-cache".to_string())
+        .spawn(move || {
+            let profiles = load_all_benchmark_profiles(&data_dir);
+            let definitions = db.load_all_benchmark_definitions().unwrap_or_default();
+            notifier.send(WorkerEvent::BenchmarksCacheLoaded {
+                profiles,
+                definitions,
+            });
+        })
+        .ok();
+}
+
+/// Sync one or more `kovaaksBenchmarkId` difficulties from KovaaK's public
+/// `/webapp-backend/benchmarks/player-progress-rank-benchmark` endpoint, optionally
+/// auto-resolving the user's Steam ID first, and persist each definition in SQLite.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_sync_benchmark_difficulties(
+    db: CacheDb,
+    benchmark_ids: Vec<u64>,
+    username: String,
+    existing_steam_id: Option<String>,
+    sample_lids: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    std::thread::Builder::new()
+        .name("kovaaks-bench-sync".to_string())
+        .spawn(move || {
+            let client = match shared_http_client() {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(&first_bid) = benchmark_ids.first() {
+                        notifier.send(WorkerEvent::BenchmarkDefinitionSynced {
+                            benchmark_id: first_bid,
+                            definition: None,
+                            error: Some(err.to_string()),
+                            resolved_steam_id: None,
+                        });
+                    }
+                    return;
+                }
+            };
+            let mut steam_id = existing_steam_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut newly_resolved: Option<String> = None;
+
+            if steam_id.is_none() && !username.trim().is_empty() && !sample_lids.is_empty() {
+                if let Ok(Some(found)) =
+                    kovaaks_resolve_steam_id(client, &username, &sample_lids, &cancel)
+                {
+                    log::info!("Auto-resolved Steam ID for '{}': {found}", username.trim());
+                    steam_id = Some(found.clone());
+                    newly_resolved = Some(found);
+                }
+            }
+
+            for (idx, bid) in benchmark_ids.into_iter().enumerate() {
+                if is_cancelled(&cancel) {
+                    break;
+                }
+                match kovaaks_fetch_benchmark_definition(
+                    client,
+                    bid,
+                    steam_id.as_deref(),
+                    &cancel,
+                ) {
+                    Ok(def) => {
+                        if let Err(err) = db.save_benchmark_definition(&def) {
+                            log::warn!("Could not cache benchmark {bid}: {err}");
+                        }
+                        notifier.send(WorkerEvent::BenchmarkDefinitionSynced {
+                            benchmark_id: bid,
+                            definition: Some(def),
+                            error: None,
+                            resolved_steam_id: if idx == 0 {
+                                newly_resolved.clone()
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                    Err(ApiError::Cancelled) => break,
+                    Err(err) => {
+                        notifier.send(WorkerEvent::BenchmarkDefinitionSynced {
+                            benchmark_id: bid,
+                            definition: None,
+                            error: Some(err.to_string()),
+                            resolved_steam_id: if idx == 0 {
+                                newly_resolved.clone()
+                            } else {
+                                None
+                            },
+                        });
+                    }
+                }
+            }
+            release_unused_memory();
+        })
+        .ok();
+}
+
+/// Fetch KovaaK's full public benchmark list (`/webapp-backend/benchmarks/benchmark-list`).
+pub fn spawn_fetch_benchmark_catalog(cancel: Arc<AtomicBool>, notifier: UiNotifier) {
+    std::thread::Builder::new()
+        .name("kovaaks-bench-catalog".to_string())
+        .spawn(move || {
+            let res = match shared_http_client() {
+                Ok(client) => kovaaks_fetch_benchmark_catalog(client, &cancel).map_err(|e| e.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            notifier.send(WorkerEvent::BenchmarkCatalogLoaded { catalog: res });
+            release_unused_memory();
+        })
+        .ok();
+}
+
+/// Live-load all ~151 public KovaaK's `ProfileBenchmark` definitions from `evxl.app`'s static
+/// SvelteKit chunks, cache them in `<data_dir>/benchmarks/_evxl_catalog.json`, and emit the
+/// merged profile list back to the UI thread.
+pub fn spawn_fetch_evxl_catalog(
+    data_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    std::thread::Builder::new()
+        .name("evxl-bench-catalog".to_string())
+        .spawn(move || {
+            let client = match shared_http_client() {
+                Ok(c) => c,
+                Err(err) => {
+                    notifier.send(WorkerEvent::EvxlCatalogLoaded {
+                        profiles: Err(err.to_string()),
+                        evxl_count: 0,
+                    });
+                    return;
+                }
+            };
+            match evxl_fetch_benchmark_catalog(client, &cancel) {
+                Ok(fetched) => {
+                    let count = fetched.len();
+                    if let Err(err) = save_evxl_catalog_profiles(&data_dir, &fetched) {
+                        log::warn!("Could not cache evxl.app catalog to disk: {err}");
+                    }
+                    let merged = load_all_benchmark_profiles(&data_dir);
+                    notifier.send(WorkerEvent::EvxlCatalogLoaded {
+                        profiles: Ok(merged),
+                        evxl_count: count,
+                    });
+                }
+                Err(ApiError::Cancelled) => {}
+                Err(err) => {
+                    notifier.send(WorkerEvent::EvxlCatalogLoaded {
+                        profiles: Err(err.to_string()),
+                        evxl_count: 0,
+                    });
+                }
+            }
+            release_unused_memory();
+        })
+        .ok();
+}
+
+/// Prefetch missing Top-100 sensitivity & score telemetry for all scenarios in a benchmark difficulty.
+pub fn spawn_prefetch_benchmark_top_meta(
+    db: CacheDb,
+    lids: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    std::thread::Builder::new()
+        .name("kovaaks-bench-top-meta".to_string())
+        .spawn(move || {
+            let total = lids.len();
+            let client = match shared_http_client() {
+                Ok(c) => c,
+                Err(_) => {
+                    notifier.send(WorkerEvent::BenchmarkTopMetaPrefetchDone {
+                        fetched: 0,
+                        skipped: 0,
+                        total,
+                    });
+                    return;
+                }
+            };
+            let mut fetched = 0usize;
+            let mut skipped = 0usize;
+            for lid in lids {
+                if is_cancelled(&cancel) {
+                    break;
+                }
+                if lid.trim().is_empty() {
+                    continue;
+                }
+                if db.load_scenario_top_meta(&lid).ok().flatten().is_some() {
+                    skipped += 1;
+                    continue;
+                }
+                match kovaaks_fetch_scenario_top_meta(client, &lid, &cancel) {
+                    Ok(meta) => {
+                        let _ = db.save_scenario_top_meta(&meta);
+                        fetched += 1;
+                        notifier.send(WorkerEvent::ScenarioTopMetaLoaded {
+                            lid,
+                            meta: Some(meta),
+                            error: None,
+                        });
+                    }
+                    Err(ApiError::Cancelled) => break,
+                    Err(err) => {
+                        log::debug!("Prefetch top meta failed for {lid}: {err}");
+                    }
+                }
+            }
+            notifier.send(WorkerEvent::BenchmarkTopMetaPrefetchDone {
+                fetched,
+                skipped,
+                total,
+            });
+            release_unused_memory();
+        })
+        .ok();
+}
+
+/// Load chronological local `run_history` rows for a benchmark difficulty's scenarios off the GUI thread.
+pub fn spawn_load_benchmark_rank_history(
+    db: CacheDb,
+    benchmark_id: u64,
+    scenario_names: Vec<String>,
+    notifier: UiNotifier,
+) {
+    std::thread::Builder::new()
+        .name("kovaaks-bench-history".to_string())
+        .spawn(move || {
+            let runs = db
+                .load_run_history_for_scenarios(&scenario_names)
+                .unwrap_or_default();
+            notifier.send(WorkerEvent::BenchmarkRankHistoryLoaded { benchmark_id, runs });
+        })
+        .ok();
+}
+
+/// Load cached top-100 sensitivity/FOV/FPS telemetry for a scenario from SQLite,
+/// or fetch live from KovaaK's `/leaderboard/scores/global` when `fetch_if_missing` is true.
+pub fn spawn_load_scenario_top_meta(
+    db: CacheDb,
+    lid: String,
+    fetch_if_missing: bool,
+    force_refresh: bool,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    std::thread::Builder::new()
+        .name("kovaaks-top-meta".to_string())
+        .spawn(move || {
+            if !force_refresh
+                && let Ok(Some(cached)) = db.load_scenario_top_meta(&lid)
+            {
+                notifier.send(WorkerEvent::ScenarioTopMetaLoaded {
+                    lid,
+                    meta: Some(cached),
+                    error: None,
+                });
+                return;
+            }
+            if !fetch_if_missing && !force_refresh {
+                notifier.send(WorkerEvent::ScenarioTopMetaLoaded {
+                    lid,
+                    meta: None,
+                    error: None,
+                });
+                return;
+            }
+            let client = match shared_http_client() {
+                Ok(c) => c,
+                Err(err) => {
+                    notifier.send(WorkerEvent::ScenarioTopMetaLoaded {
+                        lid,
+                        meta: None,
+                        error: Some(err.to_string()),
+                    });
+                    return;
+                }
+            };
+            match kovaaks_fetch_scenario_top_meta(client, &lid, &cancel) {
+                Ok(meta) => {
+                    if let Err(err) = db.save_scenario_top_meta(&meta) {
+                        log::debug!("Could not cache top meta for {lid}: {err}");
+                    }
+                    notifier.send(WorkerEvent::ScenarioTopMetaLoaded {
+                        lid,
+                        meta: Some(meta),
+                        error: None,
+                    });
+                }
+                Err(ApiError::Cancelled) => {}
+                Err(err) => {
+                    notifier.send(WorkerEvent::ScenarioTopMetaLoaded {
+                        lid,
+                        meta: None,
+                        error: Some(err.to_string()),
+                    });
+                }
+            }
+        })
+        .ok();
+}
+
 /// Load SQLite cache, refresh local stats, and unlock OS credentials off the GUI thread.
 pub fn spawn_startup_load(
     db: CacheDb,
@@ -804,6 +1188,7 @@ pub fn spawn_startup_load(
             let t0 = Instant::now();
             log::info!("Starting background cache load...");
 
+            let _ = db.set_meta("mouse_dpi", &config.mouse_dpi.to_string());
             let stats_dir = expand_user_path(&config.effective_stats_dir());
             let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
 

@@ -546,6 +546,7 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
             popularity_trend: 100.0,
             new_entries_24h: 120,
             plays: 0,
+            top_meta: None,
         },
         ScenarioRecord {
             lid: "2".to_string(),
@@ -555,6 +556,7 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         },
         ScenarioRecord {
             lid: "3".to_string(),
@@ -564,6 +566,7 @@ fn test_table_build_filter_sort_and_next_rank_breakdown() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         },
     ];
 
@@ -1017,6 +1020,7 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
 
     let scenarios = vec![
@@ -1135,6 +1139,7 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
             recent_median_score: Some(50.0),
             clean_recent_scores: vec![50.0],
             aborted_count: 0,
+            recent_cm360: None,
         },
     );
 
@@ -1262,6 +1267,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         });
         scores.insert(
             lid,
@@ -1290,6 +1296,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     });
     scores.insert(
         "big_under".to_string(),
@@ -1317,6 +1324,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     });
     scores.insert(
         "tie_wall".to_string(),
@@ -1344,6 +1352,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     });
     scores.insert(
         "high_lev".to_string(),
@@ -1371,6 +1380,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     });
 
     let profile = PotentialProfile::default();
@@ -1441,6 +1451,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         recent_median_score: Some(128.0), // 98.5% readiness boost
         clean_recent_scores: vec![125.0, 127.0, 128.0, 128.0, 129.0, 130.0],
         aborted_count: 0,
+        recent_cm360: None,
     };
     let bd_short = model.evaluate_scenario(
         &scenarios[12],
@@ -1497,6 +1508,7 @@ fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         });
         scores.insert(
             lid.clone(),
@@ -1522,6 +1534,7 @@ fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     scenarios.push(target_sc.clone());
     scores.insert(
@@ -1568,6 +1581,7 @@ fn test_potential_v2_uses_true_leaderboard_pb_for_readiness_and_plateau() {
         recent_median_score: Some(106.0),
         clean_recent_scores: vec![103.0, 111.0, 108.0, 103.0, 105.0, 107.0],
         aborted_count: 0,
+        recent_cm360: None,
     };
     let bd_stuck = model.evaluate_scenario(
         &target_sc,
@@ -1662,6 +1676,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         });
         scores.insert(
             lid.clone(),
@@ -1685,6 +1700,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     let grind_sc = ScenarioRecord {
         lid: "p_100k".to_string(),
@@ -1694,6 +1710,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     let blowout_sc = ScenarioRecord {
         lid: "p_easy".to_string(),
@@ -1703,6 +1720,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     scenarios.push(unpl_sc.clone());
     scenarios.push(grind_sc.clone());
@@ -3074,6 +3092,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
             popularity_trend: 25.0,
             new_entries_24h: 30,
             plays: 0,
+            top_meta: None,
         },
         ScenarioRecord {
             lid: "2".to_string(),
@@ -3083,6 +3102,7 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
             popularity_trend: 120.0,
             new_entries_24h: 150,
             plays: 0,
+            top_meta: None,
         },
     ];
     let mut scores = HashMap::new();
@@ -3171,6 +3191,7 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: entries * 5,
+            top_meta: None,
         });
         scores.insert(
             lid,
@@ -3194,6 +3215,7 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
         popularity_trend: 1.5,
         new_entries_24h: 400,
         plays: 120_000,
+        top_meta: None,
     };
     let sc_fresh = ScenarioRecord {
         lid: "fresh_pb".to_string(),
@@ -3203,6 +3225,7 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 120_000,
+        top_meta: None,
     };
     // Unplayed 30s map (name-inferred duration -> 2x pts/min!).
     let sc_30s = ScenarioRecord {
@@ -3213,6 +3236,7 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 15_000,
+        top_meta: None,
     };
     scenarios.push(sc_old.clone());
     scenarios.push(sc_fresh.clone());
@@ -3273,6 +3297,7 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
         recent_median_score: Some(98.0),
         clean_recent_scores: vec![96.0, 99.0, 97.5, 98.5, 99.5, 98.0],
         aborted_count: 4, // 40% abort rate!
+        recent_cm360: None,
     };
     let bd_old = model.evaluate_scenario(&sc_old, scores.get("old_pb"), Some(&noisy_ls), &HashSet::new());
     let bd_fresh = model.evaluate_scenario(&sc_fresh, scores.get("fresh_pb"), None, &HashSet::new());
@@ -3679,6 +3704,7 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
             popularity_trend: 2.0,
             new_entries_24h: 2,
             plays: entries * 4,
+            top_meta: None,
         });
         scores.insert(
             lid,
@@ -3716,6 +3742,7 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
         popularity_trend: 50.0,
         new_entries_24h: 50,
         plays: 10_000,
+        top_meta: None,
     };
     let u_hard = ScenarioRecord {
         lid: "u_hard".to_string(),
@@ -3725,6 +3752,7 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
         popularity_trend: 50.0,
         new_entries_24h: 50,
         plays: 10_000,
+        top_meta: None,
     };
     scenarios.push(u_easy.clone());
     scenarios.push(u_hard.clone());
@@ -3779,6 +3807,7 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     let m_ovh0 = PotentialModel::fit(
         &scenarios,
@@ -3815,6 +3844,7 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
         recent_median_score: Some(500.0),
         clean_recent_scores: vec![500.0],
         aborted_count: 0,
+        recent_cm360: None,
     };
     let ls_15runs = LocalScenarioStats {
         count: 15,
@@ -3880,6 +3910,7 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
         profile_snapshots: Vec::new(),
         recent_user_actions: Vec::new(),
         reference_date: ref_date,
+        benchmark_taxonomy: None,
     };
     let prof = PotentialProfile::default();
     let base_rep = evaluate_model(&ds, &prof, None, None, 10);
@@ -4053,6 +4084,7 @@ fn test_expected_pts_per_run_stays_physical_across_presets_and_duration() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         });
         scores.insert(
             lid,
@@ -4075,6 +4107,7 @@ fn test_expected_pts_per_run_stays_physical_across_presets_and_duration() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     let underperf_played = ScenarioRecord {
         lid: "played_low".to_string(),
@@ -4084,6 +4117,7 @@ fn test_expected_pts_per_run_stays_physical_across_presets_and_duration() {
         popularity_trend: 0.0,
         new_entries_24h: 0,
         plays: 0,
+        top_meta: None,
     };
     scenarios.push(short_unplayed.clone());
     scenarios.push(underperf_played.clone());
@@ -4149,6 +4183,7 @@ fn test_grind_calibration_and_next_rank_breakdown_with_pace_and_zombies() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         },
         ScenarioRecord {
             lid: "2".to_string(),
@@ -4158,6 +4193,7 @@ fn test_grind_calibration_and_next_rank_breakdown_with_pace_and_zombies() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         },
         ScenarioRecord {
             lid: "3".to_string(),
@@ -4167,6 +4203,7 @@ fn test_grind_calibration_and_next_rank_breakdown_with_pace_and_zombies() {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         },
     ];
     let mut scores = HashMap::new();
@@ -4360,4 +4397,340 @@ fn test_publisher_datasets_stream_into_desktop_sqlite_cache() {
     assert_eq!(scenarios[1].lid, "1002");
     assert_eq!(scenarios[1].entries, 12_345);
     assert_eq!(scenarios[1].aim_type.as_deref(), Some("Tracking"));
+}
+
+#[test]
+fn test_csv_sensitivity_extraction_and_benchmark_db_roundtrip() {
+    use std::sync::Arc;
+    use kovaaks_tracker::api::parse_scenario_top_meta_bytes;
+    use kovaaks_tracker::benchmarks::{
+        RankHistoryFilter, build_benchmark_taxonomy, bundled_starter_benchmarks,
+        compute_benchmark_rank_history, evaluate_benchmark, parse_benchmark_progress_bytes,
+    };
+    use kovaaks_tracker::formula_expr::CompiledFormula;
+    use kovaaks_tracker::stats::parse_local_stats_incremental_with_dpi;
+
+    let dir = TempDir::new().unwrap();
+    let stats_dir = dir.path().join("stats");
+    fs::create_dir_all(&stats_dir).unwrap();
+
+    // Valorant 0.35 @ 800 DPI => (360 * 2.54) / (0.35 * 0.07 * 800) = 46.653 cm/360
+    let csv = "\
+Weapon,Shots,Hits,Damage Done,Damage Possible
+Pistol,120,100,1000,1200
+
+Kills:,45
+Fight Time:,60.0
+Time Remaining:,0.0
+Challenge Start:,12:00:00.000
+Pause Count:,0
+Pause Duration:,0.0
+Horiz Sens:,0.35
+Sens Scale:,Valorant
+FOV:,103
+Score:,1050.5
+";
+    fs::write(
+        stats_dir.join("VT Pasu Advanced S5 - Challenge - 2026.12.08-12.01.00 Stats.csv"),
+        csv,
+    )
+    .unwrap();
+
+    let mut records = HashMap::new();
+    let mut known = HashSet::new();
+    let upd = parse_local_stats_incremental_with_dpi(&stats_dir, &mut records, &mut known, None, 800);
+    assert_eq!(upd.new_run_rows.len(), 1);
+    let run = &upd.new_run_rows[0];
+    assert_eq!(run.fov, Some(103.0));
+    assert_eq!(run.sens_scale.as_deref(), Some("Valorant"));
+    let cm = run.cm360.expect("expected cm360 from Valorant 0.35 @ 800 DPI");
+    assert!((cm - 46.653).abs() < 0.05, "unexpected cm360: {cm}");
+
+    // Persist runs, benchmark definition, and top-100 sensitivity meta into SQLite & reload read-only.
+    let db = CacheDb::open_at(dir.path().join("cache.sqlite")).unwrap();
+    db.save_local_stats_delta_with_runs(
+        &upd.updated_records,
+        &upd.newly_parsed_files,
+        &upd.new_run_rows,
+    )
+    .unwrap();
+
+    let raw_bench = br##"{
+        "ranks": [
+            {"name": "No Rank", "color": "#000000"},
+            {"name": "Grandmaster", "color": "#FFD700"},
+            {"name": "Nova", "color": "#7900FF"}
+        ],
+        "categories": {
+            "Clicking": {
+                "scenarios": {
+                    "VT Pasu Advanced S5": {
+                        "score": 100000,
+                        "leaderboard_rank": 150,
+                        "rank_maxes": [910, 1020],
+                        "leaderboard_id": 98023
+                    }
+                }
+            }
+        }
+    }"##;
+    let def = parse_benchmark_progress_bytes(460, raw_bench, 1_796_000_000, Some("76561198000000001"))
+        .unwrap();
+    db.save_benchmark_definition(&def).unwrap();
+    let loaded_defs = db.load_all_benchmark_definitions_readonly().unwrap();
+    assert!(loaded_defs.contains_key(&460));
+
+    let raw_top = br#"{
+        "total": 12000,
+        "data": [
+            {"rank": 1, "webappUsername": "matty", "score": 1440.5, "steamId": "76561198065865918",
+             "attributes": {"cm360": 34.5, "fov": 103, "avgFps": 540.0, "accuracyDamage": 94500, "epoch": 1786904121949}},
+            {"rank": 2, "webappUsername": "viscose", "score": 1410.0, "steamId": "76561198065865919",
+             "attributes": {"cm360": 42.0, "fov": 106, "avgFps": 480.0, "accuracyDamage": 92000, "epoch": 1786904121949}}
+        ]
+    }"#;
+    let meta = parse_scenario_top_meta_bytes("98023", raw_top, 1_796_000_000).unwrap();
+    assert_eq!(meta.sens.sample_count, 2);
+    assert!((meta.sens.median - 38.25).abs() < 1e-6);
+    assert_eq!(meta.top_players[0].accuracy, Some(94.5));
+    db.save_scenario_top_meta(&meta).unwrap();
+    assert!(db.load_scenario_top_meta_readonly("98023").unwrap().is_some());
+
+    // Local CSV score (1050.5) beats benchmark API score (1000.0) -> live Nova!
+    let starters = bundled_starter_benchmarks();
+    let vt_s5 = &starters[0];
+    let eval = evaluate_benchmark(
+        vt_s5,
+        2,
+        &def,
+        &[],
+        &HashMap::new(),
+        &upd.stats,
+        &HashMap::new(),
+        &HashMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!((eval.scenarios[0].score - 1050.5).abs() < 1e-6);
+    assert_eq!(eval.scenarios[0].rank_idx, 2); // Nova!
+
+    // Replay rank history directly from SQLite `run_history`.
+    let hist_runs = db
+        .load_run_history_for_scenarios_readonly(&["VT Pasu Advanced S5".to_string()])
+        .unwrap();
+    assert_eq!(hist_runs.len(), 1);
+    let hist = compute_benchmark_rank_history(
+        vt_s5,
+        2,
+        &def,
+        &hist_runs,
+        &RankHistoryFilter::default(),
+    );
+    assert_eq!(hist.points.len(), 1);
+    assert_eq!(hist.points[0].overall_rank_idx, 2);
+
+    // Benchmark taxonomy injects curated tags & active benchmark variables into `potential_formula.expr`.
+    let tax = Arc::new(build_benchmark_taxonomy(
+        &starters,
+        &loaded_defs,
+        Some(&eval),
+        &HashMap::new(),
+        &upd.stats,
+    ));
+    let sc = ScenarioRecord {
+        lid: "98023".to_string(),
+        name: "VT Pasu Advanced S5".to_string(),
+        entries: 12_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 0,
+        top_meta: None,
+    };
+    let formula = Arc::new(
+        CompiledFormula::compile_optional(
+            "if in_active_benchmark > 0 && has_tag(\"bench_vt\") { default_potential + bench_potential } else { default_potential }",
+        )
+        .unwrap()
+        .unwrap(),
+    );
+    let model = PotentialModel::fit_with_taxonomy(
+        &[sc.clone()],
+        &HashMap::new(),
+        PotentialProfile::default(),
+        Some(formula),
+        None,
+        Some(tax),
+    );
+    let bd = model.evaluate_scenario(&sc, None, None, &HashSet::new());
+    assert!(bd.used_custom_formula);
+    assert!(bd.matched_subtags.iter().any(|t| t == "bench_vt"));
+    assert!(bd.matched_subtags.iter().any(|t| t == "bench_skill_clicking"));
+    assert_eq!(
+        kovaaks_tracker::benchmarks::canonical_benchmark_skill_tags("Clicking", "Dynamic"),
+        vec!["bench_skill_clicking", "bench_skill_dynamic"]
+    );
+}
+
+#[test]
+fn test_stream_top_meta_and_potential_v3_upgrades() {
+    use kovaaks_tracker::api::stream_scenarios_reader_to_db;
+    use kovaaks_tracker::benchmarks::{ActiveBenchmarkScenarioSignal, BenchmarkTaxonomy};
+    use kovaaks_tracker::formula_expr::CompiledFormula;
+    use kovaaks_tracker::http::CompactTopMeta;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let tmp = TempDir::new().unwrap();
+    let db = CacheDb::open_at(tmp.path().join("cache.sqlite")).unwrap();
+    let payload = br##"[
+        {
+            "leaderboardId": 5001,
+            "scenarioName": "VT Smoothsphere Advanced S5",
+            "counts": {"entries": 20000, "plays": 250000},
+            "scenario": {"aimType": "Tracking"},
+            "topMeta": {
+                "n": 85,
+                "cm": [20.0, 26.0, 32.0, 38.0, 48.0],
+                "fov": 103.0,
+                "fps": 360.0,
+                "sc": [4200.0, 4050.0, 3960.0, 3890.0, 3820.0]
+            }
+        }
+    ]"##;
+    let cancel = AtomicBool::new(false);
+    let inserted = stream_scenarios_reader_to_db(&payload[..], &db, &cancel).unwrap();
+    assert_eq!(inserted, 1);
+
+    let (scenarios, _) = db.load_filtered_scenarios_and_scores(1000).unwrap();
+    assert_eq!(scenarios.len(), 1);
+    let sc = &scenarios[0];
+    let tm = sc.top_meta.as_ref().expect("streamed topMeta persisted in SQLite");
+    assert_eq!(tm.n, 85);
+    assert_eq!(tm.cm, Some([20.0, 26.0, 32.0, 38.0, 48.0]));
+
+    // Friend-free Top-100 ladder anchor leverage fires when user sits within 10% of Rank #100.
+    let mut scores = HashMap::new();
+    scores.insert(
+        "5001".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 450,
+                score: "3650".to_string(),
+                date: "2026-12-01".to_string(),
+            }),
+            friends: Vec::new(),
+        },
+    );
+
+    let mut local_map = HashMap::new();
+    local_map.insert(
+        sc.name.clone(),
+        LocalScenarioStats {
+            count: 5,
+            last_played: chrono::Local::now().naive_local(),
+            trend: 1.0,
+            runs_since_recent_pb: 1,
+            best_score: Some(3650.0),
+            runs_since_pb: 1,
+            pb_observations: 5,
+            recent_sample_count: 5,
+            runs_today: 1,
+            median_duration_secs: Some(60.0),
+            recent_median_score: Some(3520.0),
+            clean_recent_scores: vec![3480.0, 3510.0, 3520.0, 3560.0, 3650.0],
+            aborted_count: 0,
+            recent_cm360: Some(34.0),
+        },
+    );
+
+    let mut tax = BenchmarkTaxonomy::default();
+    tax.active_signals.insert(
+        "5001".to_string(),
+        ActiveBenchmarkScenarioSignal {
+            in_active_benchmark: true,
+            progress_pct: 88.0,
+            bench_potential: 360,
+            unblocks_rank: true,
+        },
+    );
+    let tax = Arc::new(tax);
+
+    let base_model = PotentialModel::fit_with_context(
+        &scenarios,
+        &scores,
+        PotentialProfile::default(),
+        None,
+        None,
+        Some(Arc::clone(&tax)),
+        Some(&local_map),
+    );
+    let bd_base = base_model.evaluate_scenario(
+        sc,
+        scores.get("5001"),
+        local_map.get(&sc.name),
+        &HashSet::new(),
+    );
+    assert!(
+        bd_base.leverage_pts_per_1pct.is_some(),
+        "Top-100 ladder anchor should compute friend-free leverage"
+    );
+    assert!(bd_base.score_to_top100_ratio.unwrap() > 0.90);
+    assert_eq!(bd_base.top100_cm360_p50, Some(32.0));
+    assert!((bd_base.benchmark_boost_factor - 1.0).abs() < 1e-6);
+
+    // Enabling `benchmark_boost` lifts active benchmark scenarios cleanly.
+    let mut boosted_profile = PotentialProfile::default();
+    boosted_profile.benchmark_boost = 0.5;
+    let boost_model = PotentialModel::fit_with_context(
+        &scenarios,
+        &scores,
+        boosted_profile,
+        None,
+        None,
+        Some(Arc::clone(&tax)),
+        Some(&local_map),
+    );
+    let bd_boost = boost_model.evaluate_scenario(
+        sc,
+        scores.get("5001"),
+        local_map.get(&sc.name),
+        &HashSet::new(),
+    );
+    assert!(bd_boost.benchmark_boost_factor > 1.25);
+    assert!(bd_boost.final_potential > bd_base.final_potential);
+
+    // Custom formula script can read all new Top-100 & sensitivity variables.
+    let expr = CompiledFormula::compile_optional(
+        "if has_top_meta > 0 && top100_cm360_p50 > 20 && user_cm360 > 20 && score_to_top100_ratio > 0.5 { default_potential + 111 } else { default_potential }",
+    )
+    .unwrap()
+    .unwrap();
+    let formula_model = PotentialModel::fit_with_context(
+        &scenarios,
+        &scores,
+        PotentialProfile::default(),
+        Some(Arc::new(expr)),
+        None,
+        Some(tax),
+        Some(&local_map),
+    );
+    let bd_expr = formula_model.evaluate_scenario(
+        sc,
+        scores.get("5001"),
+        local_map.get(&sc.name),
+        &HashSet::new(),
+    );
+    assert!(bd_expr.used_custom_formula);
+    assert_eq!(bd_expr.final_potential, bd_base.final_potential + 111);
+
+    // Confirm CompactTopMeta helper round-trips.
+    let compact_copy = CompactTopMeta {
+        n: 85,
+        cm: Some([20.0, 26.0, 32.0, 38.0, 48.0]),
+        fov: Some(103.0),
+        fps: Some(360.0),
+        sc: Some([4200.0, 4050.0, 3960.0, 3890.0, 3820.0]),
+    };
+    assert_eq!(tm, &compact_copy);
 }

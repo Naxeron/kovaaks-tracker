@@ -17,6 +17,7 @@ use std::sync::Arc;
 use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
+use crate::benchmarks::{ActiveBenchmarkScenarioSignal, BenchmarkTaxonomy};
 use crate::db::{FriendScore, ScenarioRecord, ScoreEventRecord, ScoreRecord};
 use crate::formula_expr::{CompiledFormula, FormulaFeatures, normal_cdf, var_idx};
 use crate::scoring::{calculate_rank_percentile, clean_aim_type, has_camel_ts_token};
@@ -153,6 +154,12 @@ fn default_friend_corr_damping() -> f64 {
 }
 fn default_prior_effort_weight() -> f64 {
     0.15
+}
+fn default_sens_alignment_weight() -> f64 {
+    0.5
+}
+fn default_top_meta_leverage_weight() -> f64 {
+    0.25
 }
 fn default_stay_potential_ratio() -> f64 {
     0.75
@@ -605,6 +612,21 @@ pub struct PotentialProfile {
     #[serde(default = "default_prior_effort_weight")]
     pub prior_effort_weight: f64,
 
+    /// Optional active-benchmark priority boost (`0.0..=1.5`, default `0.0`): raises scenarios
+    /// in your active benchmark proportionally to their Benchmark Potential & rank-unblock status.
+    #[serde(default)]
+    pub benchmark_boost: f64,
+
+    /// Weight (`0.0..=1.0`, default `0.5`) for the self-calibrated strict-LOO `cm/360` vs Top-100
+    /// IQR sensitivity alignment slope (auto-zeroed if your history shows no mismatch drag).
+    #[serde(default = "default_sens_alignment_weight")]
+    pub sens_alignment_weight: f64,
+
+    /// Weight (`0.0..=1.0`, default `0.25`) for friend-free Top-100 score-compression leverage
+    /// when neither friends nor top-100 rank anchors sit directly ahead of you.
+    #[serde(default = "default_top_meta_leverage_weight")]
+    pub top_meta_leverage_weight: f64,
+
     // --- Hot-reloadable Smart Autoplay policy & inline rule overrides ---
     #[serde(default)]
     pub autoplay: AutoplayPolicy,
@@ -673,6 +695,9 @@ impl Default for PotentialProfile {
             friend_corr_damping: default_friend_corr_damping(),
             jensen_correction_weight: default_one(),
             prior_effort_weight: default_prior_effort_weight(),
+            benchmark_boost: 0.0,
+            sens_alignment_weight: default_sens_alignment_weight(),
+            top_meta_leverage_weight: default_top_meta_leverage_weight(),
             autoplay: AutoplayPolicy::default(),
             custom_subtags: Vec::new(),
             scenario_overrides: HashMap::new(),
@@ -751,6 +776,9 @@ impl PotentialProfile {
         self.friend_corr_damping = clean_clamp(self.friend_corr_damping, 0.0, 0.5, 0.02);
         self.jensen_correction_weight = clean_clamp(self.jensen_correction_weight, 0.0, 1.0, 1.0);
         self.prior_effort_weight = clean_clamp(self.prior_effort_weight, 0.0, 0.5, 0.15);
+        self.benchmark_boost = clean_clamp(self.benchmark_boost, 0.0, 1.5, 0.0);
+        self.sens_alignment_weight = clean_clamp(self.sens_alignment_weight, 0.0, 1.0, 0.5);
+        self.top_meta_leverage_weight = clean_clamp(self.top_meta_leverage_weight, 0.0, 1.0, 0.25);
 
         self.autoplay = self.autoplay.sanitized();
         self.custom_subtags = self
@@ -1143,6 +1171,24 @@ pub struct PotentialBreakdown {
     pub abort_factor: f64,
     #[serde(default = "default_one")]
     pub popularity_factor: f64,
+    #[serde(default = "default_one")]
+    pub benchmark_boost_factor: f64,
+    #[serde(default)]
+    pub user_cm360: Option<f64>,
+    #[serde(default)]
+    pub top100_cm360_p50: Option<f64>,
+    #[serde(default)]
+    pub top100_cm360_iqr: Option<f64>,
+    #[serde(default)]
+    pub cm360_mismatch_z: Option<f64>,
+    #[serde(default)]
+    pub sens_logit_adj: f64,
+    #[serde(default)]
+    pub top100_score_spread: Option<f64>,
+    #[serde(default)]
+    pub score_to_top100_ratio: Option<f64>,
+    #[serde(default)]
+    pub bench_peer_tier: Option<f64>,
     #[serde(default)]
     pub used_custom_formula: bool,
     pub runs_since_pb: u32,
@@ -1193,9 +1239,12 @@ impl PotentialBreakdown {
 
 const MAX_RIDGE_TOKENS: usize = 384;
 const MIN_RIDGE_TOKEN_COUNT: usize = 10;
+const MIN_RIDGE_CURATED_BENCH_COUNT: usize = 4;
 const MIN_RIDGE_PLAYED_SCENARIOS: usize = 30;
 const FRIEND_SLOPE_PRIOR_MEAN: f64 = 0.45;
 const FRIEND_SLOPE_PRIOR_STRENGTH: f64 = 15.0;
+const SENS_SLOPE_PRIOR_STRENGTH: f64 = 25.0;
+const MIN_SENS_FIT_SAMPLES: usize = 15;
 
 #[derive(Debug, Clone)]
 struct TokenRidgeModel {
@@ -1237,6 +1286,59 @@ struct PlayedEntry {
     base_loo: f64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct SensMismatchStats {
+    count: usize,
+    sum_x: f64,
+    sum_y: f64,
+    sum_xx: f64,
+    sum_xy: f64,
+}
+
+impl SensMismatchStats {
+    fn slope_excluding(&self, own: Option<(f64, f64)>) -> f64 {
+        let (n, sx, sy, sxx_raw, sxy_raw) = match own {
+            Some((x, y)) => (
+                self.count.saturating_sub(1),
+                self.sum_x - x,
+                self.sum_y - y,
+                self.sum_xx - x * x,
+                self.sum_xy - x * y,
+            ),
+            None => (self.count, self.sum_x, self.sum_y, self.sum_xx, self.sum_xy),
+        };
+        if n < MIN_SENS_FIT_SAMPLES {
+            return 0.0;
+        }
+        let nf = n as f64;
+        let mx = sx / nf;
+        let my = sy / nf;
+        let sxx = (sxx_raw - nf * mx * mx).max(0.0);
+        let sxy = sxy_raw - nf * mx * my;
+        // Negative-only shrunk slope: penalizes extreme cm/360 mismatch ONLY if this user's own
+        // strict-LOO residuals show sensitivity mismatch drag.
+        (sxy / (sxx + SENS_SLOPE_PRIOR_STRENGTH)).clamp(-0.35, 0.0)
+    }
+}
+
+fn compute_user_median_cm360(local_stats: &HashMap<String, LocalScenarioStats>) -> Option<f64> {
+    let mut vals: Vec<f64> = local_stats
+        .values()
+        .filter_map(|ls| ls.recent_cm360)
+        .filter(|v| v.is_finite() && (2.0..=250.0).contains(v))
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len().is_multiple_of(2) {
+        Some((vals[mid - 1] + vals[mid]) * 0.5)
+    } else {
+        Some(vals[mid])
+    }
+}
+
 /// Fitted per-user Potential v3 model across the loaded scenario catalog.
 #[derive(Debug, Clone)]
 pub struct PotentialModel {
@@ -1244,6 +1346,7 @@ pub struct PotentialModel {
     pub curve: FittedCurveSummary,
     formula: Option<Arc<CompiledFormula>>,
     rules: Option<Arc<PotentialRules>>,
+    taxonomy: Option<Arc<BenchmarkTaxonomy>>,
     reference_date: NaiveDate,
     n_played: usize,
     global_pct_sum: f64,
@@ -1256,6 +1359,9 @@ pub struct PotentialModel {
     token_ridge: Option<TokenRidgeModel>,
     friend_stats: HashMap<String, FriendStats>,
     played_entries: HashMap<String, PlayedEntry>,
+    user_median_cm360: Option<f64>,
+    sens_stats: SensMismatchStats,
+    sens_obs_by_lid: HashMap<String, (f64, f64)>,
     loo_var_with_friends: f64,
     loo_var_no_friends: f64,
 }
@@ -1278,12 +1384,42 @@ impl PotentialModel {
         formula: Option<Arc<CompiledFormula>>,
         rules: Option<Arc<PotentialRules>>,
     ) -> Self {
+        Self::fit_with_taxonomy(scenarios, scores, profile, formula, rules, None)
+    }
+
+    /// Fit all self-calibrating curves with optional formula script, custom rules, and
+    /// curated benchmark taxonomy (injecting benchmark category/subcategory tags into
+    /// residual & token-ridge features and active-benchmark signals into `FormulaFeatures`).
+    pub fn fit_with_taxonomy(
+        scenarios: &[ScenarioRecord],
+        scores: &HashMap<String, ScoreRecord>,
+        profile: PotentialProfile,
+        formula: Option<Arc<CompiledFormula>>,
+        rules: Option<Arc<PotentialRules>>,
+        taxonomy: Option<Arc<BenchmarkTaxonomy>>,
+    ) -> Self {
+        Self::fit_with_context(scenarios, scores, profile, formula, rules, taxonomy, None)
+    }
+
+    /// Full entry point with curated benchmark taxonomy and optional local stats (for global
+    /// active `cm/360` and strict-LOO sensitivity-mismatch calibration against `top_meta`).
+    pub fn fit_with_context(
+        scenarios: &[ScenarioRecord],
+        scores: &HashMap<String, ScoreRecord>,
+        profile: PotentialProfile,
+        formula: Option<Arc<CompiledFormula>>,
+        rules: Option<Arc<PotentialRules>>,
+        taxonomy: Option<Arc<BenchmarkTaxonomy>>,
+        local_stats: Option<&HashMap<String, LocalScenarioStats>>,
+    ) -> Self {
         let profile = profile.sanitized();
         let all_custom_rules = collect_custom_rules(&profile, rules.as_deref());
+        let user_median_cm360 = local_stats.and_then(compute_user_median_cm360);
 
         // Pass 1: Collect played observations.
         struct PlayedObs<'a> {
             lid: &'a str,
+            name: &'a str,
             aim: &'static str,
             tags: Vec<String>,
             ridge_feats: Vec<String>,
@@ -1293,6 +1429,7 @@ impl PotentialModel {
             logit_p: f64,
             entries: i64,
             friends: &'a [FriendScore],
+            top_cm: Option<[f64; 5]>,
         }
 
         let mut obs: Vec<PlayedObs<'_>> = Vec::new();
@@ -1306,8 +1443,15 @@ impl PotentialModel {
                 && let Some(pct) = calculate_rank_percentile(user.rank, sc.entries)
             {
                 let aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
-                let (tags, custom_logit_bias, _) =
+                let (mut tags, custom_logit_bias, _) =
                     extract_all_subtags(&sc.name, sc.aim_type.as_deref(), &all_custom_rules);
+                if let Some(ref tax) = taxonomy {
+                    for bt in tax.tags_for(&sc.lid, &sc.name) {
+                        if !tags.iter().any(|t| t == bt) {
+                            tags.push(bt.clone());
+                        }
+                    }
+                }
                 let ridge_feats = extract_ridge_features(&sc.name, aim, &tags);
                 let log_e = (sc.entries.max(1) as f64).log10();
                 let logit_p = logit(pct / 100.0);
@@ -1316,6 +1460,7 @@ impl PotentialModel {
                 *aim_pct_cnt.entry(aim).or_insert(0) += 1;
                 obs.push(PlayedObs {
                     lid: sc.lid.as_str(),
+                    name: sc.name.as_str(),
                     aim,
                     tags,
                     ridge_feats,
@@ -1325,6 +1470,7 @@ impl PotentialModel {
                     logit_p,
                     entries: sc.entries,
                     friends: rec.friends.as_slice(),
+                    top_cm: sc.top_meta.as_ref().and_then(|tm| tm.cm),
                 });
             }
         }
@@ -1476,7 +1622,12 @@ impl PotentialModel {
                         .saturating_sub(1);
                     let tsum = tag_resid_sum.get(tag).copied().unwrap_or(0.0)
                         - post_aim_resids[idx];
-                    sum_tag += tsum / (tc as f64 + profile.subtag_prior);
+                    let prior = if tag.starts_with("bench_skill_") {
+                        (profile.subtag_prior * 0.5).max(4.0)
+                    } else {
+                        profile.subtag_prior
+                    };
+                    sum_tag += tsum / (tc as f64 + prior);
                 }
                 profile.subtag_weight * (sum_tag / o.tags.len() as f64)
             } else {
@@ -1592,6 +1743,28 @@ impl PotentialModel {
             );
         }
 
+        // Pass 3b: Strict-LOO empirical sensitivity-mismatch statistics (user cm/360 vs Top-100 IQR).
+        let mut sens_stats = SensMismatchStats::default();
+        let mut sens_obs_by_lid: HashMap<String, (f64, f64)> = HashMap::new();
+        for (idx, o) in obs.iter().enumerate() {
+            let u_cm = local_stats
+                .and_then(|m| m.get(o.name))
+                .and_then(|ls| ls.recent_cm360)
+                .or(user_median_cm360);
+            if let (Some(u_cm), Some([_, q1, p50, q3, _])) = (u_cm, o.top_cm) {
+                let iqr = (q3 - q1).max(4.0);
+                let z = (u_cm - p50) / iqr;
+                let excess = (z.abs() - 0.5).clamp(0.0, 3.5);
+                let resid = o.logit_p - base_loos[idx];
+                sens_stats.count += 1;
+                sens_stats.sum_x += excess;
+                sens_stats.sum_y += resid;
+                sens_stats.sum_xx += excess * excess;
+                sens_stats.sum_xy += excess * resid;
+                sens_obs_by_lid.insert(o.lid.to_string(), (excess, resid));
+            }
+        }
+
         let curve = FittedCurveSummary {
             sample_count: n_played,
             intercept,
@@ -1607,6 +1780,7 @@ impl PotentialModel {
             curve,
             formula,
             rules,
+            taxonomy,
             reference_date: Local::now().date_naive(),
             n_played,
             global_pct_sum,
@@ -1619,6 +1793,9 @@ impl PotentialModel {
             token_ridge,
             friend_stats,
             played_entries,
+            user_median_cm360,
+            sens_stats,
+            sens_obs_by_lid,
             loo_var_with_friends: 0.90,
             loo_var_no_friends: 1.15,
         };
@@ -1774,6 +1951,7 @@ impl PotentialModel {
             pb_age_factor: 1.0,
             abort_factor: 1.0,
             popularity_factor: 1.0,
+            benchmark_boost_factor: 1.0,
             ..Default::default()
         };
 
@@ -1808,8 +1986,15 @@ impl PotentialModel {
 
         let aim = clean_aim_type(sc.aim_type.as_deref(), &sc.name);
         let custom_rules = collect_custom_rules(&self.profile, self.rules.as_deref());
-        let (tags, custom_logit_bias, custom_tag_mult) =
+        let (mut tags, custom_logit_bias, custom_tag_mult) =
             extract_all_subtags(&sc.name, sc.aim_type.as_deref(), &custom_rules);
+        if let Some(ref tax) = self.taxonomy {
+            for bt in tax.tags_for(&sc.lid, &sc.name) {
+                if !tags.iter().any(|t| t == bt) {
+                    tags.push(bt.clone());
+                }
+            }
+        }
         bd.matched_subtags = tags.clone();
 
         // 1. Flat category Bayesian average (used when population_curve_weight < 1.0 or N < 2).
@@ -1870,7 +2055,12 @@ impl PotentialModel {
                 for tag in &tags {
                     let tc = self.tag_resid_cnt.get(tag).copied().unwrap_or(0);
                     let tsum = self.tag_resid_sum.get(tag).copied().unwrap_or(0.0);
-                    sum_tag_adj += tsum / (tc as f64 + self.profile.subtag_prior);
+                    let prior = if tag.starts_with("bench_skill_") {
+                        (self.profile.subtag_prior * 0.5).max(4.0)
+                    } else {
+                        self.profile.subtag_prior
+                    };
+                    sum_tag_adj += tsum / (tc as f64 + prior);
                 }
                 self.profile.subtag_weight * (sum_tag_adj / tags.len() as f64)
             } else {
@@ -1891,11 +2081,44 @@ impl PotentialModel {
         bd.aim_subtag_pct = sigmoid(base_logit) * 100.0;
 
         // 4. Friend-anchored collaborative filtering in logit space (strict LOO) + dispersion.
-        let (final_logit, anchor_cnt, friend_anchor_pct, friend_dispersion) =
+        let (mut final_logit, anchor_cnt, friend_anchor_pct, friend_dispersion) =
             self.eval_friend_consensus(friends, sc.entries, base_logit, own_info);
         bd.friend_anchor_count = anchor_cnt;
         bd.friend_anchor_pct = friend_anchor_pct;
         bd.friend_dispersion = friend_dispersion;
+
+        // 4a. Empirical strict-LOO cm/360 alignment against Top-100 IQR (self-zeroing when no drag).
+        let user_cm = lstats
+            .and_then(|ls| ls.recent_cm360)
+            .or(self.user_median_cm360);
+        bd.user_cm360 = user_cm;
+        if let Some(ref tm) = sc.top_meta {
+            bd.top100_score_spread = tm.robust_top100_spread();
+            if let Some([_, q1, p50, q3, _]) = tm.cm {
+                let iqr = (q3 - q1).max(0.0);
+                bd.top100_cm360_p50 = Some(p50);
+                bd.top100_cm360_iqr = Some(iqr);
+                if let Some(ucm) = user_cm {
+                    let z = (ucm - p50) / iqr.max(4.0);
+                    bd.cm360_mismatch_z = Some(z);
+                    let excess = (z.abs() - 0.5).clamp(0.0, 3.5);
+                    if self.profile.sens_alignment_weight > 0.0 && excess > 0.0 {
+                        let own_sens = self.sens_obs_by_lid.get(&sc.lid).copied();
+                        let slope = self.sens_stats.slope_excluding(own_sens);
+                        let adj = (self.profile.sens_alignment_weight * slope * excess).clamp(-0.65, 0.0);
+                        if adj.abs() > 1e-4 {
+                            bd.sens_logit_adj = adj;
+                            final_logit += adj;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ref tax) = self.taxonomy
+            && let Some(bmeta) = tax.scenario_meta_for(&sc.lid, &sc.name)
+        {
+            bd.bench_peer_tier = bmeta.peer_tier_ratio;
+        }
         bd.expected_logit = final_logit;
 
         // 4b. Calibrated Jensen expectation `E[sigmoid(Z)]` via empirical LOO variance.
@@ -2025,6 +2248,32 @@ impl PotentialModel {
                 }
             }
 
+            // Friend-free exact leaderboard ladder anchors from published/live Top-100 `sc`!
+            if let Some(ref tm) = sc.top_meta
+                && let Some([_s1, s10, s25, s50, s100]) = tm.sc
+            {
+                if s100 > 1e-6 && s100.is_finite() {
+                    bd.score_to_top100_ratio = Some((user_score_num / s100).clamp(0.0, 2.5));
+                }
+                for (anchor_rank, anchor_score) in
+                    [(10i64, s10), (25, s25), (50, s50), (100, s100)]
+                {
+                    if anchor_score.is_finite()
+                        && anchor_score > user_score_num
+                        && anchor_rank < u.rank
+                        && anchor_rank <= sc.entries
+                    {
+                        let gap_pct = (anchor_score - user_score_num) / user_score_num * 100.0;
+                        if gap_pct >= self.profile.leverage_min_gap_pct
+                            && gap_pct <= self.profile.leverage_max_gap_pct
+                        {
+                            let pts_per_1pct = (u.rank - anchor_rank) as f64 / gap_pct;
+                            above_slopes.push((gap_pct, pts_per_1pct));
+                        }
+                    }
+                }
+            }
+
             let effective_tie_span = if tie_ahead_span >= self.profile.tie_wall_min_ahead {
                 tie_ahead_span
             } else if tie_any_span >= self.profile.tie_wall_min_any {
@@ -2069,6 +2318,25 @@ impl PotentialModel {
                         1.0 + self.profile.leverage_weight * norm * self.profile.leverage_max_boost;
                 }
             }
+        }
+
+        // Friend-free compression hint when neither friends nor top-100 anchors bracket the user:
+        // tight top-100 score spreads (small `(s10 - s100) / s100`) indicate denser rank ladders.
+        if bd.leverage_pts_per_1pct.is_none()
+            && self.profile.leverage_weight > 0.0
+            && self.profile.top_meta_leverage_weight > 0.0
+            && let Some(spread) = bd.top100_score_spread
+            && spread > 0.005
+            && spread < 0.80
+        {
+            // Reference median KovaaK's top-100 spread is ~0.12 (12%); tighter ladders get a
+            // gentle boost, ultra-wide tails stay neutral.
+            let tightness = ((0.12 / spread).ln()).clamp(-0.5, 1.0).max(0.0);
+            bd.leverage_factor = 1.0
+                + self.profile.leverage_weight
+                    * self.profile.top_meta_leverage_weight
+                    * tightness
+                    * (self.profile.leverage_max_boost * 0.5);
         }
 
         // 6b. PB age signal (stale PBs on played scenarios reflect untapped skill growth).
@@ -2256,7 +2524,26 @@ impl PotentialModel {
             * bd.popularity_factor
             * bd.abort_factor)
             .min(headroom);
-        let default_final_val = adjusted_pts * bd.duration_factor * unplayed_prio * override_mult;
+        let bench_sig = self
+            .taxonomy
+            .as_deref()
+            .and_then(|t| t.active_signal_for(&sc.lid, &sc.name));
+        if self.profile.benchmark_boost > 0.0
+            && let Some(sig) = bench_sig
+            && sig.in_active_benchmark
+        {
+            let bp_norm = (sig.bench_potential.max(0) as f64 / 400.0).clamp(0.0, 1.0);
+            let unblock_term = if sig.unblocks_rank { 0.35 } else { 0.0 };
+            bd.benchmark_boost_factor =
+                (1.0 + self.profile.benchmark_boost * (0.20 + 0.55 * bp_norm + unblock_term))
+                    .clamp(1.0, 3.0);
+        }
+
+        let default_final_val = adjusted_pts
+            * bd.duration_factor
+            * unplayed_prio
+            * override_mult
+            * bd.benchmark_boost_factor;
 
         let effective_val = if let Some(ref formula) = self.formula {
             let features = build_formula_features(
@@ -2267,6 +2554,7 @@ impl PotentialModel {
                 raw_gap,
                 default_final_val,
                 self.profile.duration_overhead_secs,
+                bench_sig,
             );
             match formula.eval(&features) {
                 Ok(v) if v.is_finite() => {
@@ -2283,7 +2571,8 @@ impl PotentialModel {
             let max_cap = (headroom
                 * bd.duration_factor.max(1.0)
                 * unplayed_prio.max(1.0)
-                * override_mult.max(1.0))
+                * override_mult.max(1.0)
+                * bd.benchmark_boost_factor.max(1.0))
             .ceil() as i64;
             (effective_val.round_ties_even() as i64).clamp(1, max_cap.max(1))
         } else {
@@ -2294,6 +2583,7 @@ impl PotentialModel {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_formula_features(
     sc: &ScenarioRecord,
     bd: &PotentialBreakdown,
@@ -2302,6 +2592,7 @@ pub(crate) fn build_formula_features(
     raw_gap: f64,
     default_potential: f64,
     duration_overhead_secs: f64,
+    bench_sig: Option<&ActiveBenchmarkScenarioSignal>,
 ) -> FormulaFeatures {
     let mut f = FormulaFeatures::default();
     let entries_f = sc.entries.max(0) as f64;
@@ -2394,6 +2685,33 @@ pub(crate) fn build_formula_features(
     f.set(var_idx::PRED_LOGIT_STD, bd.pred_logit_std);
     f.set(var_idx::EFFORT_FACTOR, bd.effort_factor);
     f.set(var_idx::DURATION_OVERHEAD_SECS, duration_overhead_secs);
+    if let Some(sig) = bench_sig {
+        f.set(
+            var_idx::IN_ACTIVE_BENCHMARK,
+            if sig.in_active_benchmark { 1.0 } else { 0.0 },
+        );
+        f.set(var_idx::BENCH_PROGRESS_PCT, sig.progress_pct);
+        f.set(var_idx::BENCH_POTENTIAL, sig.bench_potential as f64);
+        f.set(
+            var_idx::BENCH_UNBLOCKS_RANK,
+            if sig.unblocks_rank { 1.0 } else { 0.0 },
+        );
+    }
+    let has_top_meta = sc.top_meta.as_ref().is_some_and(|tm| tm.is_useful());
+    f.set(var_idx::HAS_TOP_META, if has_top_meta { 1.0 } else { 0.0 });
+    f.set(var_idx::USER_CM360, bd.user_cm360.unwrap_or(0.0));
+    f.set(var_idx::TOP100_CM360_P50, bd.top100_cm360_p50.unwrap_or(0.0));
+    f.set(var_idx::TOP100_CM360_IQR, bd.top100_cm360_iqr.unwrap_or(0.0));
+    f.set(var_idx::CM360_MISMATCH_Z, bd.cm360_mismatch_z.unwrap_or(0.0));
+    f.set(
+        var_idx::TOP100_SCORE_SPREAD,
+        bd.top100_score_spread.unwrap_or(0.0),
+    );
+    f.set(
+        var_idx::SCORE_TO_TOP100_RATIO,
+        bd.score_to_top100_ratio.unwrap_or(0.0),
+    );
+    f.set(var_idx::BENCH_PEER_TIER, bd.bench_peer_tier.unwrap_or(0.0));
     f.tags = bd.matched_subtags.clone();
     f
 }
@@ -2436,7 +2754,14 @@ fn fit_token_ridge_loo(
     }
     let mut kept: Vec<(&str, usize)> = counts
         .into_iter()
-        .filter(|&(_, c)| c >= MIN_RIDGE_TOKEN_COUNT && c < n)
+        .filter(|&(tok, c)| {
+            let min_c = if tok.starts_with("__tag_bench_") {
+                MIN_RIDGE_CURATED_BENCH_COUNT
+            } else {
+                MIN_RIDGE_TOKEN_COUNT
+            };
+            c >= min_c && c < n
+        })
         .collect();
     if kept.is_empty() {
         return None;

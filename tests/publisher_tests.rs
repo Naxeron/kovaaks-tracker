@@ -15,13 +15,15 @@ use flate2::{Compression, GzBuilder};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use kovaaks_tracker::http::CompactTopMeta;
 use kovaaks_tracker::publisher::{
     ASSET_NAMES, GhRunner, HISTORY_ASSET, HistoryDataset, HttpResponse, KovaaKsSource,
     LEGACY_SEED_REF, PublishError, RELEASE_TAG, ReleaseTransport, SCENARIOS_ASSET,
-    bootstrap_datasets, compress_gzip_deterministic, count_scenarios_shard, discover_scenarios,
-    execute_cli, fetch_all_scenarios, format_iso_naive, generate_datasets, merge_scenarios,
-    merge_sharded_datasets, publish_datasets, read_gzip_json, release_asset_url, update_history,
-    validate_dataset, write_gzip_json,
+    TOP_META_MIN_RAW_ENTRIES, bootstrap_datasets, compress_gzip_deterministic,
+    count_scenarios_shard, discover_scenarios, execute_cli, fetch_all_scenarios, format_iso_naive,
+    generate_datasets, load_shard_payloads, merge_scenarios, merge_sharded_datasets,
+    publish_datasets, read_gzip_json, release_asset_url, update_history, validate_dataset,
+    write_gzip_json,
 };
 
 const REPO: &str = "owner/tracker";
@@ -1317,5 +1319,120 @@ fn end_to_end_bootstrap_generate_and_publish_preserves_history_and_uses_accurate
             REPO,
             "--clobber",
         ]
+    );
+}
+
+#[test]
+fn top_meta_sharded_capture_merge_and_legacy_shard_compatibility() {
+    struct MetaMockSource {
+        flags: Mutex<Vec<(String, bool)>>,
+    }
+    impl KovaaKsSource for MetaMockSource {
+        fn fetch_popular_page(&self, _page: usize) -> Result<Value, PublishError> {
+            Ok(json!({"data": [], "total": 0}))
+        }
+        fn fetch_accurate_count(&self, _lid: &str) -> Result<Option<i64>, PublishError> {
+            Ok(None)
+        }
+        fn fetch_accurate_count_and_meta(
+            &self,
+            lid: &str,
+            fetch_top_meta: bool,
+        ) -> Result<(Option<i64>, Option<CompactTopMeta>), PublishError> {
+            self.flags
+                .lock()
+                .unwrap()
+                .push((lid.to_string(), fetch_top_meta));
+            let count = if lid == "big" { 4200 } else { 120 };
+            let meta = fetch_top_meta.then(|| CompactTopMeta {
+                n: 82,
+                cm: Some([22.0, 28.5, 35.0, 42.5, 55.0]),
+                fov: Some(103.0),
+                fps: Some(360.0),
+                sc: Some([1500.0, 1430.0, 1390.0, 1350.0, 1300.0]),
+            });
+            Ok((Some(count), meta))
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let shards_dir = dir.path().join("shards");
+    fs::create_dir_all(&shards_dir).unwrap();
+    let discovered = vec![
+        scenario("big", TOP_META_MIN_RAW_ENTRIES + 500, "Popular Map"),
+        scenario("small", TOP_META_MIN_RAW_ENTRIES - 100, "Niche Map"),
+    ];
+    let disc_path = dir.path().join("discovered.json.gz");
+    write_gzip_json(&disc_path, &Value::Array(discovered.clone())).unwrap();
+
+    let src = MetaMockSource {
+        flags: Mutex::new(Vec::new()),
+    };
+    let shard = count_scenarios_shard(&src, &discovered, 0, 1).unwrap();
+    assert_eq!(shard.top_meta.len(), 1);
+    assert!(shard.top_meta.contains_key("big"));
+    assert!(!shard.top_meta.contains_key("small"));
+    let flags = src.flags.lock().unwrap().clone();
+    assert!(flags.contains(&("big".to_string(), true)));
+    assert!(flags.contains(&("small".to_string(), false)));
+
+    write_gzip_json(
+        &shards_dir.join("shard-0.json.gz"),
+        &serde_json::to_value(&shard).unwrap(),
+    )
+    .unwrap();
+    let out_dir = dir.path().join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    merge_sharded_datasets(
+        &disc_path,
+        &shards_dir,
+        1,
+        &out_dir,
+        Some(dt(2026, 12, 8, 12, 0, 0)),
+    )
+    .unwrap();
+
+    let merged = read_gzip_json(&out_dir.join(SCENARIOS_ASSET)).unwrap();
+    let arr = merged.as_array().unwrap();
+    let big_obj = arr
+        .iter()
+        .find(|v| v.get("leaderboardId").and_then(|x| x.as_str()) == Some("big"))
+        .unwrap();
+    assert!(big_obj.get("topMeta").is_some());
+
+    // Legacy shard file without `top_meta` key still loads and preserves previously published `topMeta`.
+    let legacy_shard = json!({
+        "shard_index": 0,
+        "shard_count": 1,
+        "counts": {"big": 4250, "small": 125}
+    });
+    write_gzip_json(&shards_dir.join("shard-0.json.gz"), &legacy_shard).unwrap();
+    let (loaded_counts, loaded_meta) = load_shard_payloads(&shards_dir, 1).unwrap();
+    assert_eq!(loaded_counts.get("big"), Some(&Some(4250)));
+    assert!(loaded_meta.is_empty());
+
+    merge_sharded_datasets(
+        &disc_path,
+        &shards_dir,
+        1,
+        &out_dir,
+        Some(dt(2026, 12, 8, 13, 0, 0)),
+    )
+    .unwrap();
+    let merged2 = read_gzip_json(&out_dir.join(SCENARIOS_ASSET)).unwrap();
+    let big_obj2 = merged2
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v.get("leaderboardId").and_then(|x| x.as_str()) == Some("big"))
+        .unwrap();
+    assert_eq!(
+        big_obj2["counts"]["entries"].as_i64(),
+        Some(4250),
+        "updated count applied"
+    );
+    assert!(
+        big_obj2.get("topMeta").is_some(),
+        "previously published topMeta preserved across legacy shard merge"
     );
 }

@@ -79,9 +79,21 @@ pub const BUILTIN_VAR_NAMES: &[&str] = &[
     "pred_logit_std",
     "effort_factor",
     "duration_overhead_secs",
+    "in_active_benchmark",
+    "bench_progress_pct",
+    "bench_potential",
+    "bench_unblocks_rank",
+    "has_top_meta",
+    "user_cm360",
+    "top100_cm360_p50",
+    "top100_cm360_iqr",
+    "cm360_mismatch_z",
+    "top100_score_spread",
+    "score_to_top100_ratio",
+    "bench_peer_tier",
 ];
 
-pub const NUM_BUILTIN_VARS: usize = 53;
+pub const NUM_BUILTIN_VARS: usize = 65;
 
 /// Dense per-scenario feature vector passed to a compiled formula script.
 #[derive(Debug, Clone)]
@@ -255,6 +267,18 @@ pub mod var_idx {
     pub const PRED_LOGIT_STD: usize = 50;
     pub const EFFORT_FACTOR: usize = 51;
     pub const DURATION_OVERHEAD_SECS: usize = 52;
+    pub const IN_ACTIVE_BENCHMARK: usize = 53;
+    pub const BENCH_PROGRESS_PCT: usize = 54;
+    pub const BENCH_POTENTIAL: usize = 55;
+    pub const BENCH_UNBLOCKS_RANK: usize = 56;
+    pub const HAS_TOP_META: usize = 57;
+    pub const USER_CM360: usize = 58;
+    pub const TOP100_CM360_P50: usize = 59;
+    pub const TOP100_CM360_IQR: usize = 60;
+    pub const CM360_MISMATCH_Z: usize = 61;
+    pub const TOP100_SCORE_SPREAD: usize = 62;
+    pub const SCORE_TO_TOP100_RATIO: usize = 63;
+    pub const BENCH_PEER_TIER: usize = 64;
 }
 
 /// Compiled, validated formula script ready for O(1) evaluation per scenario.

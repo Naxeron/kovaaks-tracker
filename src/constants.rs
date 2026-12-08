@@ -3,7 +3,7 @@
 pub const MIN_ENTRIES: u32 = 1000;
 pub const MAX_HISTORY_POINTS: usize = 168;
 pub const API_FETCH_WORKERS: usize = 4;
-pub const LOCAL_STATS_CACHE_VERSION: i64 = 5;
+pub const LOCAL_STATS_CACHE_VERSION: i64 = 6;
 
 pub const KEYRING_SERVICE: &str = "KovaaKsTracker";
 

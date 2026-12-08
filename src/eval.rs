@@ -13,6 +13,9 @@ use std::sync::Arc;
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 
+use crate::benchmarks::{
+    BenchmarkTaxonomy, build_benchmark_taxonomy, load_all_benchmark_profiles,
+};
 use crate::config::load_config;
 use crate::db::{
     CacheDb, ProfileSnapshotRecord, ScenarioRecord, ScoreEventRecord, ScoreRecord, UserActionRecord,
@@ -43,6 +46,7 @@ pub struct EvalDataset {
     pub profile_snapshots: Vec<ProfileSnapshotRecord>,
     pub recent_user_actions: Vec<UserActionRecord>,
     pub reference_date: NaiveDate,
+    pub benchmark_taxonomy: Option<Arc<BenchmarkTaxonomy>>,
 }
 
 impl EvalDataset {
@@ -74,6 +78,18 @@ impl EvalDataset {
         let now_dt = Local::now().naive_local();
         let local_stats = convert_local_stat_records(&raw_local, now_dt);
 
+        let benchmark_taxonomy = db_path
+            .parent()
+            .map(|data_dir| {
+                let profiles = load_all_benchmark_profiles(data_dir);
+                let defs = db
+                    .load_all_benchmark_definitions_readonly()
+                    .unwrap_or_default();
+                let tax = build_benchmark_taxonomy(&profiles, &defs, None, &scores, &local_stats);
+                (!tax.is_empty()).then(|| Arc::new(tax))
+            })
+            .flatten();
+
         Ok(Self {
             scenarios,
             scores,
@@ -85,6 +101,7 @@ impl EvalDataset {
             profile_snapshots,
             recent_user_actions,
             reference_date: now_dt.date(),
+            benchmark_taxonomy,
         })
     }
 }
@@ -118,6 +135,7 @@ fn convert_local_stat_records(
                 recent_median_score,
                 clean_recent_scores: clean_vals,
                 aborted_count: entry.aborted_count,
+                recent_cm360: entry.recent_cm360,
             },
         );
     }
@@ -267,12 +285,14 @@ pub fn evaluate_model(
         formula.as_deref().map(CompiledFormula::source),
         rules.as_deref().filter(|r| !r.is_empty()),
     );
-    let model = PotentialModel::fit_with_extras(
+    let model = PotentialModel::fit_with_context(
         &dataset.scenarios,
         &dataset.scores,
         sanitized.clone(),
         formula.clone(),
         rules.clone(),
+        dataset.benchmark_taxonomy.clone(),
+        Some(&dataset.local_stats),
     )
     .with_reference_date(dataset.reference_date);
 
@@ -946,6 +966,7 @@ fn rescore_from_pre_breakdown(
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         };
         let sc = sc_opt.unwrap_or(&fallback_sc);
         let feats = build_formula_features(
@@ -956,6 +977,7 @@ fn rescore_from_pre_breakdown(
             raw_gap,
             default_priority,
             profile.duration_overhead_secs,
+            None,
         );
         match f.eval(&feats) {
             Ok(v) if v.is_finite() => v.max(0.0),

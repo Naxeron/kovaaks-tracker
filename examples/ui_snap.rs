@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use egui::{Key, Pos2, Vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{Node, Queryable, by};
+use kovaaks_tracker::ui::benchmarks::BenchmarkSubTab;
 use kovaaks_tracker::ui::headless::{HeadlessModal, HeadlessViewOptions};
 use kovaaks_tracker::ui::twin::{FriendArchetype, TwinSourceTab};
 use kovaaks_tracker::ui::ui_probe::{
@@ -101,6 +102,10 @@ const ALL_VIEWS: &[&str] = &[
     "analytics",
     "twin-friends",
     "twin-global",
+    "benchmarks",
+    "benchmarks-potential",
+    "benchmarks-history",
+    "benchmarks-radar",
     "settings",
     "login",
     "columns",
@@ -121,6 +126,10 @@ PRESET VIEWS (--view <name> | --all):
   analytics       Climb Analytics & Calibration dashboard
   twin-friends    Aimer Twin Finder (Friends sub-view)
   twin-global     Aimer Twin Finder (Global sub-view)
+  benchmarks      Benchmarks tab (Interactive Sheet)
+  benchmarks-potential Benchmarks tab (Benchmark Potential queue)
+  benchmarks-history   Benchmarks tab (Live Local-CSV Rank History)
+  benchmarks-radar     Benchmarks tab (Radar & Subcategory Balance)
   settings        Settings modal over Tracker
   login           Login modal over Tracker
   columns         Column-visibility right-click picker over Tracker
@@ -388,6 +397,26 @@ fn preset_options(view: &str, cli: &CliArgs) -> Result<HeadlessViewOptions, Stri
         "twin-global" => HeadlessViewOptions {
             tab: ActiveTab::AimerTwin,
             twin_source: TwinSourceTab::Global,
+            ..Default::default()
+        },
+        "benchmarks" | "benchmarks-sheet" => HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: BenchmarkSubTab::Sheet,
+            ..Default::default()
+        },
+        "benchmarks-potential" => HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: BenchmarkSubTab::Potential,
+            ..Default::default()
+        },
+        "benchmarks-history" => HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: BenchmarkSubTab::History,
+            ..Default::default()
+        },
+        "benchmarks-radar" => HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: BenchmarkSubTab::Radar,
             ..Default::default()
         },
         "settings" => HeadlessViewOptions {

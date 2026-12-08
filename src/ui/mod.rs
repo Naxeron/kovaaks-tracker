@@ -1,6 +1,7 @@
 //! Main `eframe::App` implementation for KovaaK's Scenario Tracker.
 
 pub mod analytics;
+pub mod benchmarks;
 #[cfg(any(test, feature = "ui-snap"))]
 pub mod headless;
 pub mod theme;
@@ -17,6 +18,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+use crate::benchmarks::{
+    BenchmarkDefinition, BenchmarkRankHistory, BenchmarkTaxonomy, EvaluatedBenchmark,
+    KovaaksCatalogBenchmark, ProfileBenchmark, STEAM_PLAYLIST_URI_PREFIX, ScenarioTopMeta,
+    SensitivityDistribution, build_benchmark_taxonomy, bundled_starter_benchmarks,
+    compute_benchmark_rank_history, delete_user_benchmark_profile, evaluate_benchmark,
+    evxl_benchmark_url, evxl_scenarios_url, format_scores_for_clipboard,
+    load_all_benchmark_profiles, parse_profile_benchmarks_json, save_user_benchmark_profile,
+};
 use crate::config::{AppConfig, AutoplayMode, load_config, save_config};
 use crate::constants::{ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX};
 use crate::credentials::CredentialStorage;
@@ -28,14 +37,14 @@ use crate::logging::{clear_logs, get_logs_snapshot, log_revision};
 use crate::paths::{default_stats_dir, expand_user_path, resolve_data_dir};
 use crate::potential::{
     AutoplayPolicy, ClimbPreset, POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME,
-    PotentialProfile, PotentialRules, calibrate_profile_from_events, load_potential_profile,
-    load_potential_rules, save_potential_profile,
+    PotentialBreakdown, PotentialProfile, PotentialRules, calibrate_profile_from_events,
+    load_potential_profile, load_potential_rules, save_potential_profile,
 };
 use crate::scoring::{format_with_commas, normalize_scenario_name};
-use crate::stats::LocalScenarioStats;
+use crate::stats::{LocalScenarioStats, RunHistoryRow};
 use crate::table::{
     FilterState, GlobalStats, NextRankBreakdown, NextRankPaceContext, TableRow,
-    build_table_rows_with_extras, compute_auto_hidden_columns, compute_filtered_point_totals,
+    build_table_rows_with_taxonomy, compute_auto_hidden_columns, compute_filtered_point_totals,
     compute_next_rank_breakdown_with_context, filter_and_sort_indices,
 };
 use crate::twin::{FriendTwinReport, GlobalHuntMode, GlobalTwinReport, compute_friend_twins};
@@ -43,10 +52,12 @@ use crate::worker::{
     AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
     LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, SharedAuth,
     SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver, UiNotifier,
-    WorkerEvent, record_launch_context, spawn_fetch_all, spawn_forget_credentials,
-    spawn_global_twin_hunt, spawn_live_config_watcher, spawn_load_scenario_history,
-    spawn_next_rank_lookup, spawn_reload_data, spawn_save_credentials_and_settings,
-    spawn_startup_load, spawn_stats_watcher, spawn_zombie_check,
+    WorkerEvent, record_launch_context, spawn_fetch_all, spawn_fetch_benchmark_catalog,
+    spawn_fetch_evxl_catalog, spawn_forget_credentials, spawn_global_twin_hunt,
+    spawn_live_config_watcher, spawn_load_benchmark_rank_history, spawn_load_benchmarks_cache,
+    spawn_load_scenario_history, spawn_load_scenario_top_meta, spawn_next_rank_lookup,
+    spawn_prefetch_benchmark_top_meta, spawn_reload_data, spawn_save_credentials_and_settings,
+    spawn_startup_load, spawn_stats_watcher, spawn_sync_benchmark_difficulties, spawn_zombie_check,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,6 +66,14 @@ pub enum ActiveTab {
     Tracker,
     Analytics,
     AimerTwin,
+    Benchmarks,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoplayScope {
+    #[default]
+    GlobalTracker,
+    ActiveBenchmark,
 }
 
 /// Decision returned by Smart Autoplay after a synced local run completes.
@@ -290,12 +309,15 @@ struct SettingsModalState {
     auto_fit_columns: bool,
     autoplay_mode: AutoplayMode,
     autoplay_max_dry_runs: u32,
+    steam_id: String,
+    mouse_dpi: String,
     message: String,
     busy: bool,
 }
 
 pub struct KovaaksApp {
     db: CacheDb,
+    data_dir: PathBuf,
     config: AppConfig,
     config_path: PathBuf,
     profile_path: PathBuf,
@@ -344,6 +366,7 @@ pub struct KovaaksApp {
 
     // Autoplay
     autoplay_active: bool,
+    autoplay_scope: AutoplayScope,
     autoplay_current_scenario: Option<String>,
     autoplay_runs_on_current: u32,
     autoplay_dry_runs_on_current: u32,
@@ -382,6 +405,31 @@ pub struct KovaaksApp {
     last_run_feedback: Option<(String, egui::Color32)>,
     selected_history_lid: Option<String>,
     selected_history_points: Vec<(String, u32)>,
+    selected_top_meta_lid: Option<String>,
+    selected_top_meta: Option<ScenarioTopMeta>,
+    selected_top_meta_loading: bool,
+    selected_top_meta_error: Option<String>,
+    selected_top_meta_auto_tried_lid: Option<String>,
+    pending_top_meta_auto_fetch: Option<(String, Instant)>,
+    allow_auto_network: bool,
+
+    // Benchmarks state (evxl-compatible profiles, KovaaK's cached defs, live rank history)
+    benchmark_profiles: Vec<ProfileBenchmark>,
+    benchmark_definitions: HashMap<u64, BenchmarkDefinition>,
+    benchmark_taxonomy: Arc<BenchmarkTaxonomy>,
+    benchmarks_ui_state: benchmarks::BenchmarksViewState,
+    evaluated_benchmark: Option<EvaluatedBenchmark>,
+    benchmark_rank_history_bid: Option<u64>,
+    benchmark_rank_history_runs: Vec<RunHistoryRow>,
+    benchmark_rank_history: BenchmarkRankHistory,
+    benchmark_catalog: Option<Vec<KovaaksCatalogBenchmark>>,
+    benchmark_catalog_loading: bool,
+    evxl_catalog_loading: bool,
+    evxl_catalog_auto_attempted: bool,
+    benchmark_sens_prefetch_in_progress: bool,
+    benchmark_sync_in_progress: bool,
+    benchmark_sync_error: Option<String>,
+
     status_text: String,
     progress_current: f32,
     progress_total: f32,
@@ -664,9 +712,11 @@ impl KovaaksApp {
             loaded.legacy_password,
             notifier.clone(),
         );
+        spawn_load_benchmarks_cache(db.clone(), data_dir.clone(), notifier.clone());
 
         let app = Self {
             db,
+            data_dir,
             config,
             config_path,
             profile_path,
@@ -706,6 +756,7 @@ impl KovaaksApp {
             selected_scenario: None,
             scroll_to_row_idx: None,
             autoplay_active: false,
+            autoplay_scope: AutoplayScope::GlobalTracker,
             autoplay_current_scenario: None,
             autoplay_runs_on_current: 0,
             autoplay_dry_runs_on_current: 0,
@@ -738,6 +789,28 @@ impl KovaaksApp {
             last_run_feedback: None,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
+            selected_top_meta_lid: None,
+            selected_top_meta: None,
+            selected_top_meta_loading: false,
+            selected_top_meta_error: None,
+            selected_top_meta_auto_tried_lid: None,
+            pending_top_meta_auto_fetch: None,
+            allow_auto_network: true,
+            benchmark_profiles: bundled_starter_benchmarks(),
+            benchmark_definitions: HashMap::new(),
+            benchmark_taxonomy: Arc::new(BenchmarkTaxonomy::default()),
+            benchmarks_ui_state: benchmarks::BenchmarksViewState::default(),
+            evaluated_benchmark: None,
+            benchmark_rank_history_bid: None,
+            benchmark_rank_history_runs: Vec::new(),
+            benchmark_rank_history: BenchmarkRankHistory::default(),
+            benchmark_catalog: None,
+            benchmark_catalog_loading: false,
+            evxl_catalog_loading: false,
+            evxl_catalog_auto_attempted: false,
+            benchmark_sens_prefetch_in_progress: false,
+            benchmark_sync_in_progress: false,
+            benchmark_sync_error: None,
             status_text: "Loading cache...".to_string(),
             progress_current: 0.0,
             progress_total: 1.0,
@@ -981,8 +1054,19 @@ impl KovaaksApp {
         if self.recompute_profile_hash() {
             self.record_active_profile_snapshot();
         }
+        // Build benchmark taxonomy first so PotentialModel & TokenRidgeModel benefit from curated
+        // category/subcategory tags (and active benchmark signals for custom `.expr` formulas).
+        let tax = build_benchmark_taxonomy(
+            &self.benchmark_profiles,
+            &self.benchmark_definitions,
+            self.evaluated_benchmark.as_ref(),
+            &self.scores,
+            &self.local_stats,
+        );
+        self.benchmark_taxonomy = Arc::new(tax);
+        let tax_arc = (!self.benchmark_taxonomy.is_empty()).then(|| Arc::clone(&self.benchmark_taxonomy));
         let rules_arc = (!self.potential_rules.is_empty()).then(|| Arc::new(self.potential_rules.clone()));
-        let (rows, stats) = build_table_rows_with_extras(
+        let (rows, stats) = build_table_rows_with_taxonomy(
             &self.scenarios,
             &self.scores,
             &self.local_stats,
@@ -993,13 +1077,258 @@ impl KovaaksApp {
             &self.potential_profile,
             self.potential_formula.clone(),
             rules_arc,
+            tax_arc,
             &self.user_played_lids,
         );
         self.all_rows = rows;
         self.global_stats = stats;
         self.friend_twin_dirty = true;
+        self.recompute_active_benchmark();
         self.reapply_filter_and_sort();
         self.refresh_next_rank_breakdown();
+    }
+
+    fn active_benchmark_profile_and_diff(&self) -> Option<(&ProfileBenchmark, usize, u64)> {
+        let bidx = self.benchmarks_ui_state.selected_benchmark_idx;
+        let prof = self.benchmark_profiles.get(bidx)?;
+        let didx = self
+            .benchmarks_ui_state
+            .selected_difficulty_idx
+            .min(prof.difficulties.len().saturating_sub(1));
+        let bid = prof.difficulties.get(didx)?.kovaaks_benchmark_id;
+        Some((prof, didx, bid))
+    }
+
+    fn recompute_active_benchmark(&mut self) {
+        let Some((prof, didx, bid)) = self.active_benchmark_profile_and_diff() else {
+            self.evaluated_benchmark = None;
+            self.benchmark_rank_history = BenchmarkRankHistory::default();
+            return;
+        };
+        let Some(def) = self.benchmark_definitions.get(&bid) else {
+            self.evaluated_benchmark = None;
+            self.benchmark_rank_history = BenchmarkRankHistory::default();
+            return;
+        };
+        let global_breakdowns: HashMap<String, PotentialBreakdown> = self
+            .all_rows
+            .iter()
+            .map(|r| (r.lid.clone(), r.potential_breakdown.clone()))
+            .collect();
+        self.evaluated_benchmark = evaluate_benchmark(
+            prof,
+            didx,
+            def,
+            &self.scenarios,
+            &self.scores,
+            &self.local_stats,
+            &global_breakdowns,
+            &self.benchmarks_ui_state.what_if_overrides,
+            self.benchmarks_ui_state.compare_friend.as_deref(),
+        );
+        self.recompute_benchmark_rank_history();
+    }
+
+    fn recompute_benchmark_rank_history(&mut self) {
+        let Some((prof, didx, bid)) = self.active_benchmark_profile_and_diff() else {
+            self.benchmark_rank_history = BenchmarkRankHistory::default();
+            return;
+        };
+        let Some(def) = self.benchmark_definitions.get(&bid) else {
+            self.benchmark_rank_history = BenchmarkRankHistory::default();
+            return;
+        };
+        if self.benchmark_rank_history_bid != Some(bid) {
+            self.benchmark_rank_history = BenchmarkRankHistory::default();
+            return;
+        }
+        let filter = self.benchmarks_ui_state.history_filter();
+        self.benchmark_rank_history = compute_benchmark_rank_history(
+            prof,
+            didx,
+            def,
+            &self.benchmark_rank_history_runs,
+            &filter,
+        );
+    }
+
+    fn request_active_benchmark_rank_history(&mut self) {
+        let Some((_, _, bid)) = self.active_benchmark_profile_and_diff() else {
+            return;
+        };
+        let Some(def) = self.benchmark_definitions.get(&bid) else {
+            return;
+        };
+        let names: Vec<String> = def
+            .categories
+            .iter()
+            .flat_map(|c| c.scenarios.iter().map(|s| s.name.clone()))
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        self.benchmark_rank_history_bid = Some(bid);
+        spawn_load_benchmark_rank_history(self.db.clone(), bid, names, self.notifier.clone());
+    }
+
+    fn sample_played_lids_for_steam_lookup(&self) -> Vec<String> {
+        let mut played: Vec<(&str, i64)> = self
+            .scenarios
+            .iter()
+            .filter(|sc| {
+                self.scores
+                    .get(&sc.lid)
+                    .and_then(|s| s.user.as_ref())
+                    .is_some()
+            })
+            .map(|sc| (sc.lid.as_str(), sc.entries))
+            .collect();
+        played.sort_by(|a, b| b.1.cmp(&a.1));
+        played.into_iter().take(4).map(|(l, _)| l.to_string()).collect()
+    }
+
+    fn sync_benchmark_difficulties(&mut self, all_difficulties: bool) {
+        let Some((prof, _didx, bid)) = self.active_benchmark_profile_and_diff() else {
+            return;
+        };
+        let bids = if all_difficulties {
+            prof.difficulties
+                .iter()
+                .map(|d| d.kovaaks_benchmark_id)
+                .collect()
+        } else {
+            vec![bid]
+        };
+        self.benchmark_sync_in_progress = true;
+        self.benchmark_sync_error = None;
+        let sample_lids = self.sample_played_lids_for_steam_lookup();
+        spawn_sync_benchmark_difficulties(
+            self.db.clone(),
+            bids,
+            self.config.username.clone(),
+            self.config.steam_id.clone(),
+            sample_lids,
+            Arc::clone(&self.shutdown),
+            self.notifier.clone(),
+        );
+    }
+
+    fn jump_to_benchmark(&mut self, benchmark_name: &str, difficulty_name: &str) {
+        if let Some((bi, prof)) = self
+            .benchmark_profiles
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.benchmark_name.eq_ignore_ascii_case(benchmark_name))
+        {
+            let di = prof
+                .difficulties
+                .iter()
+                .position(|d| d.difficulty_name.eq_ignore_ascii_case(difficulty_name))
+                .unwrap_or(0);
+            self.benchmarks_ui_state.selected_benchmark_idx = bi;
+            self.benchmarks_ui_state.selected_difficulty_idx = di;
+            self.benchmarks_ui_state.what_if_overrides.clear();
+            self.benchmarks_ui_state.editing_scenario = None;
+            self.benchmarks_ui_state.sub_tab = benchmarks::BenchmarkSubTab::Sheet;
+            self.active_tab = ActiveTab::Benchmarks;
+            self.recompute_active_benchmark();
+            self.request_active_benchmark_rank_history();
+        }
+    }
+
+    fn persist_active_benchmark_selection(&mut self) {
+        let selection = self.active_benchmark_profile_and_diff().map(|(prof, didx, _)| {
+            (
+                prof.benchmark_name.clone(),
+                prof.difficulties.get(didx).map(|d| d.difficulty_name.clone()),
+            )
+        });
+        if let Some((bname, dname)) = selection {
+            self.config.active_benchmark = Some(bname);
+            self.config.active_benchmark_difficulty = dname;
+            self.persist_config();
+        }
+    }
+
+    fn restore_saved_benchmark_selection(&mut self) {
+        if let Some(ref bname) = self.config.active_benchmark
+            && let Some((bi, prof)) = self
+                .benchmark_profiles
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.benchmark_name.eq_ignore_ascii_case(bname))
+        {
+            self.benchmarks_ui_state.selected_benchmark_idx = bi;
+            if let Some(ref dname) = self.config.active_benchmark_difficulty
+                && let Some(di) = prof
+                    .difficulties
+                    .iter()
+                    .position(|d| d.difficulty_name.eq_ignore_ascii_case(dname))
+            {
+                self.benchmarks_ui_state.selected_difficulty_idx = di;
+            }
+        }
+    }
+
+    fn available_benchmark_friends(&self) -> Vec<String> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for sr in self.scores.values() {
+            for f in &sr.friends {
+                let name = f.friend.trim();
+                if !name.is_empty() {
+                    *counts.entry(name.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+        list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        list.into_iter().take(40).map(|(n, _)| n).collect()
+    }
+
+    fn launch_playlist_sharecode(&mut self, sharecode: &str) {
+        let clean = sharecode.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let uri = format!("{STEAM_PLAYLIST_URI_PREFIX}{}", urlencoding::encode(clean));
+        self.status_text = format!("Launching KovaaK's playlist: {clean}");
+        log::info!("{}", self.status_text);
+        if let Err(err) = open::that(&uri) {
+            log::error!("Error launching playlist '{clean}': {err}");
+            self.status_text = format!("Error launching playlist: {clean}");
+        }
+    }
+
+    fn toggle_benchmark_autoplay(&mut self) {
+        if self.autoplay_active && self.autoplay_scope == AutoplayScope::ActiveBenchmark {
+            self.autoplay_active = false;
+            self.autoplay_scope = AutoplayScope::GlobalTracker;
+            self.autoplay_current_scenario = None;
+            self.status_text = "Benchmark Autoplay OFF".to_string();
+            return;
+        }
+        let Some(eval) = self.evaluated_benchmark.as_ref() else {
+            self.status_text = "Sync a benchmark difficulty before starting Benchmark Autoplay.".to_string();
+            return;
+        };
+        let top_name = eval
+            .top_push_scenario_idx
+            .and_then(|idx| eval.scenarios.get(idx))
+            .map(|s| s.name.clone())
+            .or_else(|| eval.scenarios.first().map(|s| s.name.clone()));
+        let Some(target) = top_name else {
+            return;
+        };
+        self.autoplay_active = true;
+        self.autoplay_scope = AutoplayScope::ActiveBenchmark;
+        self.autoplay_runs_on_current = 0;
+        self.autoplay_dry_runs_on_current = 0;
+        self.autoplay_recently_finished.clear();
+        let msg = format!(
+            "Benchmark Autoplay ON ({} {}) — launching {target}",
+            eval.benchmark_name, eval.difficulty_name
+        );
+        self.launch_autoplay_target(target, Some(msg), "auto_top");
     }
 
     fn ensure_friend_twin_report(&mut self) {
@@ -1204,6 +1533,8 @@ impl KovaaksApp {
             auto_fit_columns: self.config.auto_fit_columns,
             autoplay_mode: self.config.autoplay_mode,
             autoplay_max_dry_runs: self.config.autoplay_max_dry_runs,
+            steam_id: self.config.steam_id.clone().unwrap_or_default(),
+            mouse_dpi: self.config.mouse_dpi.to_string(),
             message: self.cred_message.clone(),
             busy: false,
         };
@@ -1288,12 +1619,30 @@ impl KovaaksApp {
             .iter()
             .find(|r| r.scenario_name == name)
             .map(|r| r.lid.clone());
-        if let Some(lid) = lid
-            && self.selected_history_lid.as_deref() != Some(lid.as_str())
-        {
-            self.selected_history_lid = Some(lid.clone());
-            self.selected_history_points.clear();
-            spawn_load_scenario_history(self.db.clone(), lid, self.notifier.clone());
+        if let Some(lid) = lid {
+            if self.selected_history_lid.as_deref() != Some(lid.as_str()) {
+                self.selected_history_lid = Some(lid.clone());
+                self.selected_history_points.clear();
+                spawn_load_scenario_history(self.db.clone(), lid.clone(), self.notifier.clone());
+            }
+            if self.selected_top_meta_lid.as_deref() != Some(lid.as_str()) {
+                self.selected_top_meta_lid = Some(lid.clone());
+                self.selected_top_meta = None;
+                self.selected_top_meta_loading = false;
+                self.selected_top_meta_error = None;
+                self.selected_top_meta_auto_tried_lid = None;
+                self.pending_top_meta_auto_fetch = None;
+                // Check SQLite cache first; if missing and no published `topMeta` exists,
+                // `ScenarioTopMetaLoaded` arms a 300ms debounced live fetch.
+                spawn_load_scenario_top_meta(
+                    self.db.clone(),
+                    lid,
+                    false,
+                    false,
+                    Arc::clone(&self.shutdown),
+                    self.notifier.clone(),
+                );
+            }
         }
     }
 
@@ -1416,6 +1765,20 @@ impl KovaaksApp {
     }
 
     fn current_autoplay_candidates(&self) -> Vec<(String, i64, bool)> {
+        if self.autoplay_scope == AutoplayScope::ActiveBenchmark
+            && let Some(ref eval) = self.evaluated_benchmark
+        {
+            let mut cands: Vec<(String, i64, bool)> = eval
+                .scenarios
+                .iter()
+                .map(|s| {
+                    let is_z = self.zombies.contains(&normalize_scenario_name(&s.name));
+                    (s.name.clone(), s.potential.score, is_z)
+                })
+                .collect();
+            cands.sort_by(|a, b| b.1.cmp(&a.1));
+            return cands;
+        }
         self.filtered_indices
             .iter()
             .map(|&idx| {
@@ -1511,12 +1874,21 @@ impl KovaaksApp {
             self.autoplay_dry_runs_on_current = self.autoplay_dry_runs_on_current.saturating_add(1);
         }
 
-        let current_pot_after = self
-            .all_rows
-            .iter()
-            .find(|r| r.scenario_name == cur)
-            .map(|r| r.potential_breakdown.final_potential)
-            .unwrap_or(0);
+        let current_pot_after = if self.autoplay_scope == AutoplayScope::ActiveBenchmark
+            && let Some(ref eval) = self.evaluated_benchmark
+        {
+            eval.scenarios
+                .iter()
+                .find(|s| s.name == cur)
+                .map(|s| s.potential.score)
+                .unwrap_or(0)
+        } else {
+            self.all_rows
+                .iter()
+                .find(|r| r.scenario_name == cur)
+                .map(|r| r.potential_breakdown.final_potential)
+                .unwrap_or(0)
+        };
         let candidates = self.current_autoplay_candidates();
         let next_rot_idx = self.autoplay_rotation_count.saturating_add(1);
         let (decision, is_explore) = decide_smart_autoplay_step_with_policy(
@@ -2049,6 +2421,9 @@ impl KovaaksApp {
                     }
                 }
                 WorkerEvent::LocalScoreDetected { scenario_name } => {
+                    if self.evaluated_benchmark.is_some() {
+                        self.request_active_benchmark_rank_history();
+                    }
                     if self.autoplay_active
                         && self.config.autoplay_mode == AutoplayMode::EveryRun
                         && self.autoplay_current_scenario.as_deref()
@@ -2122,6 +2497,143 @@ impl KovaaksApp {
                         }
                     }
                 }
+                WorkerEvent::BenchmarksCacheLoaded {
+                    profiles,
+                    definitions,
+                } => {
+                    self.benchmark_profiles = profiles;
+                    self.benchmark_definitions = definitions;
+                    self.restore_saved_benchmark_selection();
+                    needs_rebuild = true;
+                    self.request_active_benchmark_rank_history();
+                }
+                WorkerEvent::BenchmarkDefinitionSynced {
+                    benchmark_id,
+                    definition,
+                    error,
+                    resolved_steam_id,
+                } => {
+                    self.benchmark_sync_in_progress = false;
+                    if let Some(sid) = resolved_steam_id
+                        && self.config.steam_id.as_deref() != Some(sid.as_str())
+                    {
+                        self.config.steam_id = Some(sid);
+                        self.persist_config();
+                    }
+                    if let Some(def) = definition {
+                        self.benchmark_definitions.insert(benchmark_id, def);
+                        self.benchmark_sync_error = None;
+                        self.status_text = format!("Synced benchmark #{benchmark_id}");
+                        needs_rebuild = true;
+                        self.request_active_benchmark_rank_history();
+                    } else if let Some(err) = error {
+                        self.benchmark_sync_error = Some(err.clone());
+                        self.status_text = format!("Benchmark #{benchmark_id} sync error: {err}");
+                    }
+                }
+                WorkerEvent::BenchmarkCatalogLoaded { catalog } => {
+                    self.benchmark_catalog_loading = false;
+                    match catalog {
+                        Ok(list) => {
+                            self.status_text = format!(
+                                "Loaded {} benchmarks from KovaaK's catalog",
+                                list.len()
+                            );
+                            self.benchmark_catalog = Some(list);
+                        }
+                        Err(err) => {
+                            self.status_text = format!("Benchmark catalog fetch failed: {err}");
+                        }
+                    }
+                }
+                WorkerEvent::EvxlCatalogLoaded {
+                    profiles,
+                    evxl_count,
+                } => {
+                    self.evxl_catalog_loading = false;
+                    match profiles {
+                        Ok(merged) => {
+                            let prev_name = self
+                                .benchmark_profiles
+                                .get(self.benchmarks_ui_state.selected_benchmark_idx)
+                                .map(|p| p.benchmark_name.clone());
+                            self.benchmark_profiles = merged;
+                            if let Some(name) = prev_name
+                                && let Some(idx) = self
+                                    .benchmark_profiles
+                                    .iter()
+                                    .position(|p| p.benchmark_name.eq_ignore_ascii_case(&name))
+                            {
+                                self.benchmarks_ui_state.selected_benchmark_idx = idx;
+                            }
+                            needs_rebuild = true;
+                            self.recompute_active_benchmark();
+                            self.status_text = format!(
+                                "Loaded {evxl_count} benchmarks live from evxl.app ({} total available)",
+                                self.benchmark_profiles.len()
+                            );
+                        }
+                        Err(err) => {
+                            self.status_text = format!("evxl.app catalog load failed: {err}");
+                        }
+                    }
+                }
+                WorkerEvent::BenchmarkTopMetaPrefetchDone {
+                    fetched,
+                    skipped,
+                    total,
+                } => {
+                    self.benchmark_sens_prefetch_in_progress = false;
+                    if fetched > 0 {
+                        needs_rebuild = true;
+                    }
+                    self.status_text = format!(
+                        "Top-100 sensitivity ready: {fetched} fetched, {skipped} cached ({total} scenarios)"
+                    );
+                }
+                WorkerEvent::BenchmarkRankHistoryLoaded { benchmark_id, runs } => {
+                    if self.benchmark_rank_history_bid == Some(benchmark_id) {
+                        self.benchmark_rank_history_runs = runs;
+                        self.recompute_benchmark_rank_history();
+                    }
+                }
+                WorkerEvent::ScenarioTopMetaLoaded { lid, meta, error } => {
+                    if let Some(ref m) = meta {
+                        let compact = m.to_compact();
+                        if compact.is_useful()
+                            && let Some(sc) = self.scenarios.iter_mut().find(|s| s.lid == lid)
+                        {
+                            sc.top_meta = Some(compact);
+                        }
+                    }
+                    if self.selected_top_meta_lid.as_deref() == Some(lid.as_str()) {
+                        self.selected_top_meta_loading = false;
+                        if let Some(m) = meta {
+                            self.selected_top_meta = Some(m);
+                            self.selected_top_meta_error = None;
+                            self.pending_top_meta_auto_fetch = None;
+                        } else if error.is_some() {
+                            self.selected_top_meta_error = error;
+                            self.pending_top_meta_auto_fetch = None;
+                        } else if self.allow_auto_network
+                            && self.inspector_open
+                            && self.selected_top_meta_auto_tried_lid.as_deref()
+                                != Some(lid.as_str())
+                        {
+                            let has_published = self
+                                .scenarios
+                                .iter()
+                                .find(|s| s.lid == lid)
+                                .and_then(|s| s.top_meta.as_ref())
+                                .is_some_and(|tm| tm.cm.is_some());
+                            if !has_published {
+                                self.selected_top_meta_auto_tried_lid = Some(lid.clone());
+                                self.pending_top_meta_auto_fetch =
+                                    Some((lid, Instant::now() + Duration::from_millis(300)));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -2159,6 +2671,30 @@ impl KovaaksApp {
             self.pending_width_save_at = None;
             self.persist_config();
         }
+
+        // Flush debounced Inspector Top-100 sensitivity auto-load.
+        if let Some((lid, due)) = self.pending_top_meta_auto_fetch.clone()
+            && Instant::now() >= due
+        {
+            self.pending_top_meta_auto_fetch = None;
+            if self.allow_auto_network
+                && self.inspector_open
+                && self.selected_top_meta_lid.as_deref() == Some(lid.as_str())
+                && self.selected_top_meta.is_none()
+                && !self.selected_top_meta_loading
+            {
+                self.selected_top_meta_loading = true;
+                self.selected_top_meta_error = None;
+                spawn_load_scenario_top_meta(
+                    self.db.clone(),
+                    lid,
+                    true,
+                    false,
+                    Arc::clone(&self.shutdown),
+                    self.notifier.clone(),
+                );
+            }
+        }
     }
 
     fn next_timer_repaint_delay(&self) -> Option<Duration> {
@@ -2183,25 +2719,35 @@ impl KovaaksApp {
             delay = Some(delay.map_or(remaining, |d| d.min(remaining)));
         }
 
+        if let Some((_, due)) = &self.pending_top_meta_auto_fetch {
+            let remaining = due.saturating_duration_since(Instant::now());
+            delay = Some(delay.map_or(remaining, |d| d.min(remaining)));
+        }
+
         delay
     }
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
-        let compact = avail_w < 880.0;
-        let title_size = if compact { 16.5 } else { 20.0 };
-        let title_gap = if compact { 6.0 } else { 12.0 };
+        let compact = avail_w < 920.0;
+        let title_size = if compact { 16.0 } else { 20.0 };
+        let title_gap = if compact { 5.0 } else { 12.0 };
+        let brand_title = if compact {
+            "KovaaKs Tracker"
+        } else {
+            "KovaaKs Scenario Tracker"
+        };
         ui.allocate_ui_with_layout(
             Vec2::new(avail_w, 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 if compact {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
                 }
                 theme::paint_crosshair(ui, 20.0, theme::PRIMARY_RED);
                 ui.add_space(2.0);
                 ui.label(theme::bold_text(
-                    "KovaaKs Scenario Tracker",
+                    brand_title,
                     title_size,
                     theme::PRIMARY_RED,
                 ));
@@ -2237,6 +2783,18 @@ impl KovaaksApp {
                     theme::ORANGE,
                 ) {
                     self.active_tab = ActiveTab::AimerTwin;
+                }
+                if theme::nav_tab(
+                    ui,
+                    "Benchmarks",
+                    self.active_tab == ActiveTab::Benchmarks,
+                    theme::AUTOPLAY_GREEN,
+                ) {
+                    self.active_tab = ActiveTab::Benchmarks;
+                    self.recompute_active_benchmark();
+                    if self.benchmark_rank_history_runs.is_empty() {
+                        self.request_active_benchmark_rank_history();
+                    }
                 }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2309,9 +2867,13 @@ impl KovaaksApp {
                     theme::ButtonStyle::accent_outline(theme::ORANGE)
                 };
                 let autoplay_lbl = if self.autoplay_active {
-                    match self.config.autoplay_mode {
-                        AutoplayMode::SmartRotate => "Autoplay: Smart",
-                        AutoplayMode::EveryRun => "Autoplay: ON",
+                    if self.autoplay_scope == AutoplayScope::ActiveBenchmark {
+                        "Autoplay: Bench"
+                    } else {
+                        match self.config.autoplay_mode {
+                            AutoplayMode::SmartRotate => "Autoplay: Smart",
+                            AutoplayMode::EveryRun => "Autoplay: ON",
+                        }
                     }
                 } else {
                     "Autoplay"
@@ -2335,6 +2897,7 @@ impl KovaaksApp {
                 .on_hover_text(autoplay_tip);
                 if autoplay_resp.clicked() {
                     self.autoplay_active = !self.autoplay_active;
+                    self.autoplay_scope = AutoplayScope::GlobalTracker;
                     self.autoplay_runs_on_current = 0;
                     self.autoplay_dry_runs_on_current = 0;
                     self.autoplay_recently_finished.clear();
@@ -4501,6 +5064,51 @@ impl KovaaksApp {
                             ui.add_space(8.0);
 
                             // Display section
+                            ui.label(theme::bold_text("BENCHMARKS & SENSITIVITY", 11.0, theme::TEXT_SECONDARY));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                ui.vertical(|ui| {
+                                    ui.set_width(half_col_w);
+                                    ui.label(
+                                        RichText::new("Steam ID (optional, auto-detected)")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings_modal.steam_id,
+                                        )
+                                        .desired_width(half_input_w)
+                                        .hint_text("7656119...")
+                                        .margin(Margin::symmetric(8, 6)),
+                                    );
+                                });
+                                ui.vertical(|ui| {
+                                    ui.set_width(half_col_w);
+                                    ui.label(
+                                        RichText::new("Mouse DPI (for CSV cm/360)")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.settings_modal.mouse_dpi,
+                                        )
+                                        .desired_width(half_input_w)
+                                        .hint_text("800")
+                                        .margin(Margin::symmetric(8, 6)),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+
+                            // Display section
                             ui.label(theme::bold_text("DISPLAY", 11.0, theme::TEXT_SECONDARY));
                             ui.add_space(4.0);
 
@@ -4617,7 +5225,21 @@ impl KovaaksApp {
                 return;
             };
 
+            let mouse_dpi = self
+                .settings_modal
+                .mouse_dpi
+                .trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|&d| (100..=32_000).contains(&d))
+                .unwrap_or(self.config.mouse_dpi);
+            let clean_steam_id = {
+                let s = self.settings_modal.steam_id.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            };
+
             let old_stats_dir = self.config.effective_stats_dir();
+            let old_dpi = self.config.mouse_dpi;
 
             let mut next_cfg = self.config.clone();
             next_cfg.username = username;
@@ -4631,14 +5253,20 @@ impl KovaaksApp {
             next_cfg.autoplay_mode = self.settings_modal.autoplay_mode;
             next_cfg.autoplay_max_dry_runs =
                 self.settings_modal.autoplay_max_dry_runs.clamp(1, 10);
+            next_cfg.steam_id = clean_steam_id;
+            next_cfg.mouse_dpi = mouse_dpi;
+            let _ = self.db.set_meta("mouse_dpi", &mouse_dpi.to_string());
 
             let stats_dir_changed = next_cfg.effective_stats_dir() != old_stats_dir;
+            let dpi_changed = next_cfg.mouse_dpi != old_dpi;
             self.config = next_cfg.clone();
 
-            if stats_dir_changed {
+            if stats_dir_changed || dpi_changed {
                 let _ = self.db.clear_local_stats_cache();
                 self.local_stats.clear();
-                self.start_file_watcher();
+                if stats_dir_changed {
+                    self.start_file_watcher();
+                }
             }
 
             if changed_account || !password.is_empty() {
@@ -4669,6 +5297,9 @@ impl KovaaksApp {
 
         let mut play_requested: Option<String> = None;
         let mut copy_requested: Option<String> = None;
+        let mut jump_benchmark: Option<(String, String)> = None;
+        let mut fetch_top_meta_lid: Option<(String, bool)> = None;
+        let mut open_evxl_scenarios = false;
         let mut reset_profile = false;
         let mut open_profile = false;
         let mut close_panel = false;
@@ -5078,6 +5709,24 @@ impl KovaaksApp {
                                         "Bonus for fast-growing leaderboards where each rank gains value over time.",
                                     );
                                 }
+                                if bd.sens_logit_adj.abs() > 0.005 {
+                                    inspector_kv_tip(
+                                        ui,
+                                        "Sens Align",
+                                        &format!("{:+.2} logit", bd.sens_logit_adj),
+                                        theme::ORANGE,
+                                        "Self-calibrated LOO adjustment when your cm/360 sits far outside this scenario's Top-100 IQR.",
+                                    );
+                                }
+                                if bd.benchmark_boost_factor > 1.005 {
+                                    inspector_kv_tip(
+                                        ui,
+                                        "Bench Boost",
+                                        &format!("x{:.2}", bd.benchmark_boost_factor),
+                                        theme::ORANGE,
+                                        "Active-benchmark rank-up priority boost configured in the Benchmarks tab.",
+                                    );
+                                }
                                 if let Some(ar) = bd.abort_rate
                                     && bd.abort_factor < 0.995
                                 {
@@ -5238,6 +5887,194 @@ impl KovaaksApp {
                                         sc_rec.popularity_trend,
                                     );
                                 }
+
+                                // Benchmark Memberships (clickable to open benchmark sheet)
+                                let memberships =
+                                    self.benchmark_taxonomy.memberships_for(&row.scenario_name);
+                                if !memberships.is_empty() {
+                                    ui.add_space(10.0);
+                                    ui.label(theme::bold_text(
+                                        "BENCHMARK MEMBERSHIP",
+                                        10.5,
+                                        theme::TEXT_MUTED,
+                                    ));
+                                    ui.add_space(3.0);
+                                    for m in memberships.iter().take(4) {
+                                        let rcol = benchmarks::hex_to_color32(
+                                            &m.rank_color,
+                                            theme::AUTOPLAY_GREEN,
+                                        );
+                                        let lbl = match &m.next_rank_name {
+                                            Some(nr) => format!(
+                                                "{} {} · {} ({:.0}% -> {nr})",
+                                                m.benchmark_name,
+                                                m.difficulty_name,
+                                                m.rank_name,
+                                                m.next_progress_pct
+                                            ),
+                                            None => format!(
+                                                "{} {} · {}",
+                                                m.benchmark_name, m.difficulty_name, m.rank_name
+                                            ),
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(lbl).color(rcol).size(10.8),
+                                                )
+                                                .fill(theme::INPUT_BG)
+                                                .stroke(Stroke::new(0.8_f32, theme::BORDER_COLOR))
+                                                .corner_radius(CornerRadius::same(3)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "{} / {} — click to open in Benchmarks tab",
+                                                m.category_name, m.subcategory_name
+                                            ))
+                                            .clicked()
+                                        {
+                                            jump_benchmark = Some((
+                                                m.benchmark_name.clone(),
+                                                m.difficulty_name.clone(),
+                                            ));
+                                        }
+                                        ui.add_space(2.0);
+                                    }
+                                }
+
+                                // Top-100 Sensitivity (`cm/360`) Boxplot (cached in SQLite, on-demand fetch)
+                                ui.add_space(10.0);
+                                let published_meta = self
+                                    .scenarios
+                                    .iter()
+                                    .find(|s| s.lid == row.lid)
+                                    .and_then(|s| s.top_meta.as_ref());
+                                let live_meta = (self.selected_top_meta_lid.as_deref()
+                                    == Some(row.lid.as_str()))
+                                .then_some(self.selected_top_meta.as_ref())
+                                .flatten();
+                                let has_any_sens = live_meta.is_some()
+                                    || published_meta.is_some_and(|pm| pm.cm.is_some());
+                                ui.horizontal(|ui| {
+                                    ui.label(theme::bold_text(
+                                        "TOP-100 SENSITIVITY",
+                                        10.5,
+                                        theme::TEXT_MUTED,
+                                    ));
+                                    if live_meta.is_none()
+                                        && published_meta.is_some_and(|pm| pm.cm.is_some())
+                                    {
+                                        ui.label(
+                                            RichText::new("(published)")
+                                                .color(theme::TEXT_MUTED)
+                                                .size(9.8),
+                                        );
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if theme::compact_secondary_button(ui, "evxl ↗", true)
+                                            .on_hover_text("Open evxl.app Scenarios explorer")
+                                            .clicked()
+                                        {
+                                            open_evxl_scenarios = true;
+                                        }
+                                        let btn_lbl = if self.selected_top_meta_loading {
+                                            "..."
+                                        } else if has_any_sens {
+                                            "Refresh"
+                                        } else {
+                                            "Fetch"
+                                        };
+                                        if theme::compact_secondary_button(
+                                            ui,
+                                            btn_lbl,
+                                            !self.selected_top_meta_loading,
+                                        )
+                                        .on_hover_text(
+                                            "Fetch fresh top-100 cm/360, FOV, FPS & top-25 players from KovaaK's API (cached locally)",
+                                        )
+                                        .clicked()
+                                        {
+                                            fetch_top_meta_lid =
+                                                Some((row.lid.clone(), live_meta.is_some()));
+                                        }
+                                    });
+                                });
+                                ui.add_space(3.0);
+                                let user_cm360 = lstats.and_then(|ls| ls.recent_cm360);
+                                let dist_opt: Option<SensitivityDistribution> = live_meta
+                                    .map(|m| m.sens.clone())
+                                    .or_else(|| {
+                                        published_meta
+                                            .filter(|pm| pm.cm.is_some())
+                                            .map(SensitivityDistribution::from_compact)
+                                    });
+                                if let Some(ref dist) = dist_opt {
+                                    benchmarks::paint_sensitivity_boxplot(
+                                        ui,
+                                        dist,
+                                        user_cm360,
+                                    );
+                                    let mut summary = format!(
+                                        "IQR {:.1}–{:.1} cm/360 (n={})",
+                                        dist.q1, dist.q3, dist.sample_count
+                                    );
+                                    if let Some(fov) = dist.median_fov {
+                                        summary.push_str(&format!(" · FOV {fov:.0}"));
+                                    }
+                                    if let Some(fps) = dist.median_fps {
+                                        summary.push_str(&format!(" · {:.0} FPS", fps));
+                                    }
+                                    ui.label(
+                                        RichText::new(summary)
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(10.5),
+                                    );
+                                    if let Some(ucm) = user_cm360 {
+                                        let diff = ucm - dist.median;
+                                        let iqr = (dist.q3 - dist.q1).max(4.0);
+                                        let z = diff / iqr;
+                                        let align_note = if z.abs() <= 0.6 {
+                                            "in sweet spot"
+                                        } else if z > 0.6 {
+                                            "slower than meta"
+                                        } else {
+                                            "faster than meta"
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Your sens: {ucm:.1} cm/360 ({diff:+.1} cm · {align_note})"
+                                            ))
+                                            .color(if z.abs() <= 0.6 {
+                                                theme::AUTOPLAY_GREEN
+                                            } else {
+                                                theme::PRIMARY_RED
+                                            })
+                                            .size(10.5),
+                                        );
+                                    }
+                                } else if let Some(ref err) = self.selected_top_meta_error {
+                                    ui.label(
+                                        RichText::new(format!("Could not fetch: {err}"))
+                                            .color(theme::ORANGE)
+                                            .size(10.5),
+                                    );
+                                } else if self.selected_top_meta_loading
+                                    || self.pending_top_meta_auto_fetch.is_some()
+                                {
+                                    ui.label(
+                                        RichText::new("Loading top-100 cm/360 quartiles, FOV & FPS...")
+                                            .color(theme::TEXT_MUTED)
+                                            .size(10.5),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(
+                                            "Click Fetch to inspect top-100 cm/360 quartiles, FOV & FPS.",
+                                        )
+                                        .color(theme::TEXT_MUTED)
+                                        .size(10.5),
+                                    );
+                                }
                             });
                         });
 
@@ -5320,6 +6157,25 @@ impl KovaaksApp {
 
         if close_panel {
             self.inspector_open = false;
+        }
+        if let Some((bname, dname)) = jump_benchmark {
+            self.jump_to_benchmark(&bname, &dname);
+        }
+        if let Some((lid, force_refresh)) = fetch_top_meta_lid {
+            self.selected_top_meta_lid = Some(lid.clone());
+            self.selected_top_meta_loading = true;
+            self.selected_top_meta_error = None;
+            spawn_load_scenario_top_meta(
+                self.db.clone(),
+                lid,
+                true,
+                force_refresh,
+                Arc::clone(&self.shutdown),
+                self.notifier.clone(),
+            );
+        }
+        if open_evxl_scenarios {
+            let _ = open::that(evxl_scenarios_url());
         }
         if let Some(name) = play_requested {
             self.play_scenario(&name);
@@ -5837,12 +6693,13 @@ impl KovaaksApp {
             return;
         }
 
-        let (num1, num2, num3, key_i, key_up, key_down, key_enter) = ctx.input(|i| {
+        let (num1, num2, num3, num4, key_i, key_up, key_down, key_enter) = ctx.input(|i| {
             let plain = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
             (
                 plain && i.key_pressed(egui::Key::Num1),
                 plain && i.key_pressed(egui::Key::Num2),
                 plain && i.key_pressed(egui::Key::Num3),
+                plain && i.key_pressed(egui::Key::Num4),
                 plain && i.key_pressed(egui::Key::I),
                 plain && i.key_pressed(egui::Key::ArrowUp),
                 plain && i.key_pressed(egui::Key::ArrowDown),
@@ -5856,6 +6713,12 @@ impl KovaaksApp {
             self.active_tab = ActiveTab::Analytics;
         } else if num3 {
             self.active_tab = ActiveTab::AimerTwin;
+        } else if num4 {
+            self.active_tab = ActiveTab::Benchmarks;
+            self.recompute_active_benchmark();
+            if self.benchmark_rank_history_runs.is_empty() {
+                self.request_active_benchmark_rank_history();
+            }
         } else if self.active_tab == ActiveTab::Tracker {
             if key_i {
                 self.inspector_open = !self.inspector_open;
@@ -6045,6 +6908,274 @@ impl KovaaksApp {
                                     self.jump_to_scenario_in_table(name, false);
                                 }
                             }
+                            ActiveTab::Benchmarks => {
+                                if self.allow_auto_network
+                                    && !self.evxl_catalog_auto_attempted
+                                    && !self.evxl_catalog_loading
+                                    && !self.benchmark_profiles.iter().any(|p| p.is_evxl_catalog)
+                                {
+                                    self.evxl_catalog_auto_attempted = true;
+                                    self.evxl_catalog_loading = true;
+                                    spawn_fetch_evxl_catalog(
+                                        self.data_dir.clone(),
+                                        Arc::clone(&self.shutdown),
+                                        self.notifier.clone(),
+                                    );
+                                }
+                                let friends_list = self.available_benchmark_friends();
+                                let prev_what_if = self.benchmarks_ui_state.what_if_overrides.clone();
+                                let prev_friend = self.benchmarks_ui_state.compare_friend.clone();
+                                let prev_hist_filter = (
+                                    self.benchmarks_ui_state.history_min_cm.clone(),
+                                    self.benchmarks_ui_state.history_max_cm.clone(),
+                                    self.benchmarks_ui_state.history_start_date.clone(),
+                                    self.benchmarks_ui_state.history_end_date.clone(),
+                                );
+                                let bench_auto = self.autoplay_active
+                                    && self.autoplay_scope == AutoplayScope::ActiveBenchmark;
+
+                                let actions = benchmarks::render_benchmarks_view(
+                                    ui,
+                                    &self.benchmark_profiles,
+                                    self.evaluated_benchmark.as_ref(),
+                                    &self.benchmark_rank_history,
+                                    &friends_list,
+                                    self.benchmark_catalog.as_deref(),
+                                    self.benchmark_catalog_loading,
+                                    self.evxl_catalog_loading,
+                                    self.benchmark_sens_prefetch_in_progress,
+                                    self.benchmark_sync_in_progress,
+                                    self.benchmark_sync_error.as_deref(),
+                                    bench_auto,
+                                    self.potential_profile.benchmark_boost,
+                                    self.config.steam_id.as_deref(),
+                                    &mut self.benchmarks_ui_state,
+                                );
+
+                                let hist_filter_changed = (
+                                    &self.benchmarks_ui_state.history_min_cm,
+                                    &self.benchmarks_ui_state.history_max_cm,
+                                    &self.benchmarks_ui_state.history_start_date,
+                                    &self.benchmarks_ui_state.history_end_date,
+                                ) != (
+                                    &prev_hist_filter.0,
+                                    &prev_hist_filter.1,
+                                    &prev_hist_filter.2,
+                                    &prev_hist_filter.3,
+                                );
+
+                                if actions.selection_changed {
+                                    self.persist_active_benchmark_selection();
+                                    self.recompute_active_benchmark();
+                                    self.request_active_benchmark_rank_history();
+                                } else if self.benchmarks_ui_state.what_if_overrides != prev_what_if
+                                    || self.benchmarks_ui_state.compare_friend != prev_friend
+                                {
+                                    self.recompute_active_benchmark();
+                                } else if hist_filter_changed {
+                                    self.recompute_benchmark_rank_history();
+                                }
+
+                                if actions.sync_active_difficulty {
+                                    self.sync_benchmark_difficulties(false);
+                                }
+                                if actions.sync_all_difficulties {
+                                    self.sync_benchmark_difficulties(true);
+                                }
+                                if let Some(name) = actions.play_scenario {
+                                    self.play_scenario(&name);
+                                }
+                                if let Some(sc) = actions.launch_playlist {
+                                    self.launch_playlist_sharecode(&sc);
+                                }
+                                if let Some(name) = actions.inspect_scenario {
+                                    self.jump_to_scenario_in_table(name, true);
+                                }
+                                if actions.copy_scores
+                                    && let Some(ref ev) = self.evaluated_benchmark
+                                {
+                                    let text = format_scores_for_clipboard(ev);
+                                    ctx.copy_text(text);
+                                    self.status_text = format!(
+                                        "Copied {} scores for {} {}",
+                                        ev.scenarios.len(),
+                                        ev.benchmark_name,
+                                        ev.difficulty_name
+                                    );
+                                }
+                                if actions.open_evxl_url
+                                    && let Some((prof, didx, _)) =
+                                        self.active_benchmark_profile_and_diff()
+                                {
+                                    let dname = prof
+                                        .difficulties
+                                        .get(didx)
+                                        .map(|d| d.difficulty_name.as_str())
+                                        .unwrap_or("");
+                                    let url = evxl_benchmark_url(
+                                        self.config.steam_id.as_deref(),
+                                        &prof.benchmark_name,
+                                        dname,
+                                    );
+                                    let _ = open::that(&url);
+                                }
+                                if let Some(url) = actions.open_spreadsheet_url {
+                                    let _ = open::that(&url);
+                                }
+                                if actions.toggle_benchmark_autoplay {
+                                    self.toggle_benchmark_autoplay();
+                                }
+                                if let Some(raw_json) = actions.import_evxl_json {
+                                    match parse_profile_benchmarks_json(&raw_json) {
+                                        Ok(parsed) => {
+                                            let mut last_name = None;
+                                            let mut save_err = None;
+                                            for p in &parsed {
+                                                last_name = Some(p.benchmark_name.clone());
+                                                if let Err(err) =
+                                                    save_user_benchmark_profile(&self.data_dir, p)
+                                                {
+                                                    save_err = Some(err.to_string());
+                                                    break;
+                                                }
+                                            }
+                                            if let Some(err) = save_err {
+                                                self.benchmarks_ui_state.import_error =
+                                                    Some(format!("Could not save JSON: {err}"));
+                                            } else {
+                                                self.benchmark_profiles =
+                                                    load_all_benchmark_profiles(&self.data_dir);
+                                                self.benchmarks_ui_state.import_error = None;
+                                                self.benchmarks_ui_state.import_json_buf.clear();
+                                                self.benchmarks_ui_state.import_open = false;
+                                                if let Some(name) = last_name {
+                                                    self.jump_to_benchmark(&name, "");
+                                                    self.sync_benchmark_difficulties(false);
+                                                    self.status_text = format!(
+                                                        "Imported benchmark '{name}' and syncing thresholds..."
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.benchmarks_ui_state.import_error = Some(err);
+                                        }
+                                    }
+                                }
+                                if actions.fetch_catalog && !self.benchmark_catalog_loading {
+                                    self.benchmark_catalog_loading = true;
+                                    spawn_fetch_benchmark_catalog(
+                                        Arc::clone(&self.shutdown),
+                                        self.notifier.clone(),
+                                    );
+                                }
+                                if actions.fetch_evxl_catalog && !self.evxl_catalog_loading {
+                                    self.evxl_catalog_auto_attempted = true;
+                                    self.evxl_catalog_loading = true;
+                                    self.status_text =
+                                        "Loading KovaaK's benchmarks live from evxl.app...".to_string();
+                                    spawn_fetch_evxl_catalog(
+                                        self.data_dir.clone(),
+                                        Arc::clone(&self.shutdown),
+                                        self.notifier.clone(),
+                                    );
+                                }
+                                if actions.prefetch_top_meta
+                                    && !self.benchmark_sens_prefetch_in_progress
+                                    && let Some(ref ev) = self.evaluated_benchmark
+                                {
+                                    let lids: Vec<String> = ev
+                                        .scenarios
+                                        .iter()
+                                        .map(|s| s.leaderboard_id.clone())
+                                        .filter(|l| !l.trim().is_empty())
+                                        .collect();
+                                    if !lids.is_empty() {
+                                        self.benchmark_sens_prefetch_in_progress = true;
+                                        self.status_text = format!(
+                                            "Prefetching Top-100 sensitivity for {} benchmark scenarios...",
+                                            lids.len()
+                                        );
+                                        spawn_prefetch_benchmark_top_meta(
+                                            self.db.clone(),
+                                            lids,
+                                            Arc::clone(&self.shutdown),
+                                            self.notifier.clone(),
+                                        );
+                                    }
+                                }
+                                if let Some(new_boost) = actions.set_benchmark_boost {
+                                    self.potential_profile.benchmark_boost =
+                                        new_boost.clamp(0.0, 1.5);
+                                    let _ = save_potential_profile(
+                                        &self.profile_path,
+                                        &self.potential_profile,
+                                    );
+                                    self.active_profile_hash =
+                                        self.potential_profile.content_hash(
+                                            self.potential_formula
+                                                .as_deref()
+                                                .map(CompiledFormula::source),
+                                            (!self.potential_rules.is_empty())
+                                                .then_some(&self.potential_rules),
+                                        );
+                                    self.rebuild_rows();
+                                    self.status_text = format!(
+                                        "Main Tracker Benchmark Boost set to {:.0}%",
+                                        self.potential_profile.benchmark_boost * 100.0
+                                    );
+                                }
+                                if let Some(pack) = actions.add_grouped_profile {
+                                    let name = pack.benchmark_name.clone();
+                                    match save_user_benchmark_profile(&self.data_dir, &pack) {
+                                        Ok(_) => {
+                                            self.benchmark_profiles =
+                                                load_all_benchmark_profiles(&self.data_dir);
+                                            self.benchmarks_ui_state.import_open = false;
+                                            self.jump_to_benchmark(&name, "");
+                                            self.sync_benchmark_difficulties(false);
+                                            self.status_text = format!(
+                                                "Added grouped pack '{name}' and syncing..."
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.benchmarks_ui_state.import_error =
+                                                Some(format!("Save failed: {err}"));
+                                        }
+                                    }
+                                }
+                                if let Some(cat_item) = actions.add_catalog_benchmark {
+                                    let prof = cat_item.to_profile_benchmark();
+                                    let name = prof.benchmark_name.clone();
+                                    match save_user_benchmark_profile(&self.data_dir, &prof) {
+                                        Ok(_) => {
+                                            self.benchmark_profiles =
+                                                load_all_benchmark_profiles(&self.data_dir);
+                                            self.benchmarks_ui_state.import_open = false;
+                                            self.jump_to_benchmark(&name, "");
+                                            self.sync_benchmark_difficulties(false);
+                                            self.status_text = format!(
+                                                "Added '{name}' from KovaaK's catalog and syncing..."
+                                            );
+                                        }
+                                        Err(err) => {
+                                            self.benchmarks_ui_state.import_error =
+                                                Some(format!("Save failed: {err}"));
+                                        }
+                                    }
+                                }
+                                if let Some(del_name) = actions.delete_custom_benchmark {
+                                    if delete_user_benchmark_profile(&self.data_dir, &del_name) {
+                                        self.benchmark_profiles =
+                                            load_all_benchmark_profiles(&self.data_dir);
+                                        self.benchmarks_ui_state.selected_benchmark_idx = 0;
+                                        self.benchmarks_ui_state.selected_difficulty_idx = 0;
+                                        self.recompute_active_benchmark();
+                                        self.status_text =
+                                            format!("Removed custom benchmark '{del_name}'");
+                                    }
+                                }
+                            }
                         }
                     });
             });
@@ -6176,6 +7307,7 @@ mod tests {
 
         KovaaksApp {
             db,
+            data_dir: data_dir.to_path_buf(),
             config,
             config_path: data_dir.join("config.json"),
             profile_path: data_dir.join(POTENTIAL_PROFILE_FILENAME),
@@ -6215,6 +7347,7 @@ mod tests {
             selected_scenario: None,
             scroll_to_row_idx: None,
             autoplay_active: false,
+            autoplay_scope: AutoplayScope::GlobalTracker,
             autoplay_current_scenario: None,
             autoplay_runs_on_current: 0,
             autoplay_dry_runs_on_current: 0,
@@ -6247,6 +7380,28 @@ mod tests {
             last_run_feedback: None,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
+            selected_top_meta_lid: None,
+            selected_top_meta: None,
+            selected_top_meta_loading: false,
+            selected_top_meta_error: None,
+            selected_top_meta_auto_tried_lid: None,
+            pending_top_meta_auto_fetch: None,
+            allow_auto_network: false,
+            benchmark_profiles: bundled_starter_benchmarks(),
+            benchmark_definitions: HashMap::new(),
+            benchmark_taxonomy: Arc::new(BenchmarkTaxonomy::default()),
+            benchmarks_ui_state: benchmarks::BenchmarksViewState::default(),
+            evaluated_benchmark: None,
+            benchmark_rank_history_bid: None,
+            benchmark_rank_history_runs: Vec::new(),
+            benchmark_rank_history: BenchmarkRankHistory::default(),
+            benchmark_catalog: None,
+            benchmark_catalog_loading: false,
+            evxl_catalog_loading: false,
+            evxl_catalog_auto_attempted: true,
+            benchmark_sens_prefetch_in_progress: false,
+            benchmark_sync_in_progress: false,
+            benchmark_sync_error: None,
             status_text: String::new(),
             progress_current: 0.0,
             progress_total: 1.0,
@@ -6272,6 +7427,7 @@ mod tests {
             popularity_trend: 0.0,
             new_entries_24h: 0,
             plays: 0,
+            top_meta: None,
         }
     }
 

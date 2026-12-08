@@ -27,6 +27,23 @@ fn default_autoplay_max_dry_runs() -> u32 {
     3
 }
 
+fn default_mouse_dpi() -> u32 {
+    800
+}
+
+fn deserialize_mouse_dpi<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let parsed = match val {
+        Some(Value::Number(n)) => n.as_u64().map(|v| v as u32).unwrap_or(800),
+        Some(Value::String(s)) => s.trim().parse::<u32>().unwrap_or(800),
+        _ => 800,
+    };
+    Ok(parsed.clamp(100, 32_000))
+}
+
 fn deserialize_autoplay_max_dry_runs<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: Deserializer<'de>,
@@ -137,6 +154,21 @@ pub struct AppConfig {
     #[serde(default)]
     pub last_etags: HashMap<String, String>,
 
+    #[serde(default)]
+    pub steam_id: Option<String>,
+
+    #[serde(
+        default = "default_mouse_dpi",
+        deserialize_with = "deserialize_mouse_dpi"
+    )]
+    pub mouse_dpi: u32,
+
+    #[serde(default)]
+    pub active_benchmark: Option<String>,
+
+    #[serde(default)]
+    pub active_benchmark_difficulty: Option<String>,
+
     /// Preserves any unrecognized keys when round-tripping config.json.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -159,6 +191,10 @@ impl Default for AppConfig {
             column_widths: HashMap::new(),
             hidden_scenarios: Vec::new(),
             last_etags: HashMap::new(),
+            steam_id: None,
+            mouse_dpi: default_mouse_dpi(),
+            active_benchmark: None,
+            active_benchmark_difficulty: None,
             extra: BTreeMap::new(),
         }
     }

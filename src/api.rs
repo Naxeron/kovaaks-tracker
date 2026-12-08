@@ -18,14 +18,19 @@ use rusqlite::{OptionalExtension, params};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
+use crate::benchmarks::{
+    BenchmarkDefinition, KovaaksCatalogBenchmark, ProfileBenchmark, ScenarioTopMeta,
+    TopLeaderboardPlayer, compute_sensitivity_distribution, extract_evxl_asset_urls,
+    extract_evxl_benchmarks_from_chunk, parse_benchmark_progress_bytes,
+};
 use crate::constants::{
     API_FETCH_WORKERS, GITHUB_DATA_BASE, MAX_HISTORY_POINTS,
 };
 use crate::db::{CacheDb, FriendScore, UserScore, pack_u32_counts, unpack_u32_counts};
 pub use crate::http::{
-    ApiError, api_request_with_retry, api_request_with_retry_priority, build_http_client,
-    get_accurate_entry_count, is_cancelled, json_value_to_display_string, json_value_to_i64,
-    retry_wait, shared_http_client, shared_pacer,
+    ApiError, CompactTopMeta, api_request_with_retry, api_request_with_retry_priority,
+    build_http_client, get_accurate_entry_count, is_cancelled, json_value_to_display_string,
+    json_value_to_i64, retry_wait, shared_http_client, shared_pacer,
 };
 use crate::scoring::{
     estimate_fetch_count, estimate_matching_count, normalize_scenario_name, parse_iso_dt,
@@ -1324,13 +1329,14 @@ impl<R: Read> Read for CancellableReader<R> {
     }
 }
 
-/// Stream-deserialize one scenario object extracting ONLY the 5 used fields.
+/// Stream-deserialize one scenario object extracting only the used fields (plus optional `topMeta`).
 struct CompactScenarioRow {
     lid: String,
     name: String,
     entries: i64,
     aim_type: Option<String>,
     plays: i64,
+    top_meta_json: Option<String>,
 }
 
 impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
@@ -1359,6 +1365,7 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                 let mut entries: Option<i64> = None;
                 let mut aim_type: Option<String> = None;
                 let mut plays: i64 = 0;
+                let mut top_meta_json: Option<String> = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -1384,6 +1391,13 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                                 aim_type = s.aim_type;
                             }
                         }
+                        "topMeta" => {
+                            if let Ok(Some(tm)) = map.next_value::<Option<CompactTopMeta>>()
+                                && tm.is_useful()
+                            {
+                                top_meta_json = serde_json::to_string(&tm).ok();
+                            }
+                        }
                         _ => {
                             let _: serde::de::IgnoredAny = map.next_value()?;
                         }
@@ -1398,6 +1412,7 @@ impl<'de> serde::Deserialize<'de> for CompactScenarioRow {
                     entries,
                     aim_type,
                     plays,
+                    top_meta_json,
                 })
             }
         }
@@ -1517,7 +1532,8 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
             name TEXT NOT NULL,
             entries INTEGER NOT NULL,
             aim_type TEXT,
-            plays INTEGER NOT NULL DEFAULT 0
+            plays INTEGER NOT NULL DEFAULT 0,
+            top_meta_json TEXT
         );
         DELETE FROM _stream_scenarios;",
     )?;
@@ -1544,8 +1560,8 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
                     let mut stmt = self
                         .tx
                         .prepare(
-                            "INSERT OR REPLACE INTO _stream_scenarios(lid, name, entries, aim_type, plays)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            "INSERT OR REPLACE INTO _stream_scenarios(lid, name, entries, aim_type, plays, top_meta_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                         )
                         .map_err(de::Error::custom)?;
                     let mut count = 0usize;
@@ -1553,8 +1569,15 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
                         if self.cancel.load(Ordering::Relaxed) {
                             return Err(de::Error::custom("__CANCELLED__"));
                         }
-                        stmt.execute(params![row.lid, row.name, row.entries, row.aim_type, row.plays])
-                            .map_err(de::Error::custom)?;
+                        stmt.execute(params![
+                            row.lid,
+                            row.name,
+                            row.entries,
+                            row.aim_type,
+                            row.plays,
+                            row.top_meta_json
+                        ])
+                        .map_err(de::Error::custom)?;
                         count += 1;
                     }
                     Ok(count)
@@ -1604,12 +1627,13 @@ pub fn stream_scenarios_reader_to_db<R: Read>(
          SELECT n.lid, n.name, n.entries, n.aim_type,
                 COALESCE(o.popularity_trend, 0.0) AS popularity_trend,
                 COALESCE(o.new_entries_24h, 0) AS new_entries_24h,
-                CASE WHEN n.plays > 0 THEN n.plays ELSE COALESCE(o.plays, 0) END AS plays
+                CASE WHEN n.plays > 0 THEN n.plays ELSE COALESCE(o.plays, 0) END AS plays,
+                COALESCE(n.top_meta_json, o.top_meta_json) AS top_meta_json
          FROM _stream_scenarios n
          LEFT JOIN scenarios o ON o.lid = n.lid;
          DELETE FROM scenarios;
-         INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays)
-         SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays FROM _merged_s;
+         INSERT INTO scenarios(lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays, top_meta_json)
+         SELECT lid, name, entries, aim_type, popularity_trend, new_entries_24h, plays, top_meta_json FROM _merged_s;
          DROP TABLE _merged_s;
          DELETE FROM _stream_scenarios;",
     )?;
@@ -2023,6 +2047,475 @@ pub fn stream_history_reader_to_db<R: Read>(
 
     db.recompute_popularity_metrics()?;
     Ok(merged_points)
+}
+
+#[derive(serde::Deserialize)]
+struct RawTopGlobalPage {
+    #[serde(default)]
+    total: Option<Value>,
+    #[serde(default)]
+    data: Option<Vec<RawTopGlobalEntry>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawTopGlobalEntry {
+    #[serde(rename = "steamId", default)]
+    steam_id: Option<String>,
+    #[serde(rename = "webappUsername", default)]
+    webapp_username: Option<String>,
+    #[serde(rename = "steamAccountName", default)]
+    steam_account_name: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    rank: Option<Value>,
+    #[serde(default)]
+    score: Option<Value>,
+    #[serde(default)]
+    attributes: Option<RawTopGlobalAttributes>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawTopGlobalAttributes {
+    #[serde(default)]
+    cm360: Option<Value>,
+    #[serde(default)]
+    fov: Option<Value>,
+    #[serde(rename = "avgFps", default)]
+    avg_fps: Option<Value>,
+    #[serde(rename = "accuracyDamage", default)]
+    accuracy_damage: Option<Value>,
+    #[serde(default)]
+    epoch: Option<Value>,
+}
+
+fn json_value_to_f64_opt(val: Option<&Value>) -> Option<f64> {
+    match val? {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+/// Parse a page-0 `/webapp-backend/leaderboard/scores/global` payload into
+/// top-100 sensitivity/FOV/FPS distributions plus top-25 leaderboard player rows.
+pub fn parse_scenario_top_meta_bytes(
+    lid: &str,
+    bytes: &[u8],
+    fetched_at: i64,
+) -> Option<ScenarioTopMeta> {
+    let parsed: RawTopGlobalPage = serde_json::from_slice(bytes).ok()?;
+    let total_entries = json_value_to_i64(parsed.total.as_ref()).unwrap_or(0);
+    let items = parsed.data.unwrap_or_default();
+
+    let mut raw_cm360 = Vec::with_capacity(items.len());
+    let mut raw_fov = Vec::with_capacity(items.len());
+    let mut raw_fps = Vec::with_capacity(items.len());
+    let mut raw_scores = Vec::with_capacity(items.len());
+    let mut top_players = Vec::with_capacity(items.len().min(25));
+
+    for item in items {
+        let rank = json_value_to_i64(item.rank.as_ref()).unwrap_or(0);
+        let score = json_value_to_f64_opt(item.score.as_ref()).unwrap_or(0.0);
+        if score.is_finite() && score > 0.0 {
+            raw_scores.push(score);
+        }
+        let webapp = item.webapp_username.unwrap_or_default().trim().to_string();
+        let steam = item.steam_account_name.unwrap_or_default().trim().to_string();
+        let display_name = if !webapp.is_empty() { webapp } else { steam };
+
+        let (cm360, fov, avg_fps, accuracy, date) = if let Some(attr) = item.attributes {
+            let cm = json_value_to_f64_opt(attr.cm360.as_ref()).filter(|v| *v > 0.0);
+            let f = json_value_to_f64_opt(attr.fov.as_ref()).filter(|v| *v > 0.0);
+            let fps = json_value_to_f64_opt(attr.avg_fps.as_ref()).filter(|v| *v > 0.0);
+            let acc = json_value_to_f64_opt(attr.accuracy_damage.as_ref()).and_then(|v| {
+                if v <= 0.0 {
+                    None
+                } else if v <= 1.0 {
+                    Some(v * 100.0)
+                } else if v <= 100.0 {
+                    Some(v)
+                } else if v <= 100_000.0 {
+                    Some(v / 1000.0)
+                } else {
+                    None
+                }
+            });
+            let epoch_ms = json_value_to_i64(attr.epoch.as_ref());
+            let d = epoch_ms
+                .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .unwrap_or_default();
+            (cm, f, fps, acc, d)
+        } else {
+            (None, None, None, None, String::new())
+        };
+
+        if let Some(c) = cm360 {
+            raw_cm360.push(c);
+        }
+        if let Some(f) = fov {
+            raw_fov.push(f);
+        }
+        if let Some(fps) = avg_fps {
+            raw_fps.push(fps);
+        }
+
+        if top_players.len() < 25 && rank >= 1 && !display_name.is_empty() {
+            top_players.push(TopLeaderboardPlayer {
+                rank,
+                display_name,
+                score,
+                accuracy,
+                cm360,
+                fov,
+                avg_fps,
+                country: item.country.filter(|c| !c.trim().is_empty()),
+                steam_id: item.steam_id.filter(|s| !s.trim().is_empty()),
+                date,
+            });
+        }
+    }
+
+    let sens = compute_sensitivity_distribution(&raw_cm360, &raw_fov, &raw_fps);
+    let score_anchors = if raw_scores.len() >= 10 {
+        raw_scores.sort_by(|a, b| b.total_cmp(a));
+        let last = raw_scores.len() - 1;
+        Some([
+            raw_scores[0],
+            raw_scores[9.min(last)],
+            raw_scores[24.min(last)],
+            raw_scores[49.min(last)],
+            raw_scores[99.min(last)],
+        ])
+    } else {
+        None
+    };
+    Some(ScenarioTopMeta {
+        lid: lid.to_string(),
+        fetched_at,
+        total_entries,
+        sens,
+        top_players,
+        score_anchors,
+    })
+}
+
+/// Fetch top-100 global leaderboard telemetry (`cm/360`, FOV, FPS, top players) for one scenario.
+pub fn kovaaks_fetch_scenario_top_meta(
+    client: &Client,
+    leaderboard_id: &str,
+    cancel: &AtomicBool,
+) -> Result<ScenarioTopMeta, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/global";
+    let query = [
+        ("leaderboardId", leaderboard_id.to_string()),
+        ("page", "0".to_string()),
+        ("max", "100".to_string()),
+    ];
+    let resp = api_request_with_retry_priority(
+        client,
+        reqwest::Method::GET,
+        url,
+        &query,
+        &kovaaks_base_headers(),
+        Duration::from_secs(15),
+        2,
+        cancel,
+        true,
+    )?;
+    let bytes = resp
+        .bytes()
+        .map_err(|e| ApiError::Transport(format!("Failed reading top-100 leaderboard: {e}")))?;
+    let now = chrono::Utc::now().timestamp();
+    parse_scenario_top_meta_bytes(leaderboard_id, &bytes, now)
+        .ok_or_else(|| ApiError::Parse("Could not parse scenario top-100 metadata".to_string()))
+}
+
+/// Resolve a player's 17-digit Steam ID from `/leaderboard/scores/global?usernameSearch=...`
+/// across up to 3 played scenarios (public endpoint, zero auth required).
+pub fn kovaaks_resolve_steam_id(
+    client: &Client,
+    username: &str,
+    sample_lids: &[String],
+    cancel: &AtomicBool,
+) -> Result<Option<String>, ApiError> {
+    let target = username.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    let target_lower = target.to_ascii_lowercase();
+    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/global";
+
+    for lid in sample_lids.iter().take(4) {
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
+        let query = [
+            ("leaderboardId", lid.clone()),
+            ("page", "0".to_string()),
+            ("max", "25".to_string()),
+            ("usernameSearch", target.to_string()),
+        ];
+        let resp = match api_request_with_retry_priority(
+            client,
+            reqwest::Method::GET,
+            url,
+            &query,
+            &kovaaks_base_headers(),
+            Duration::from_secs(12),
+            1,
+            cancel,
+            true,
+        ) {
+            Ok(r) => r,
+            Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+            Err(_) => continue,
+        };
+        let Ok(bytes) = resp.bytes() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<RawTopGlobalPage>(&bytes) else {
+            continue;
+        };
+        for item in parsed.data.unwrap_or_default() {
+            let wu = item.webapp_username.as_deref().unwrap_or("").trim();
+            let sa = item.steam_account_name.as_deref().unwrap_or("").trim();
+            let matched = wu.eq_ignore_ascii_case(&target_lower)
+                || (wu.is_empty() && sa.eq_ignore_ascii_case(&target_lower));
+            if matched
+                && let Some(sid) = item.steam_id.map(|s| s.trim().to_string())
+                && sid.len() >= 10
+                && sid.chars().all(|c| c.is_ascii_digit())
+            {
+                return Ok(Some(sid));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Neutral public Steam ID used when fetching benchmark definitions/thresholds without a user Steam ID.
+const NEUTRAL_BENCHMARK_STEAM_ID: &str = "76561198000000000";
+
+/// Fetch ordered scenario definitions, `rank_maxes`, ranks, and optional player scores for a
+/// `kovaaksBenchmarkId` from KovaaK's public `/webapp-backend/benchmarks/player-progress-rank-benchmark`.
+pub fn kovaaks_fetch_benchmark_definition(
+    client: &Client,
+    benchmark_id: u64,
+    steam_id: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<BenchmarkDefinition, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/benchmarks/player-progress-rank-benchmark";
+    let clean_sid = steam_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    let query_sid = clean_sid.unwrap_or(NEUTRAL_BENCHMARK_STEAM_ID);
+    let query = [
+        ("benchmarkId", benchmark_id.to_string()),
+        ("steamId", query_sid.to_string()),
+        ("page", "0".to_string()),
+        ("max", "100".to_string()),
+    ];
+    let resp = api_request_with_retry_priority(
+        client,
+        reqwest::Method::GET,
+        url,
+        &query,
+        &kovaaks_base_headers(),
+        Duration::from_secs(20),
+        2,
+        cancel,
+        true,
+    )?;
+    let bytes = resp
+        .bytes()
+        .map_err(|e| ApiError::Transport(format!("Failed reading benchmark {benchmark_id}: {e}")))?;
+    let now = chrono::Utc::now().timestamp();
+    parse_benchmark_progress_bytes(benchmark_id, &bytes, now, clean_sid).map_err(ApiError::Parse)
+}
+
+#[derive(serde::Deserialize)]
+struct RawBenchmarkListResponse {
+    #[serde(default)]
+    benchmarks: Vec<KovaaksCatalogBenchmark>,
+}
+
+/// Fetch the public catalog of KovaaK's benchmarks (`/webapp-backend/benchmarks/benchmark-list`).
+pub fn kovaaks_fetch_benchmark_catalog(
+    client: &Client,
+    cancel: &AtomicBool,
+) -> Result<Vec<KovaaksCatalogBenchmark>, ApiError> {
+    let url = "https://kovaaks.com/webapp-backend/benchmarks/benchmark-list";
+    let resp = api_request_with_retry_priority(
+        client,
+        reqwest::Method::GET,
+        url,
+        &[],
+        &kovaaks_base_headers(),
+        Duration::from_secs(25),
+        2,
+        cancel,
+        true,
+    )?;
+    let bytes = resp
+        .bytes()
+        .map_err(|e| ApiError::Transport(format!("Failed reading benchmark catalog: {e}")))?;
+    let parsed: RawBenchmarkListResponse = serde_json::from_slice(&bytes)
+        .map_err(|e| ApiError::Parse(format!("Invalid benchmark catalog JSON: {e}")))?;
+    let mut items: Vec<KovaaksCatalogBenchmark> = parsed
+        .benchmarks
+        .into_iter()
+        .filter(|b| b.id > 0 && !b.name.trim().is_empty())
+        .collect();
+    items.sort_by(|a, b| b.play_count.cmp(&a.play_count).then_with(|| a.name.cmp(&b.name)));
+    Ok(items)
+}
+
+/// Live-load all public KovaaK's `ProfileBenchmark` definitions (~151 visible benchmarks) from
+/// `evxl.app`'s static SvelteKit immutable chunks without calling `api.evxl.app`.
+///
+/// Discovers the content-hashed chunk URL dynamically from `https://evxl.app/benchmark-builder`
+/// (with fallback to `https://evxl.app/`) so it stays resilient across `evxl.app` redeploys.
+pub fn evxl_fetch_benchmark_catalog(
+    client: &Client,
+    cancel: &AtomicBool,
+) -> Result<Vec<ProfileBenchmark>, ApiError> {
+    let evxl_headers = vec![
+        ("Referer", "https://evxl.app/".to_string()),
+        ("Accept", "text/html,application/javascript,*/*;q=0.8".to_string()),
+    ];
+
+    let mut page_html = None;
+    let mut page_url = "https://evxl.app/benchmark-builder";
+    for url in ["https://evxl.app/benchmark-builder", "https://evxl.app/"] {
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
+        match api_request_with_retry_priority(
+            client,
+            reqwest::Method::GET,
+            url,
+            &[],
+            &evxl_headers,
+            Duration::from_secs(20),
+            1,
+            cancel,
+            true,
+        ) {
+            Ok(resp) => {
+                if let Ok(text) = resp.text()
+                    && text.contains("_app/immutable/")
+                {
+                    page_html = Some(text);
+                    page_url = url;
+                    break;
+                }
+            }
+            Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+            Err(err) => {
+                log::debug!("evxl page fetch failed for {url}: {err}");
+            }
+        }
+    }
+
+    let html = page_html.ok_or_else(|| {
+        ApiError::Transport(
+            "Could not load evxl.app page assets (site unreachable or challenge-gated)".to_string(),
+        )
+    })?;
+
+    let initial_assets = extract_evxl_asset_urls(&html, page_url);
+    if initial_assets.is_empty() {
+        return Err(ApiError::Parse(
+            "No SvelteKit chunk links found on evxl.app".to_string(),
+        ));
+    }
+
+    // Separate route `nodes/*.js` from preloaded `chunks/*.js`. Checking the route node first
+    // discovers directly-imported chunks (including the KovaaK's benchmarks bundle) immediately.
+    let mut node_urls: Vec<String> = Vec::new();
+    let mut chunk_queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut seen_chunks: HashSet<String> = HashSet::new();
+
+    for url in initial_assets {
+        if url.contains("/nodes/") {
+            node_urls.push(url);
+        } else if url.contains("/chunks/") && seen_chunks.insert(url.clone()) {
+            chunk_queue.push_back(url);
+        }
+    }
+
+    // Inspect up to 4 route node modules first and prepend their imported chunks.
+    for node_url in node_urls.into_iter().take(4) {
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
+        if let Ok(resp) = api_request_with_retry_priority(
+            client,
+            reqwest::Method::GET,
+            &node_url,
+            &[],
+            &evxl_headers,
+            Duration::from_secs(15),
+            1,
+            cancel,
+            true,
+        ) && let Ok(js) = resp.text()
+        {
+            if let Ok(profiles) = extract_evxl_benchmarks_from_chunk(&js)
+                && profiles.len() >= 5
+            {
+                return Ok(profiles);
+            }
+            for child in extract_evxl_asset_urls(&js, &node_url) {
+                if child.contains("/chunks/") && seen_chunks.insert(child.clone()) {
+                    chunk_queue.push_front(child);
+                }
+            }
+        }
+    }
+
+    // Scan discovered chunks (bounded to 40 fetches) until we hit the KovaaK's benchmark bundle.
+    let mut inspected = 0usize;
+    while let Some(chunk_url) = chunk_queue.pop_front() {
+        if inspected >= 40 {
+            break;
+        }
+        if is_cancelled(cancel) {
+            return Err(ApiError::Cancelled);
+        }
+        inspected += 1;
+        let Ok(resp) = api_request_with_retry_priority(
+            client,
+            reqwest::Method::GET,
+            &chunk_url,
+            &[],
+            &evxl_headers,
+            Duration::from_secs(20),
+            1,
+            cancel,
+            true,
+        ) else {
+            continue;
+        };
+        let Ok(js) = resp.text() else {
+            continue;
+        };
+        if let Ok(profiles) = extract_evxl_benchmarks_from_chunk(&js)
+            && profiles.len() >= 5
+        {
+            log::info!(
+                "Loaded {} KovaaK's benchmarks live from evxl.app ({chunk_url})",
+                profiles.len()
+            );
+            return Ok(profiles);
+        }
+    }
+
+    Err(ApiError::Parse(
+        "Could not locate KovaaK's benchmark definitions in evxl.app chunks".to_string(),
+    ))
 }
 
 #[cfg(test)]

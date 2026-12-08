@@ -9,7 +9,15 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration as ChronoDuration, Local};
 
-use super::{ActiveTab, KovaaksApp, LoginModalState, SettingsModalState, analytics, theme, twin};
+use super::{
+    ActiveTab, AutoplayScope, KovaaksApp, LoginModalState, SettingsModalState, analytics,
+    benchmarks, theme, twin,
+};
+use crate::benchmarks::{
+    BenchmarkApiCategory, BenchmarkDefinition, BenchmarkRankHistory, BenchmarkRankMeta,
+    BenchmarkScenarioDef, BenchmarkTaxonomy, ScenarioTopMeta, bundled_starter_benchmarks,
+    compute_sensitivity_distribution, load_all_benchmark_profiles,
+};
 use crate::config::{AppConfig, load_config};
 use crate::constants::ALL_COLUMNS;
 use crate::credentials::CredentialStorage;
@@ -24,7 +32,7 @@ use crate::potential::{
     load_potential_profile, load_potential_rules,
 };
 use crate::scoring::format_with_commas;
-use crate::stats::LocalScenarioStats;
+use crate::stats::{LocalScenarioStats, RunHistoryRow};
 use crate::table::{FilterState, GlobalStats, NextRankBreakdown};
 use crate::twin::{
     GlobalHuntMode, GlobalTwinReport, GlobalTwinRow, HeadToHeadRow, SubtagComparison,
@@ -48,6 +56,7 @@ pub struct HeadlessViewOptions {
     pub modal: Option<HeadlessModal>,
     pub twin_source: twin::TwinSourceTab,
     pub twin_archetype: twin::FriendArchetype,
+    pub benchmark_sub_tab: benchmarks::BenchmarkSubTab,
     pub search_query: Option<String>,
     pub selected_scenario: Option<String>,
     pub autoplay_active: bool,
@@ -62,6 +71,7 @@ impl Default for HeadlessViewOptions {
             modal: None,
             twin_source: twin::TwinSourceTab::Friends,
             twin_archetype: twin::FriendArchetype::Exact,
+            benchmark_sub_tab: benchmarks::BenchmarkSubTab::Sheet,
             search_query: None,
             selected_scenario: None,
             autoplay_active: false,
@@ -151,6 +161,18 @@ impl KovaaksApp {
         };
         app.global_twin_report = Some(demo_global_twins);
         app.twin_ui_state.selected_global = Some("viscose_aim".to_string());
+
+        // Populate a realistic Voltaic S5 Advanced benchmark definition + historical progression
+        // so headless snapshots of Benchmarks (Sheet, Potential, History, Radar) and Inspector
+        // membership badges render full realistic data with zero network calls.
+        let demo_bench_def = build_demo_vt_s5_advanced_def();
+        app.benchmark_definitions.insert(460, demo_bench_def);
+        app.benchmarks_ui_state.selected_benchmark_idx = 0; // Voltaic S5
+        app.benchmarks_ui_state.selected_difficulty_idx = 2; // Advanced
+        app.benchmarks_ui_state.compare_friend = Some("RiddBTW".to_string());
+        app.benchmark_rank_history_bid = Some(460);
+        app.benchmark_rank_history_runs = build_demo_benchmark_runs();
+
         app.status_text = format!("Loaded cache - {} scenarios (demo fixture)", app.scenarios.len());
         app.progress_current = 1.0;
         app.progress_total = 1.0;
@@ -177,7 +199,7 @@ impl KovaaksApp {
             let lid = row.lid.clone();
             let base = (row.entries.max(500) as u32).saturating_sub(240);
             app.selected_scenario = Some(name);
-            app.selected_history_lid = Some(lid);
+            app.selected_history_lid = Some(lid.clone());
             app.selected_history_points = vec![
                 ("2026-12-02T00:00:00Z".to_string(), base),
                 ("2026-12-03T00:00:00Z".to_string(), base + 34),
@@ -187,6 +209,22 @@ impl KovaaksApp {
                 ("2026-12-07T00:00:00Z".to_string(), base + 205),
                 ("2026-12-08T00:00:00Z".to_string(), base + 240),
             ];
+            app.selected_top_meta_lid = Some(lid.clone());
+            app.selected_top_meta = Some(ScenarioTopMeta {
+                lid,
+                fetched_at: now_unix,
+                total_entries: row.entries,
+                sens: compute_sensitivity_distribution(
+                    &[
+                        22.0, 25.5, 28.0, 30.2, 31.5, 33.0, 34.5, 36.0, 37.5, 39.0, 41.0, 44.0,
+                        48.5, 52.0, 56.0, 62.0,
+                    ],
+                    &[103.0, 103.0, 106.0, 110.0],
+                    &[360.0, 480.0, 540.0, 620.0],
+                ),
+                top_players: Vec::new(),
+                score_anchors: Some([168.0, 159.0, 154.0, 149.0, 144.0]),
+            });
         }
 
         app
@@ -268,6 +306,24 @@ impl KovaaksApp {
         app.progress_total = 1.0;
         app.progress_indeterminate = false;
         app.log_cached_rev = log_revision();
+        app.benchmark_profiles = load_all_benchmark_profiles(source_data_dir);
+        app.benchmark_definitions = ro_db
+            .load_all_benchmark_definitions_readonly()
+            .unwrap_or_default();
+        app.restore_saved_benchmark_selection();
+        if let Some((_, _, bid)) = app.active_benchmark_profile_and_diff()
+            && let Some(def) = app.benchmark_definitions.get(&bid)
+        {
+            let names: Vec<String> = def
+                .categories
+                .iter()
+                .flat_map(|c| c.scenarios.iter().map(|s| s.name.clone()))
+                .collect();
+            app.benchmark_rank_history_bid = Some(bid);
+            app.benchmark_rank_history_runs = ro_db
+                .load_run_history_for_scenarios_readonly(&names)
+                .unwrap_or_default();
+        }
 
         app.rebuild_rows();
         app.ensure_friend_twin_report();
@@ -283,6 +339,11 @@ impl KovaaksApp {
             app.selected_history_points = ro_db
                 .load_scenario_history_readonly(&lid)
                 .unwrap_or_default();
+            app.selected_top_meta_lid = Some(lid.clone());
+            app.selected_top_meta = ro_db
+                .load_scenario_top_meta_readonly(&lid)
+                .ok()
+                .flatten();
         }
 
         Ok(app)
@@ -295,6 +356,7 @@ impl KovaaksApp {
         self.log_open = opts.log_open;
         self.twin_ui_state.source = opts.twin_source;
         self.twin_ui_state.friend_archetype = opts.twin_archetype;
+        self.benchmarks_ui_state.sub_tab = opts.benchmark_sub_tab;
         self.autoplay_active = opts.autoplay_active;
         if opts.autoplay_active && self.autoplay_current_scenario.is_none() {
             self.autoplay_current_scenario = self.selected_scenario.clone();
@@ -346,6 +408,9 @@ impl KovaaksApp {
         if matches!(self.active_tab, ActiveTab::AimerTwin) {
             self.ensure_friend_twin_report();
         }
+        if matches!(self.active_tab, ActiveTab::Benchmarks) {
+            self.recompute_active_benchmark();
+        }
     }
 
     fn new_headless_shell(
@@ -374,6 +439,7 @@ impl KovaaksApp {
 
         Self {
             db,
+            data_dir: scratch_dir.to_path_buf(),
             config,
             config_path: scratch_dir.join("config.json"),
             profile_path: scratch_dir.join(POTENTIAL_PROFILE_FILENAME),
@@ -413,6 +479,7 @@ impl KovaaksApp {
             selected_scenario: None,
             scroll_to_row_idx: None,
             autoplay_active: false,
+            autoplay_scope: AutoplayScope::GlobalTracker,
             autoplay_current_scenario: None,
             autoplay_runs_on_current: 0,
             autoplay_dry_runs_on_current: 0,
@@ -448,6 +515,28 @@ impl KovaaksApp {
             )),
             selected_history_lid: None,
             selected_history_points: Vec::new(),
+            selected_top_meta_lid: None,
+            selected_top_meta: None,
+            selected_top_meta_loading: false,
+            selected_top_meta_error: None,
+            selected_top_meta_auto_tried_lid: None,
+            pending_top_meta_auto_fetch: None,
+            allow_auto_network: false,
+            benchmark_profiles: bundled_starter_benchmarks(),
+            benchmark_definitions: HashMap::new(),
+            benchmark_taxonomy: Arc::new(BenchmarkTaxonomy::default()),
+            benchmarks_ui_state: benchmarks::BenchmarksViewState::default(),
+            evaluated_benchmark: None,
+            benchmark_rank_history_bid: None,
+            benchmark_rank_history_runs: Vec::new(),
+            benchmark_rank_history: BenchmarkRankHistory::default(),
+            benchmark_catalog: None,
+            benchmark_catalog_loading: false,
+            evxl_catalog_loading: false,
+            evxl_catalog_auto_attempted: true,
+            benchmark_sens_prefetch_in_progress: false,
+            benchmark_sync_in_progress: false,
+            benchmark_sync_error: None,
             status_text: String::new(),
             progress_current: 0.0,
             progress_total: 1.0,
@@ -509,6 +598,7 @@ fn build_demo_scenarios() -> Vec<ScenarioRecord> {
             popularity_trend: trend,
             new_entries_24h: new_24h,
             plays,
+            top_meta: None,
         })
         .collect()
 }
@@ -607,6 +697,7 @@ fn build_demo_local_stats(now_dt: chrono::NaiveDateTime) -> HashMap<String, Loca
                 recent_median_score: Some(best * 0.96),
                 clean_recent_scores: vec![best * 0.93, best * 0.95, best * 0.97, best],
                 aborted_count: 1,
+                recent_cm360: Some(42.0),
             },
         );
     }
@@ -808,6 +899,125 @@ fn build_demo_global_twin_report() -> GlobalTwinReport {
             },
         ],
     }
+}
+
+fn build_demo_vt_s5_advanced_def() -> BenchmarkDefinition {
+    let ranks = vec![
+        BenchmarkRankMeta {
+            name: "Grandmaster".to_string(),
+            color: "#FFD700".to_string(),
+        },
+        BenchmarkRankMeta {
+            name: "Nova".to_string(),
+            color: "#7900FF".to_string(),
+        },
+        BenchmarkRankMeta {
+            name: "Astra".to_string(),
+            color: "#FF2262".to_string(),
+        },
+        BenchmarkRankMeta {
+            name: "Celestial".to_string(),
+            color: "#24DDD8".to_string(),
+        },
+    ];
+
+    let mk = |name: &str, lid: &str, maxes: &[f64], score: f64| BenchmarkScenarioDef {
+        name: name.to_string(),
+        leaderboard_id: lid.to_string(),
+        rank_maxes: maxes.to_vec(),
+        api_score: Some(score),
+        api_leaderboard_rank: Some(240),
+    };
+
+    BenchmarkDefinition {
+        benchmark_id: 460,
+        ranks,
+        categories: vec![
+            BenchmarkApiCategory {
+                name: "Clicking".to_string(),
+                scenarios: vec![
+                    mk("VT Pasu Advanced S5", "98023", &[910.0, 1020.0, 1110.0, 1240.0], 1068.0),
+                    mk("VT Popcorn Advanced S5", "98024", &[360.0, 410.0, 460.0, 520.0], 392.0),
+                    mk("1w4ts reload", "101", &[102.0, 112.0, 122.0, 134.0], 114.0),
+                    mk("ww3t Voltaic", "102", &[118.0, 130.0, 142.0, 155.0], 132.0),
+                    mk("VT Floating Heads Advanced S5", "98027", &[950.0, 1050.0, 1150.0, 1250.0], 1035.0),
+                    mk("VT Frogtagon Advanced S5", "98028", &[920.0, 1010.0, 1100.0, 1210.0], 965.0),
+                ],
+            },
+            BenchmarkApiCategory {
+                name: "Tracking".to_string(),
+                scenarios: vec![
+                    mk("Smoothbot Voltaic", "109", &[3100.0, 3400.0, 3700.0, 4050.0], 3410.2),
+                    mk("VT Controlsphere Advanced S5", "98030", &[2800.0, 3100.0, 3400.0, 3700.0], 3040.0),
+                    mk("VT Ground Advanced S5", "98031", &[2750.0, 3050.0, 3350.0, 3650.0], 2980.0),
+                    mk("Air Angelic 4 Voltaic", "110", &[820.0, 895.0, 970.0, 1060.0], 884.5),
+                    mk("VT Snake Track Advanced S5", "98033", &[2850.0, 3150.0, 3450.0, 3750.0], 3190.0),
+                    mk("VT Aether Advanced S5", "98034", &[2800.0, 3100.0, 3400.0, 3700.0], 2920.0),
+                ],
+            },
+            BenchmarkApiCategory {
+                name: "Switching".to_string(),
+                scenarios: vec![
+                    mk("VT patTS Advanced S5", "98035", &[1000.0, 1100.0, 1200.0, 1300.0], 1135.0),
+                    mk("VT dotTS Advanced S5", "98036", &[980.0, 1080.0, 1180.0, 1280.0], 1045.0),
+                    mk("VT EddieTS Advanced S5", "98037", &[1000.0, 1100.0, 1200.0, 1300.0], 1112.0),
+                    mk("VT DriftTS Advanced S5", "98038", &[990.0, 1090.0, 1190.0, 1290.0], 1020.0),
+                    mk("VT FloatTS Advanced S5", "98039", &[1000.0, 1100.0, 1200.0, 1300.0], 1152.0),
+                    mk("VT ControlTS Advanced S5", "98040", &[980.0, 1080.0, 1180.0, 1280.0], 1015.0),
+                ],
+            },
+        ],
+        fetched_at: 1_796_000_000,
+        fetched_for_steam_id: Some("76561198000000001".to_string()),
+    }
+}
+
+fn build_demo_benchmark_runs() -> Vec<RunHistoryRow> {
+    let events: &[(&str, &str, f64, f64)] = &[
+        ("2026-11-12T18:05:00", "VT Pasu Advanced S5", 925.0, 42.0),
+        ("2026-11-12T18:12:00", "1w4ts reload", 104.0, 42.0),
+        ("2026-11-12T18:18:00", "VT Floating Heads Advanced S5", 960.0, 42.0),
+        ("2026-11-13T19:01:00", "Smoothbot Voltaic", 3150.0, 38.0),
+        ("2026-11-13T19:08:00", "Air Angelic 4 Voltaic", 832.0, 35.0),
+        ("2026-11-14T20:10:00", "VT Snake Track Advanced S5", 2900.0, 38.0),
+        ("2026-11-15T17:45:00", "VT patTS Advanced S5", 1025.0, 40.0),
+        ("2026-11-15T17:55:00", "VT EddieTS Advanced S5", 1015.0, 40.0),
+        ("2026-11-16T21:15:00", "VT FloatTS Advanced S5", 1030.0, 40.0),
+        ("2026-11-20T18:30:00", "VT Pasu Advanced S5", 1032.0, 42.0),
+        ("2026-11-22T19:40:00", "1w4ts reload", 114.0, 45.0),
+        ("2026-11-25T20:15:00", "Smoothbot Voltaic", 3410.2, 38.0),
+        ("2026-11-28T19:05:00", "VT Snake Track Advanced S5", 3190.0, 38.0),
+        ("2026-12-01T21:20:00", "VT patTS Advanced S5", 1135.0, 40.0),
+        ("2026-12-03T18:50:00", "VT EddieTS Advanced S5", 1112.0, 40.0),
+        ("2026-12-05T20:10:00", "VT FloatTS Advanced S5", 1152.0, 40.0),
+        ("2026-12-07T19:30:00", "VT Pasu Advanced S5", 1068.0, 42.0),
+        ("2026-12-08T18:10:00", "Air Angelic 4 Voltaic", 884.5, 35.0),
+    ];
+
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, &(ts, name, score, cm))| RunHistoryRow {
+            filename: format!("{name} - Challenge - demo_{i:02} Stats.csv"),
+            scenario_name: name.to_string(),
+            played_at: ts.to_string(),
+            score,
+            duration_secs: Some(60.0),
+            time_remaining_secs: Some(0.0),
+            kills: Some(50),
+            shots: Some(100),
+            hits: Some(82),
+            accuracy: Some(0.82),
+            pause_count: Some(0),
+            pause_duration_secs: Some(0.0),
+            is_pb: true,
+            is_aborted: false,
+            horiz_sens: Some(1.0),
+            sens_scale: Some("cm/360".to_string()),
+            fov: Some(103.0),
+            cm360: Some(cm),
+        })
+        .collect()
 }
 
 #[cfg(test)]
