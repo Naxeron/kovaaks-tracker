@@ -19,12 +19,13 @@ use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, 
 use egui_extras::{Column, TableBuilder};
 
 use crate::benchmarks::{
-    BenchmarkDefinition, BenchmarkRankHistory, BenchmarkTaxonomy, EvaluatedBenchmark,
-    KovaaksCatalogBenchmark, ProfileBenchmark, STEAM_PLAYLIST_URI_PREFIX, ScenarioTopMeta,
-    SensitivityDistribution, build_benchmark_taxonomy, bundled_starter_benchmarks,
-    compute_benchmark_rank_history, delete_user_benchmark_profile, evaluate_benchmark,
-    evxl_benchmark_url, evxl_scenarios_url, format_scores_for_clipboard,
-    load_all_benchmark_profiles, parse_profile_benchmarks_json, save_user_benchmark_profile,
+    BenchmarkDefinition, BenchmarkOpportunityReport, BenchmarkRankHistory, BenchmarkSortMode,
+    BenchmarkTaxonomy, EvaluatedBenchmark, KovaaksCatalogBenchmark, ProfileBenchmark,
+    STEAM_PLAYLIST_URI_PREFIX, ScenarioTopMeta, SensitivityDistribution, build_benchmark_taxonomy,
+    bundled_starter_benchmarks, compute_benchmark_opportunities, compute_benchmark_rank_history,
+    delete_user_benchmark_profile, evaluate_benchmark, evxl_benchmark_url, evxl_scenarios_url,
+    format_scores_for_clipboard, load_all_benchmark_profiles, parse_profile_benchmarks_json,
+    save_user_benchmark_profile,
 };
 use crate::config::{AppConfig, AutoplayMode, load_config, save_config};
 use crate::constants::{ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX};
@@ -419,11 +420,13 @@ pub struct KovaaksApp {
     benchmark_taxonomy: Arc<BenchmarkTaxonomy>,
     benchmarks_ui_state: benchmarks::BenchmarksViewState,
     evaluated_benchmark: Option<EvaluatedBenchmark>,
+    benchmark_opportunities: BenchmarkOpportunityReport,
     benchmark_rank_history_bid: Option<u64>,
     benchmark_rank_history_runs: Vec<RunHistoryRow>,
     benchmark_rank_history: BenchmarkRankHistory,
     benchmark_catalog: Option<Vec<KovaaksCatalogBenchmark>>,
     benchmark_catalog_loading: bool,
+    benchmark_catalog_auto_attempted: bool,
     evxl_catalog_loading: bool,
     evxl_catalog_auto_attempted: bool,
     benchmark_sens_prefetch_in_progress: bool,
@@ -801,11 +804,13 @@ impl KovaaksApp {
             benchmark_taxonomy: Arc::new(BenchmarkTaxonomy::default()),
             benchmarks_ui_state: benchmarks::BenchmarksViewState::default(),
             evaluated_benchmark: None,
+            benchmark_opportunities: BenchmarkOpportunityReport::default(),
             benchmark_rank_history_bid: None,
             benchmark_rank_history_runs: Vec::new(),
             benchmark_rank_history: BenchmarkRankHistory::default(),
             benchmark_catalog: None,
             benchmark_catalog_loading: false,
+            benchmark_catalog_auto_attempted: false,
             evxl_catalog_loading: false,
             evxl_catalog_auto_attempted: false,
             benchmark_sens_prefetch_in_progress: false,
@@ -1084,6 +1089,7 @@ impl KovaaksApp {
         self.global_stats = stats;
         self.friend_twin_dirty = true;
         self.recompute_active_benchmark();
+        self.recompute_benchmark_opportunities();
         self.reapply_filter_and_sort();
         self.refresh_next_rank_breakdown();
     }
@@ -1187,6 +1193,47 @@ impl KovaaksApp {
         played.into_iter().take(4).map(|(l, _)| l.to_string()).collect()
     }
 
+    fn recompute_benchmark_opportunities(&mut self) {
+        let global_breakdowns: HashMap<String, PotentialBreakdown> = self
+            .all_rows
+            .iter()
+            .map(|r| (r.lid.clone(), r.potential_breakdown.clone()))
+            .collect();
+        self.benchmark_opportunities = compute_benchmark_opportunities(
+            &self.benchmark_profiles,
+            &self.benchmark_definitions,
+            self.benchmark_catalog.as_deref(),
+            &self.scenarios,
+            &self.scores,
+            &self.local_stats,
+            &global_breakdowns,
+        );
+    }
+
+    fn sync_specific_benchmark_ids(&mut self, bids: Vec<u64>) {
+        let mut unique: Vec<u64> = Vec::new();
+        for bid in bids {
+            if bid > 0 && !unique.contains(&bid) {
+                unique.push(bid);
+            }
+        }
+        if unique.is_empty() {
+            return;
+        }
+        self.benchmark_sync_in_progress = true;
+        self.benchmark_sync_error = None;
+        let sample_lids = self.sample_played_lids_for_steam_lookup();
+        spawn_sync_benchmark_difficulties(
+            self.db.clone(),
+            unique,
+            self.config.username.clone(),
+            self.config.steam_id.clone(),
+            sample_lids,
+            Arc::clone(&self.shutdown),
+            self.notifier.clone(),
+        );
+    }
+
     fn sync_benchmark_difficulties(&mut self, all_difficulties: bool) {
         let Some((prof, _didx, bid)) = self.active_benchmark_profile_and_diff() else {
             return;
@@ -1199,17 +1246,92 @@ impl KovaaksApp {
         } else {
             vec![bid]
         };
-        self.benchmark_sync_in_progress = true;
-        self.benchmark_sync_error = None;
-        let sample_lids = self.sample_played_lids_for_steam_lookup();
-        spawn_sync_benchmark_difficulties(
-            self.db.clone(),
-            bids,
-            self.config.username.clone(),
-            self.config.steam_id.clone(),
-            sample_lids,
-            Arc::clone(&self.shutdown),
-            self.notifier.clone(),
+        self.sync_specific_benchmark_ids(bids);
+    }
+
+    fn select_benchmark_diff(
+        &mut self,
+        pidx: usize,
+        didx: usize,
+        target_sub_tab: Option<benchmarks::BenchmarkSubTab>,
+    ) {
+        let Some(prof) = self.benchmark_profiles.get(pidx) else {
+            return;
+        };
+        if prof.difficulties.is_empty() {
+            return;
+        }
+        let clamped_didx = didx.min(prof.difficulties.len().saturating_sub(1));
+        let bid = prof.difficulties[clamped_didx].kovaaks_benchmark_id;
+        self.benchmarks_ui_state.selected_benchmark_idx = pidx;
+        self.benchmarks_ui_state.selected_difficulty_idx = clamped_didx;
+        self.benchmarks_ui_state.what_if_overrides.clear();
+        self.benchmarks_ui_state.editing_scenario = None;
+        if let Some(tab) = target_sub_tab {
+            self.benchmarks_ui_state.sub_tab = tab;
+        }
+        self.persist_active_benchmark_selection();
+        self.recompute_active_benchmark();
+        self.request_active_benchmark_rank_history();
+        if !self.benchmark_definitions.contains_key(&bid)
+            && !self.benchmark_sync_in_progress
+            && self.allow_auto_network
+        {
+            self.sync_specific_benchmark_ids(vec![bid]);
+        }
+    }
+
+    fn jump_to_next_easy_win(&mut self) {
+        let ordered = self
+            .benchmark_opportunities
+            .ordered_difficulty_indices(BenchmarkSortMode::EasyWins);
+        if ordered.is_empty() {
+            self.status_text = "No benchmarks available to evaluate for Easy Wins.".to_string();
+            return;
+        }
+        let mut candidates: Vec<usize> = ordered
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let d = &self.benchmark_opportunities.difficulties[i];
+                d.easy_win_score > 0 || d.total_global_potential > 0
+            })
+            .take(5)
+            .collect();
+        if candidates.is_empty() {
+            candidates = ordered.into_iter().take(5).collect();
+        }
+        let cur = (
+            self.benchmarks_ui_state.selected_benchmark_idx,
+            self.benchmarks_ui_state.selected_difficulty_idx,
+        );
+        let next_pos = candidates
+            .iter()
+            .position(|&i| {
+                let d = &self.benchmark_opportunities.difficulties[i];
+                (d.profile_idx, d.difficulty_idx) == cur
+            })
+            .map(|p| (p + 1) % candidates.len())
+            .unwrap_or(0);
+        let opp = self.benchmark_opportunities.difficulties[candidates[next_pos]].clone();
+        let target_tab = if self.benchmarks_ui_state.sub_tab == benchmarks::BenchmarkSubTab::EasyWins
+        {
+            Some(benchmarks::BenchmarkSubTab::Potential)
+        } else {
+            None
+        };
+        self.select_benchmark_diff(opp.profile_idx, opp.difficulty_idx, target_tab);
+        let sync_note = if opp.is_synced {
+            String::new()
+        } else {
+            " (syncing thresholds...)".to_string()
+        };
+        self.status_text = format!(
+            "Easy Win #{}: {} {} — {}{sync_note}",
+            next_pos + 1,
+            opp.benchmark_name,
+            opp.difficulty_name,
+            opp.summary_badge
         );
     }
 
@@ -2500,9 +2622,13 @@ impl KovaaksApp {
                 WorkerEvent::BenchmarksCacheLoaded {
                     profiles,
                     definitions,
+                    catalog,
                 } => {
                     self.benchmark_profiles = profiles;
                     self.benchmark_definitions = definitions;
+                    if catalog.is_some() {
+                        self.benchmark_catalog = catalog;
+                    }
                     self.restore_saved_benchmark_selection();
                     needs_rebuild = true;
                     self.request_active_benchmark_rank_history();
@@ -2540,6 +2666,7 @@ impl KovaaksApp {
                                 list.len()
                             );
                             self.benchmark_catalog = Some(list);
+                            self.recompute_benchmark_opportunities();
                         }
                         Err(err) => {
                             self.status_text = format!("Benchmark catalog fetch failed: {err}");
@@ -6922,6 +7049,19 @@ impl KovaaksApp {
                                         self.notifier.clone(),
                                     );
                                 }
+                                if self.allow_auto_network
+                                    && !self.benchmark_catalog_auto_attempted
+                                    && self.benchmark_catalog.is_none()
+                                    && !self.benchmark_catalog_loading
+                                {
+                                    self.benchmark_catalog_auto_attempted = true;
+                                    self.benchmark_catalog_loading = true;
+                                    spawn_fetch_benchmark_catalog(
+                                        self.data_dir.clone(),
+                                        Arc::clone(&self.shutdown),
+                                        self.notifier.clone(),
+                                    );
+                                }
                                 let friends_list = self.available_benchmark_friends();
                                 let prev_what_if = self.benchmarks_ui_state.what_if_overrides.clone();
                                 let prev_friend = self.benchmarks_ui_state.compare_friend.clone();
@@ -6938,6 +7078,7 @@ impl KovaaksApp {
                                     ui,
                                     &self.benchmark_profiles,
                                     self.evaluated_benchmark.as_ref(),
+                                    &self.benchmark_opportunities,
                                     &self.benchmark_rank_history,
                                     &friends_list,
                                     self.benchmark_catalog.as_deref(),
@@ -6964,7 +7105,13 @@ impl KovaaksApp {
                                     &prev_hist_filter.3,
                                 );
 
-                                if actions.selection_changed {
+                                if actions.jump_easy_win {
+                                    self.jump_to_next_easy_win();
+                                } else if let Some((pidx, didx, target_tab)) =
+                                    actions.select_benchmark_diff
+                                {
+                                    self.select_benchmark_diff(pidx, didx, target_tab);
+                                } else if actions.selection_changed {
                                     self.persist_active_benchmark_selection();
                                     self.recompute_active_benchmark();
                                     self.request_active_benchmark_rank_history();
@@ -6976,6 +7123,16 @@ impl KovaaksApp {
                                     self.recompute_benchmark_rank_history();
                                 }
 
+                                if !actions.sync_benchmark_ids.is_empty()
+                                    && !self.benchmark_sync_in_progress
+                                {
+                                    let count = actions.sync_benchmark_ids.len();
+                                    self.sync_specific_benchmark_ids(actions.sync_benchmark_ids);
+                                    self.status_text = format!(
+                                        "Syncing {count} benchmark{} from KovaaK's API...",
+                                        if count == 1 { "" } else { "s" }
+                                    );
+                                }
                                 if actions.sync_active_difficulty {
                                     self.sync_benchmark_difficulties(false);
                                 }
@@ -7045,6 +7202,7 @@ impl KovaaksApp {
                                             } else {
                                                 self.benchmark_profiles =
                                                     load_all_benchmark_profiles(&self.data_dir);
+                                                self.recompute_benchmark_opportunities();
                                                 self.benchmarks_ui_state.import_error = None;
                                                 self.benchmarks_ui_state.import_json_buf.clear();
                                                 self.benchmarks_ui_state.import_open = false;
@@ -7063,8 +7221,10 @@ impl KovaaksApp {
                                     }
                                 }
                                 if actions.fetch_catalog && !self.benchmark_catalog_loading {
+                                    self.benchmark_catalog_auto_attempted = true;
                                     self.benchmark_catalog_loading = true;
                                     spawn_fetch_benchmark_catalog(
+                                        self.data_dir.clone(),
                                         Arc::clone(&self.shutdown),
                                         self.notifier.clone(),
                                     );
@@ -7131,6 +7291,7 @@ impl KovaaksApp {
                                         Ok(_) => {
                                             self.benchmark_profiles =
                                                 load_all_benchmark_profiles(&self.data_dir);
+                                            self.recompute_benchmark_opportunities();
                                             self.benchmarks_ui_state.import_open = false;
                                             self.jump_to_benchmark(&name, "");
                                             self.sync_benchmark_difficulties(false);
@@ -7151,6 +7312,7 @@ impl KovaaksApp {
                                         Ok(_) => {
                                             self.benchmark_profiles =
                                                 load_all_benchmark_profiles(&self.data_dir);
+                                            self.recompute_benchmark_opportunities();
                                             self.benchmarks_ui_state.import_open = false;
                                             self.jump_to_benchmark(&name, "");
                                             self.sync_benchmark_difficulties(false);
@@ -7171,6 +7333,7 @@ impl KovaaksApp {
                                         self.benchmarks_ui_state.selected_benchmark_idx = 0;
                                         self.benchmarks_ui_state.selected_difficulty_idx = 0;
                                         self.recompute_active_benchmark();
+                                        self.recompute_benchmark_opportunities();
                                         self.status_text =
                                             format!("Removed custom benchmark '{del_name}'");
                                     }
@@ -7392,11 +7555,13 @@ mod tests {
             benchmark_taxonomy: Arc::new(BenchmarkTaxonomy::default()),
             benchmarks_ui_state: benchmarks::BenchmarksViewState::default(),
             evaluated_benchmark: None,
+            benchmark_opportunities: BenchmarkOpportunityReport::default(),
             benchmark_rank_history_bid: None,
             benchmark_rank_history_runs: Vec::new(),
             benchmark_rank_history: BenchmarkRankHistory::default(),
             benchmark_catalog: None,
             benchmark_catalog_loading: false,
+            benchmark_catalog_auto_attempted: true,
             evxl_catalog_loading: false,
             evxl_catalog_auto_attempted: true,
             benchmark_sens_prefetch_in_progress: false,

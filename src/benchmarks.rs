@@ -23,6 +23,7 @@ use crate::stats::{LocalScenarioStats, RunHistoryRow};
 
 pub const BENCHMARKS_DIR_NAME: &str = "benchmarks";
 pub const EVXL_CATALOG_FILENAME: &str = "_evxl_catalog.json";
+pub const KOVAAKS_CATALOG_FILENAME: &str = "_kovaaks_catalog.json";
 pub const STEAM_PLAYLIST_URI_PREFIX: &str = "steam://run/824270/?action=jump-to-playlist;sharecode=";
 
 // ---------------------------------------------------------------------------
@@ -1747,15 +1748,24 @@ pub fn evaluate_benchmark(
 
             // Reuse existing PotentialBreakdown practice & duration multipliers!
             let (practice_mult, dur_secs, dur_factor) = if let Some(bd) = global_bd {
-                let pm = (bd.plateau_factor
+                let raw_pm = bd.plateau_factor
                     * bd.readiness_factor
                     * bd.trend_factor
                     * bd.pb_age_factor
                     * bd.effort_factor
-                    * bd.abort_factor)
-                    .clamp(0.20, 2.20);
+                    * bd.abort_factor;
+                let pm = if raw_pm > 0.0 {
+                    raw_pm.clamp(0.20, 2.20)
+                } else {
+                    1.0
+                };
                 let ds = bd.duration_secs.unwrap_or(60.0);
-                (pm, ds, bd.duration_factor)
+                let df = if bd.duration_factor > 0.0 {
+                    bd.duration_factor
+                } else {
+                    1.0
+                };
+                (pm, ds, df)
             } else {
                 let ds = lstat.and_then(|ls| ls.median_duration_secs).unwrap_or(60.0);
                 let df = ((60.0 + 15.0) / (ds.max(10.0) + 15.0)).clamp(0.35, 2.2);
@@ -2868,6 +2878,488 @@ pub fn extract_evxl_benchmarks_from_chunk(js: &str) -> Result<Vec<ProfileBenchma
     Err("Could not locate valid ProfileBenchmark JSON array in evxl.app chunk".to_string())
 }
 
+/// Ordering mode for the benchmark list picker and Easy Wins explorer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BenchmarkSortMode {
+    #[default]
+    EasyWins,
+    TotalPotential,
+    DefaultOrder,
+}
+
+/// Opportunity summary for one `(benchmark, difficulty)` pair across all loaded profiles.
+#[derive(Debug, Clone)]
+pub struct BenchmarkDifficultyOpportunity {
+    pub profile_idx: usize,
+    pub difficulty_idx: usize,
+    pub benchmark_id: u64,
+    pub benchmark_name: String,
+    pub abbreviation: String,
+    pub difficulty_name: String,
+    pub accent_color: String,
+    pub is_synced: bool,
+    pub catalog_estimated: bool,
+    pub scenario_count: usize,
+    pub unplayed_count: usize,
+    pub total_global_potential: i64,
+    pub avg_global_potential: i64,
+    pub total_bench_potential: i64,
+    pub easy_win_score: i64,
+    pub overall_rank_name: String,
+    pub overall_rank_color: String,
+    pub next_overall_rank_name: Option<String>,
+    pub overall_progress_to_next: f64,
+    pub unblocks_overall_rank: bool,
+    pub unblocks_complete: bool,
+    pub best_push_scenario: Option<String>,
+    pub best_push_reason: String,
+    pub best_hit_prob: f64,
+    pub summary_badge: String,
+}
+
+/// Per-benchmark rollup used to sort and annotate the benchmark selector dropdown.
+#[derive(Debug, Clone, Default)]
+pub struct BenchmarkPickerSummary {
+    pub profile_idx: usize,
+    pub synced_diffs: usize,
+    pub total_diffs: usize,
+    pub best_easy_win_diff_idx: usize,
+    pub best_easy_win_score: i64,
+    pub best_total_pot_diff_idx: usize,
+    pub best_total_global_potential: i64,
+    pub easy_win_badge: String,
+    pub total_pot_badge: String,
+}
+
+/// Cross-benchmark opportunity rankings (Easy Wins & Total Global Potential).
+#[derive(Debug, Clone, Default)]
+pub struct BenchmarkOpportunityReport {
+    pub difficulties: Vec<BenchmarkDifficultyOpportunity>,
+    pub by_profile: Vec<BenchmarkPickerSummary>,
+}
+
+impl BenchmarkOpportunityReport {
+    /// Return profile indices ordered by `mode` (preserving deterministic tie-breaks).
+    pub fn ordered_profile_indices(&self, mode: BenchmarkSortMode) -> Vec<usize> {
+        let mut idxs: Vec<usize> = (0..self.by_profile.len()).collect();
+        match mode {
+            BenchmarkSortMode::DefaultOrder => idxs,
+            BenchmarkSortMode::EasyWins => {
+                idxs.sort_by(|&a, &b| {
+                    let pa = &self.by_profile[a];
+                    let pb = &self.by_profile[b];
+                    pb.best_easy_win_score
+                        .cmp(&pa.best_easy_win_score)
+                        .then_with(|| pb.best_total_global_potential.cmp(&pa.best_total_global_potential))
+                        .then_with(|| a.cmp(&b))
+                });
+                idxs
+            }
+            BenchmarkSortMode::TotalPotential => {
+                idxs.sort_by(|&a, &b| {
+                    let pa = &self.by_profile[a];
+                    let pb = &self.by_profile[b];
+                    pb.best_total_global_potential
+                        .cmp(&pa.best_total_global_potential)
+                        .then_with(|| pb.best_easy_win_score.cmp(&pa.best_easy_win_score))
+                        .then_with(|| a.cmp(&b))
+                });
+                idxs
+            }
+        }
+    }
+
+    /// Return difficulty opportunity indices sorted by `mode`.
+    pub fn ordered_difficulty_indices(&self, mode: BenchmarkSortMode) -> Vec<usize> {
+        let mut idxs: Vec<usize> = (0..self.difficulties.len()).collect();
+        match mode {
+            BenchmarkSortMode::DefaultOrder => idxs,
+            BenchmarkSortMode::EasyWins => {
+                idxs.sort_by(|&a, &b| {
+                    let da = &self.difficulties[a];
+                    let db = &self.difficulties[b];
+                    db.easy_win_score
+                        .cmp(&da.easy_win_score)
+                        .then_with(|| db.total_global_potential.cmp(&da.total_global_potential))
+                        .then_with(|| a.cmp(&b))
+                });
+                idxs
+            }
+            BenchmarkSortMode::TotalPotential => {
+                idxs.sort_by(|&a, &b| {
+                    let da = &self.difficulties[a];
+                    let db = &self.difficulties[b];
+                    db.total_global_potential
+                        .cmp(&da.total_global_potential)
+                        .then_with(|| db.easy_win_score.cmp(&da.easy_win_score))
+                        .then_with(|| a.cmp(&b))
+                });
+                idxs
+            }
+        }
+    }
+}
+
+fn fmt_compact_pts(pts: i64) -> String {
+    if pts >= 100_000 {
+        format!("+{:.0}k pts", pts as f64 / 1000.0)
+    } else if pts >= 1_000 {
+        format!("+{:.1}k pts", pts as f64 / 1000.0)
+    } else if pts > 0 {
+        format!("+{pts} pts")
+    } else {
+        "0 pts".to_string()
+    }
+}
+
+/// Evaluate Easy Win & Total Global Potential rankings across every loaded benchmark difficulty.
+///
+/// Uses exact `evaluate_benchmark` math for all synced difficulties in `defs`, and falls back to
+/// scenario-name matching from KovaaK's public `catalog` for unsynced difficulties so even a
+/// 151-benchmark `evxl.app` list can be ordered by Total Potential immediately.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_benchmark_opportunities(
+    profiles: &[ProfileBenchmark],
+    defs: &HashMap<u64, BenchmarkDefinition>,
+    catalog: Option<&[KovaaksCatalogBenchmark]>,
+    scenarios: &[ScenarioRecord],
+    scores_map: &HashMap<String, ScoreRecord>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    global_breakdowns: &HashMap<String, PotentialBreakdown>,
+) -> BenchmarkOpportunityReport {
+    let mut norm_global: HashMap<String, (i64, bool, String)> =
+        HashMap::with_capacity(scenarios.len());
+    for sc in scenarios {
+        let pot = global_breakdowns
+            .get(&sc.lid)
+            .map(|b| b.final_potential.max(0))
+            .unwrap_or(0);
+        let unplayed = scores_map
+            .get(&sc.lid)
+            .and_then(|r| r.user.as_ref())
+            .is_none();
+        let norm = normalize_scenario_name(&sc.name);
+        let entry = norm_global
+            .entry(norm)
+            .or_insert_with(|| (pot, unplayed, sc.name.clone()));
+        if pot > entry.0 {
+            *entry = (pot, unplayed, sc.name.clone());
+        }
+    }
+
+    let catalog_by_id: HashMap<u64, &KovaaksCatalogBenchmark> = catalog
+        .map(|list| list.iter().map(|c| (c.id, c)).collect())
+        .unwrap_or_default();
+
+    let empty_what_if: HashMap<String, f64> = HashMap::new();
+    let mut difficulties = Vec::new();
+    let mut by_profile = Vec::with_capacity(profiles.len());
+
+    for (pidx, prof) in profiles.iter().enumerate() {
+        let mut psum = BenchmarkPickerSummary {
+            profile_idx: pidx,
+            synced_diffs: 0,
+            total_diffs: prof.difficulties.len(),
+            best_easy_win_diff_idx: 0,
+            best_easy_win_score: -1,
+            best_total_pot_diff_idx: 0,
+            best_total_global_potential: -1,
+            easy_win_badge: String::new(),
+            total_pot_badge: String::new(),
+        };
+
+        for (didx, diff) in prof.difficulties.iter().enumerate() {
+            let bid = diff.kovaaks_benchmark_id;
+            let opp = if let Some(def) = defs.get(&bid)
+                && let Some(ev) = evaluate_benchmark(
+                    prof,
+                    didx,
+                    def,
+                    scenarios,
+                    scores_map,
+                    local_stats,
+                    global_breakdowns,
+                    &empty_what_if,
+                    None,
+                )
+            {
+                psum.synced_diffs += 1;
+                let sc_count = ev.scenarios.len();
+                let mut total_global_pot = 0i64;
+                let mut total_bench_pot = 0i64;
+                let mut unplayed_count = 0usize;
+                let mut bench_pots: Vec<i64> = Vec::with_capacity(sc_count);
+                let mut unblocks_overall = false;
+                let mut unblocks_complete = false;
+
+                for sc in &ev.scenarios {
+                    let gpot = sc.global_potential.unwrap_or(0).max(0);
+                    total_global_pot = total_global_pot.saturating_add(gpot);
+                    total_bench_pot = total_bench_pot.saturating_add(sc.potential.score.max(0));
+                    bench_pots.push(sc.potential.score.max(0));
+                    if sc.score <= 0.0 {
+                        unplayed_count += 1;
+                    }
+                    if sc.potential.unblocks_overall_rank {
+                        unblocks_overall = true;
+                    }
+                    if sc.potential.unblocks_complete {
+                        unblocks_complete = true;
+                    }
+                }
+                bench_pots.sort_unstable_by(|a, b| b.cmp(a));
+                let best_bp = bench_pots.first().copied().unwrap_or(0) as f64;
+                let top3_cnt = bench_pots.len().min(3).max(1);
+                let top3_avg =
+                    bench_pots[..top3_cnt].iter().sum::<i64>() as f64 / top3_cnt as f64;
+
+                let best_sc = ev.top_push_scenario_idx.and_then(|i| ev.scenarios.get(i));
+                let best_hit = best_sc.map(|s| s.potential.hit_prob).unwrap_or(0.0);
+                let best_name = best_sc.map(|s| s.name.clone());
+                let best_reason = best_sc
+                    .map(|s| s.potential.reason_tag.clone())
+                    .unwrap_or_default();
+
+                let unblock_bonus = if unblocks_overall {
+                    420.0 * best_hit.max(0.35)
+                } else if unblocks_complete {
+                    280.0 * best_hit.max(0.35)
+                } else {
+                    0.0
+                };
+                let progress_bonus = if ev.next_overall_rank_name.is_some()
+                    && ev.overall_progress_to_next >= 0.55
+                {
+                    let frac = ((ev.overall_progress_to_next - 0.50) / 0.50).clamp(0.0, 1.0);
+                    120.0 * frac * frac
+                } else {
+                    0.0
+                };
+                let global_tiebreak = (total_global_pot as f64 / 200.0).min(150.0);
+                let raw_easy = (0.55 * best_bp + 0.35 * top3_avg + unblock_bonus + progress_bonus)
+                    * (0.60 + 0.40 * best_hit)
+                    + global_tiebreak;
+                let easy_win_score = if raw_easy.is_finite() && raw_easy > 0.0 {
+                    raw_easy.round() as i64
+                } else {
+                    0
+                };
+
+                let summary_badge = if unblocks_overall {
+                    let next_r = ev
+                        .next_overall_rank_name
+                        .as_deref()
+                        .unwrap_or("Next Rank");
+                    format!("Unblocks {next_r}! ({:.0}%)", best_hit * 100.0)
+                } else if unblocks_complete {
+                    format!("Unblocks Complete! ({:.0}%)", best_hit * 100.0)
+                } else if let Some(ref next_r) = ev.next_overall_rank_name
+                    && ev.overall_progress_to_next >= 0.75
+                {
+                    format!("{:.0}% -> {next_r}", ev.overall_progress_to_next * 100.0)
+                } else if total_global_pot > 0 {
+                    fmt_compact_pts(total_global_pot)
+                } else if !best_reason.is_empty() {
+                    best_reason.clone()
+                } else {
+                    ev.overall_rank_name.clone()
+                };
+
+                BenchmarkDifficultyOpportunity {
+                    profile_idx: pidx,
+                    difficulty_idx: didx,
+                    benchmark_id: bid,
+                    benchmark_name: prof.benchmark_name.clone(),
+                    abbreviation: prof.abbreviation.clone(),
+                    difficulty_name: diff.difficulty_name.clone(),
+                    accent_color: prof.color.clone(),
+                    is_synced: true,
+                    catalog_estimated: false,
+                    scenario_count: sc_count,
+                    unplayed_count,
+                    total_global_potential: total_global_pot,
+                    avg_global_potential: if sc_count > 0 {
+                        total_global_pot / sc_count as i64
+                    } else {
+                        0
+                    },
+                    total_bench_potential: total_bench_pot,
+                    easy_win_score,
+                    overall_rank_name: ev.overall_rank_name,
+                    overall_rank_color: ev.overall_rank_color,
+                    next_overall_rank_name: ev.next_overall_rank_name,
+                    overall_progress_to_next: ev.overall_progress_to_next,
+                    unblocks_overall_rank: unblocks_overall,
+                    unblocks_complete,
+                    best_push_scenario: best_name,
+                    best_push_reason: best_reason,
+                    best_hit_prob: best_hit,
+                    summary_badge,
+                }
+            } else if let Some(cat) = catalog_by_id.get(&bid)
+                && !cat.scenarios.is_empty()
+            {
+                let mut total_global_pot = 0i64;
+                let mut unplayed_count = 0usize;
+                let mut max_sc_pot = 0i64;
+                let mut best_sc_name: Option<String> = None;
+                for raw_name in &cat.scenarios {
+                    let norm = normalize_scenario_name(raw_name);
+                    if let Some(&(pot, is_unp, ref exact_name)) = norm_global.get(&norm) {
+                        total_global_pot = total_global_pot.saturating_add(pot);
+                        if is_unp {
+                            unplayed_count += 1;
+                        }
+                        if pot > max_sc_pot {
+                            max_sc_pot = pot;
+                            best_sc_name = Some(exact_name.clone());
+                        }
+                    }
+                }
+                let sc_count = cat.scenarios.len();
+                // Cap catalog-only estimates below verified synced rank-up unblockers so synced
+                // imminent rank-ups win Easy Wins while huge unsynced packs still beat stalled packs
+                // and dominate Total Potential ordering.
+                let easy_est = ((total_global_pot as f64 / 80.0).min(190.0)
+                    + (max_sc_pot as f64 / 30.0).min(90.0))
+                .round() as i64;
+                let badge = if total_global_pot > 0 {
+                    format!("{} (est)", fmt_compact_pts(total_global_pot))
+                } else {
+                    "Not synced".to_string()
+                };
+                BenchmarkDifficultyOpportunity {
+                    profile_idx: pidx,
+                    difficulty_idx: didx,
+                    benchmark_id: bid,
+                    benchmark_name: prof.benchmark_name.clone(),
+                    abbreviation: prof.abbreviation.clone(),
+                    difficulty_name: diff.difficulty_name.clone(),
+                    accent_color: prof.color.clone(),
+                    is_synced: false,
+                    catalog_estimated: true,
+                    scenario_count: sc_count,
+                    unplayed_count,
+                    total_global_potential: total_global_pot,
+                    avg_global_potential: if sc_count > 0 {
+                        total_global_pot / sc_count as i64
+                    } else {
+                        0
+                    },
+                    total_bench_potential: 0,
+                    easy_win_score: easy_est,
+                    overall_rank_name: "Not Synced".to_string(),
+                    overall_rank_color: "#7E8194".to_string(),
+                    next_overall_rank_name: None,
+                    overall_progress_to_next: 0.0,
+                    unblocks_overall_rank: false,
+                    unblocks_complete: false,
+                    best_push_scenario: best_sc_name,
+                    best_push_reason: if total_global_pot > 0 {
+                        format!(
+                            "Catalog est. · {} unplayed · {}",
+                            unplayed_count,
+                            fmt_compact_pts(total_global_pot)
+                        )
+                    } else {
+                        "Click Sync for exact thresholds & rank-up score".to_string()
+                    },
+                    best_hit_prob: 0.0,
+                    summary_badge: badge,
+                }
+            } else {
+                BenchmarkDifficultyOpportunity {
+                    profile_idx: pidx,
+                    difficulty_idx: didx,
+                    benchmark_id: bid,
+                    benchmark_name: prof.benchmark_name.clone(),
+                    abbreviation: prof.abbreviation.clone(),
+                    difficulty_name: diff.difficulty_name.clone(),
+                    accent_color: prof.color.clone(),
+                    is_synced: false,
+                    catalog_estimated: false,
+                    scenario_count: 0,
+                    unplayed_count: 0,
+                    total_global_potential: 0,
+                    avg_global_potential: 0,
+                    total_bench_potential: 0,
+                    easy_win_score: 0,
+                    overall_rank_name: "Not Synced".to_string(),
+                    overall_rank_color: "#7E8194".to_string(),
+                    next_overall_rank_name: None,
+                    overall_progress_to_next: 0.0,
+                    unblocks_overall_rank: false,
+                    unblocks_complete: false,
+                    best_push_scenario: None,
+                    best_push_reason: "Click Sync to evaluate thresholds".to_string(),
+                    best_hit_prob: 0.0,
+                    summary_badge: "Not synced".to_string(),
+                }
+            };
+
+            if opp.easy_win_score > psum.best_easy_win_score {
+                psum.best_easy_win_score = opp.easy_win_score;
+                psum.best_easy_win_diff_idx = didx;
+                psum.easy_win_badge = opp.summary_badge.clone();
+            }
+            if opp.total_global_potential > psum.best_total_global_potential {
+                psum.best_total_global_potential = opp.total_global_potential;
+                psum.best_total_pot_diff_idx = didx;
+                psum.total_pot_badge = if opp.total_global_potential > 0 {
+                    fmt_compact_pts(opp.total_global_potential)
+                } else {
+                    String::new()
+                };
+            }
+
+            difficulties.push(opp);
+        }
+
+        if psum.best_easy_win_score < 0 {
+            psum.best_easy_win_score = 0;
+        }
+        if psum.best_total_global_potential < 0 {
+            psum.best_total_global_potential = 0;
+        }
+        by_profile.push(psum);
+    }
+
+    BenchmarkOpportunityReport {
+        difficulties,
+        by_profile,
+    }
+}
+
+/// Save KovaaK's public 772-benchmark catalog atomically to `<data_dir>/benchmarks/_kovaaks_catalog.json`
+/// so Total Potential estimates across unsynced `evxl.app` benchmarks work offline on startup.
+pub fn save_kovaaks_catalog_cache(
+    data_dir: &Path,
+    catalog: &[KovaaksCatalogBenchmark],
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = data_dir.join(BENCHMARKS_DIR_NAME);
+    fs::create_dir_all(&dir)?;
+    let dest = dir.join(KOVAAKS_CATALOG_FILENAME);
+    let tmp = dir.join(format!(".{KOVAAKS_CATALOG_FILENAME}.{}.tmp", std::process::id()));
+    let json = serde_json::to_string(catalog)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    fs::write(&tmp, json)?;
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    fs::rename(&tmp, &dest)?;
+    Ok(dest)
+}
+
+/// Load cached KovaaK's public catalog from `<data_dir>/benchmarks/_kovaaks_catalog.json` if present.
+pub fn load_kovaaks_catalog_cache(data_dir: &Path) -> Option<Vec<KovaaksCatalogBenchmark>> {
+    let path = data_dir
+        .join(BENCHMARKS_DIR_NAME)
+        .join(KOVAAKS_CATALOG_FILENAME);
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Vec<KovaaksCatalogBenchmark>>(&raw).ok()
+}
+
 /// Save live-fetched `evxl.app` benchmarks atomically to `<data_dir>/benchmarks/_evxl_catalog.json`.
 pub fn save_evxl_catalog_profiles(
     data_dir: &Path,
@@ -2925,7 +3417,7 @@ pub fn load_all_benchmark_profiles(data_dir: &Path) -> Vec<ProfileBenchmark> {
         }
     }
 
-    // 2. Merge user custom JSON files (excluding `_evxl_catalog.json`); user edits always win.
+    // 2. Merge user custom JSON files (excluding internal `_*.json` caches); user edits always win.
     let mut files: Vec<_> = entries
         .flatten()
         .map(|e| e.path())
@@ -2933,7 +3425,7 @@ pub fn load_all_benchmark_profiles(data_dir: &Path) -> Vec<ProfileBenchmark> {
             p.is_file()
                 && p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n != EVXL_CATALOG_FILENAME)
+                    .is_some_and(|n| !n.starts_with('_'))
                 && p.extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("json"))
@@ -3718,5 +4210,208 @@ mod tests {
             .map(|d| d.difficulty_name.as_str())
             .collect();
         assert_eq!(diff_names, vec!["Novice", "Intermediate", "Advanced"]);
+    }
+
+    #[test]
+    fn benchmark_opportunities_rank_easy_wins_total_potential_and_catalog_cache() {
+        let dir = TempDir::new().unwrap();
+
+        let mk_prof = |name: &str, abbr: &str, bid: u64| ProfileBenchmark {
+            benchmark_name: name.to_string(),
+            rank_calculation: "basic".to_string(),
+            abbreviation: abbr.to_string(),
+            color: "#02A2DA".to_string(),
+            spreadsheet_url: None,
+            date_added: None,
+            last_updated: None,
+            hidden: false,
+            difficulties: vec![ProfileDifficulty {
+                difficulty_name: "Main".to_string(),
+                kovaaks_benchmark_id: bid,
+                sharecode: None,
+                rank_colors: vec![
+                    ("Bronze".to_string(), "#CD7F32".to_string()),
+                    ("Silver".to_string(), "#CBD9E6".to_string()),
+                ],
+                categories: vec![ProfileCategory {
+                    category_name: "Clicking".to_string(),
+                    color: "#CC0000".to_string(),
+                    subcategories: vec![
+                        ProfileSubcategory {
+                            subcategory_name: "SubA".to_string(),
+                            scenario_count: 1,
+                            color: "#E06666".to_string(),
+                        },
+                        ProfileSubcategory {
+                            subcategory_name: "SubB".to_string(),
+                            scenario_count: 1,
+                            color: "#F1C232".to_string(),
+                        },
+                    ],
+                }],
+            }],
+            is_bundled: false,
+            is_evxl_catalog: false,
+        };
+
+        let profiles = vec![
+            mk_prof("Stalled Pack", "ST", 1001),
+            mk_prof("Almost RankUp Pack", "AR", 1002),
+            mk_prof("Unsynced Giant Pot", "UG", 1003),
+        ];
+
+        let ranks = vec![
+            BenchmarkRankMeta {
+                name: "Bronze".to_string(),
+                color: "#CD7F32".to_string(),
+            },
+            BenchmarkRankMeta {
+                name: "Silver".to_string(),
+                color: "#CBD9E6".to_string(),
+            },
+        ];
+
+        let mut defs = HashMap::new();
+        // Pack 1001: already maxed out (above Silver on both maps -> 0 easy win pressure).
+        defs.insert(
+            1001,
+            BenchmarkDefinition {
+                benchmark_id: 1001,
+                ranks: ranks.clone(),
+                categories: vec![BenchmarkApiCategory {
+                    name: "Clicking".to_string(),
+                    scenarios: vec![
+                        BenchmarkScenarioDef {
+                            name: "Stall Map 1".to_string(),
+                            leaderboard_id: "501".to_string(),
+                            rank_maxes: vec![100.0, 200.0],
+                            api_score: Some(250.0),
+                            api_leaderboard_rank: Some(10),
+                        },
+                        BenchmarkScenarioDef {
+                            name: "Stall Map 2".to_string(),
+                            leaderboard_id: "502".to_string(),
+                            rank_maxes: vec![100.0, 200.0],
+                            api_score: Some(240.0),
+                            api_leaderboard_rank: Some(12),
+                        },
+                    ],
+                }],
+                fetched_at: 1,
+                fetched_for_steam_id: None,
+            },
+        );
+        // Pack 1002: one map at Silver, second map at 196/200 (tiny gap -> unblocks Silver overall!).
+        defs.insert(
+            1002,
+            BenchmarkDefinition {
+                benchmark_id: 1002,
+                ranks,
+                categories: vec![BenchmarkApiCategory {
+                    name: "Clicking".to_string(),
+                    scenarios: vec![
+                        BenchmarkScenarioDef {
+                            name: "Easy Map A".to_string(),
+                            leaderboard_id: "503".to_string(),
+                            rank_maxes: vec![100.0, 200.0],
+                            api_score: Some(210.0),
+                            api_leaderboard_rank: Some(50),
+                        },
+                        BenchmarkScenarioDef {
+                            name: "Easy Map B".to_string(),
+                            leaderboard_id: "504".to_string(),
+                            rank_maxes: vec![100.0, 200.0],
+                            api_score: Some(196.0),
+                            api_leaderboard_rank: Some(120),
+                        },
+                    ],
+                }],
+                fetched_at: 1,
+                fetched_for_steam_id: None,
+            },
+        );
+
+        let catalog = vec![KovaaksCatalogBenchmark {
+            id: 1003,
+            name: "Unsynced Giant Pot".to_string(),
+            description: String::new(),
+            author: "Tester".to_string(),
+            play_count: 10_000,
+            algorithm: "basic".to_string(),
+            scenarios: vec!["Giant Map 1".to_string(), "Giant Map 2".to_string()],
+        }];
+
+        // Verify disk cache roundtrip & that internal `_kovaaks_catalog.json` is ignored by profile loader.
+        save_kovaaks_catalog_cache(dir.path(), &catalog).unwrap();
+        let reloaded = load_kovaaks_catalog_cache(dir.path()).unwrap();
+        assert_eq!(reloaded.len(), 1);
+        assert_eq!(reloaded[0].id, 1003);
+        assert_eq!(load_all_benchmark_profiles(dir.path()).len(), 5);
+
+        let mk_sc = |lid: &str, name: &str| ScenarioRecord {
+            lid: lid.to_string(),
+            name: name.to_string(),
+            entries: 50_000,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+            top_meta: None,
+        };
+        let scenarios = vec![
+            mk_sc("501", "Stall Map 1"),
+            mk_sc("502", "Stall Map 2"),
+            mk_sc("503", "Easy Map A"),
+            mk_sc("504", "Easy Map B"),
+            mk_sc("505", "Giant Map 1"),
+            mk_sc("506", "Giant Map 2"),
+        ];
+        let mut breakdowns = HashMap::new();
+        let mk_bd = |pot: i64| PotentialBreakdown {
+            final_potential: pot,
+            plateau_factor: 1.0,
+            readiness_factor: 1.0,
+            trend_factor: 1.0,
+            pb_age_factor: 1.0,
+            effort_factor: 1.0,
+            abort_factor: 1.0,
+            duration_factor: 1.0,
+            ..Default::default()
+        };
+        breakdowns.insert("501".to_string(), mk_bd(100));
+        breakdowns.insert("502".to_string(), mk_bd(100));
+        breakdowns.insert("503".to_string(), mk_bd(600));
+        breakdowns.insert("504".to_string(), mk_bd(1_200));
+        breakdowns.insert("505".to_string(), mk_bd(12_000));
+        breakdowns.insert("506".to_string(), mk_bd(9_500));
+
+        let report = compute_benchmark_opportunities(
+            &profiles,
+            &defs,
+            Some(&reloaded),
+            &scenarios,
+            &HashMap::new(),
+            &HashMap::new(),
+            &breakdowns,
+        );
+        assert_eq!(report.difficulties.len(), 3);
+        assert_eq!(report.by_profile.len(), 3);
+
+        // Easy Wins puts the synced imminent rank-up unblocker (profile 1, id 1002) at #1.
+        let easy_order = report.ordered_difficulty_indices(BenchmarkSortMode::EasyWins);
+        assert_eq!(report.difficulties[easy_order[0]].benchmark_id, 1002);
+        assert!(report.difficulties[easy_order[0]].unblocks_overall_rank);
+
+        // Total Potential puts the unsynced catalog-estimated pack (id 1003, +21,500 pts) at #1.
+        let pot_order = report.ordered_difficulty_indices(BenchmarkSortMode::TotalPotential);
+        assert_eq!(report.difficulties[pot_order[0]].benchmark_id, 1003);
+        assert!(report.difficulties[pot_order[0]].catalog_estimated);
+        assert_eq!(report.difficulties[pot_order[0]].total_global_potential, 21_500);
+        assert_eq!(report.difficulties[pot_order[0]].unplayed_count, 2);
+
+        let prof_easy = report.ordered_profile_indices(BenchmarkSortMode::EasyWins);
+        assert_eq!(prof_easy[0], 1);
+        let prof_pot = report.ordered_profile_indices(BenchmarkSortMode::TotalPotential);
+        assert_eq!(prof_pot[0], 2);
     }
 }

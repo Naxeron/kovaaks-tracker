@@ -20,8 +20,9 @@ use egui::{
 };
 
 use crate::benchmarks::{
-    BenchmarkRankHistory, EvaluatedBenchmark, KovaaksCatalogBenchmark, ProfileBenchmark,
-    RankHistoryFilter, SensitivityDistribution, group_kovaaks_catalog_benchmarks, parse_hex_rgb,
+    BenchmarkOpportunityReport, BenchmarkRankHistory, BenchmarkSortMode, EvaluatedBenchmark,
+    KovaaksCatalogBenchmark, ProfileBenchmark, RankHistoryFilter, SensitivityDistribution,
+    group_kovaaks_catalog_benchmarks, parse_hex_rgb,
 };
 use crate::scoring::format_with_commas;
 use crate::ui::theme;
@@ -31,6 +32,7 @@ pub enum BenchmarkSubTab {
     #[default]
     Sheet,
     Potential,
+    EasyWins,
     History,
     Radar,
 }
@@ -55,6 +57,8 @@ pub struct BenchmarksViewState {
     pub selected_benchmark_idx: usize,
     pub selected_difficulty_idx: usize,
     pub benchmark_search: String,
+    pub benchmark_sort: BenchmarkSortMode,
+    pub easy_wins_only_synced: bool,
     pub compare_friend: Option<String>,
     pub what_if_overrides: HashMap<String, f64>,
     pub editing_scenario: Option<String>,
@@ -79,6 +83,8 @@ impl Default for BenchmarksViewState {
             selected_benchmark_idx: 0,
             selected_difficulty_idx: 0,
             benchmark_search: String::new(),
+            benchmark_sort: BenchmarkSortMode::EasyWins,
+            easy_wins_only_synced: false,
             compare_friend: None,
             what_if_overrides: HashMap::new(),
             editing_scenario: None,
@@ -124,6 +130,9 @@ impl BenchmarksViewState {
 #[derive(Debug, Default)]
 pub struct BenchmarksActions {
     pub selection_changed: bool,
+    pub jump_easy_win: bool,
+    pub select_benchmark_diff: Option<(usize, usize, Option<BenchmarkSubTab>)>,
+    pub sync_benchmark_ids: Vec<u64>,
     pub sync_active_difficulty: bool,
     pub sync_all_difficulties: bool,
     pub play_scenario: Option<String>,
@@ -389,6 +398,7 @@ pub fn render_benchmarks_view(
     ui: &mut egui::Ui,
     profiles: &[ProfileBenchmark],
     eval: Option<&EvaluatedBenchmark>,
+    opportunities: &BenchmarkOpportunityReport,
     rank_history: &BenchmarkRankHistory,
     available_friends: &[String],
     catalog: Option<&[KovaaksCatalogBenchmark]>,
@@ -438,41 +448,135 @@ pub fn render_benchmarks_view(
         };
         egui::ComboBox::from_id_salt("benchmark_selector_combo")
             .selected_text(theme::bold_text(&cur_name, 12.2, theme::TEXT_PRIMARY))
-            .width(210.0)
+            .width(205.0)
             .show_ui(ui, |ui| {
-                if profiles.len() > 8 {
+                ui.set_min_width(290.0);
+                if profiles.len() > 5 {
                     ui.add(
                         egui::TextEdit::singleline(&mut state.benchmark_search)
-                            .desired_width(220.0)
+                            .desired_width(280.0)
                             .hint_text("Filter benchmarks (Voltaic, Aimerz, Viscose...)"),
                     );
                     ui.add_space(3.0);
                 }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(RichText::new("Order:").color(theme::TEXT_MUTED).size(10.5));
+                    for &(mode, lbl, col) in &[
+                        (BenchmarkSortMode::EasyWins, "Easy Wins", theme::AUTOPLAY_GREEN),
+                        (BenchmarkSortMode::TotalPotential, "Total Pot", theme::YELLOW),
+                        (BenchmarkSortMode::DefaultOrder, "Default", theme::LOG_TEXT),
+                    ] {
+                        let mut active = state.benchmark_sort == mode;
+                        if theme::filter_chip(ui, lbl, &mut active, col) {
+                            state.benchmark_sort = mode;
+                        }
+                    }
+                });
+                ui.add_space(3.0);
+
+                let ordered_idxs = if opportunities.by_profile.len() == profiles.len() {
+                    opportunities.ordered_profile_indices(state.benchmark_sort)
+                } else {
+                    (0..profiles.len()).collect()
+                };
                 let q = state.benchmark_search.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical()
                     .id_salt("benchmark_selector_scroll")
                     .max_height(320.0)
                     .show(ui, |ui| {
                         let mut shown = 0usize;
-                        for (idx, p) in profiles.iter().enumerate() {
+                        for idx in ordered_idxs {
+                            let p = &profiles[idx];
                             if !q.is_empty()
                                 && !p.benchmark_name.to_ascii_lowercase().contains(&q)
                                 && !p.abbreviation.to_ascii_lowercase().contains(&q)
                             {
                                 continue;
                             }
-                            let badge = if p.abbreviation.is_empty() {
+                            let name_part = if p.abbreviation.is_empty() {
                                 p.benchmark_name.clone()
                             } else {
                                 format!("[{}] {}", p.abbreviation, p.benchmark_name)
                             };
+                            let psum = opportunities.by_profile.get(idx);
+                            let (badge_str, badge_col) = if let Some(ps) = psum {
+                                match state.benchmark_sort {
+                                    BenchmarkSortMode::EasyWins => {
+                                        let col = if ps.best_easy_win_score >= 300 {
+                                            theme::AUTOPLAY_GREEN
+                                        } else if ps.best_easy_win_score > 0 {
+                                            theme::YELLOW
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        };
+                                        (ps.easy_win_badge.as_str(), col)
+                                    }
+                                    BenchmarkSortMode::TotalPotential => {
+                                        let col = if ps.best_total_global_potential > 0 {
+                                            theme::YELLOW
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        };
+                                        let lbl = if !ps.total_pot_badge.is_empty() {
+                                            ps.total_pot_badge.as_str()
+                                        } else {
+                                            ps.easy_win_badge.as_str()
+                                        };
+                                        (lbl, col)
+                                    }
+                                    BenchmarkSortMode::DefaultOrder => {
+                                        let lbl = if ps.synced_diffs > 0 && !ps.easy_win_badge.is_empty() {
+                                            ps.easy_win_badge.as_str()
+                                        } else {
+                                            ps.total_pot_badge.as_str()
+                                        };
+                                        (lbl, theme::TEXT_SECONDARY)
+                                    }
+                                }
+                            } else {
+                                ("", theme::TEXT_MUTED)
+                            };
+
                             let selected = idx == state.selected_benchmark_idx;
-                            if ui.selectable_label(selected, badge).clicked() && !selected {
-                                state.selected_benchmark_idx = idx;
-                                state.selected_difficulty_idx = 0;
-                                state.what_if_overrides.clear();
-                                state.editing_scenario = None;
-                                actions.selection_changed = true;
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                &name_part,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: FontId::proportional(11.8),
+                                    color: theme::TEXT_PRIMARY,
+                                    ..Default::default()
+                                },
+                            );
+                            if !badge_str.is_empty() {
+                                let final_badge_col = if selected {
+                                    Color32::from_rgb(245, 245, 250)
+                                } else {
+                                    badge_col
+                                };
+                                job.append(
+                                    &format!("  ·  {badge_str}"),
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: FontId::proportional(10.5),
+                                        color: final_badge_col,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+
+                            if ui.selectable_label(selected, job).clicked() && !selected {
+                                let best_diff = psum
+                                    .map(|ps| match state.benchmark_sort {
+                                        BenchmarkSortMode::EasyWins => ps.best_easy_win_diff_idx,
+                                        BenchmarkSortMode::TotalPotential => {
+                                            ps.best_total_pot_diff_idx
+                                        }
+                                        BenchmarkSortMode::DefaultOrder => 0,
+                                    })
+                                    .unwrap_or(0);
+                                actions.select_benchmark_diff = Some((idx, best_diff, None));
                             }
                             shown += 1;
                         }
@@ -560,6 +664,31 @@ pub fn render_benchmarks_view(
                     actions.sync_active_difficulty = true;
                 }
             }
+
+            // One-click Easy Win selector (jumps to #1 Easy Win and cycles top 5 on repeat clicks)
+            let top_easy = opportunities
+                .ordered_difficulty_indices(BenchmarkSortMode::EasyWins)
+                .first()
+                .and_then(|&i| opportunities.difficulties.get(i));
+            let easy_tip = if let Some(best) = top_easy {
+                format!(
+                    "Jump to #1 Easy Win: {} {} ({})\nClick again to cycle through your top 5 easiest rank-up / high-potential benchmarks.",
+                    best.benchmark_name, best.difficulty_name, best.summary_badge
+                )
+            } else {
+                "Jump to the easiest rank-up / highest-potential benchmark".to_string()
+            };
+            if theme::compact_action_button(
+                ui,
+                "Easy Win",
+                theme::AUTOPLAY_GREEN,
+                !opportunities.difficulties.is_empty(),
+            )
+            .on_hover_text(easy_tip)
+            .clicked()
+            {
+                actions.jump_easy_win = true;
+            }
         });
     });
 
@@ -580,9 +709,143 @@ pub fn render_benchmarks_view(
     }
 
     // -----------------------------------------------------------------------
-    // 2. Empty / Unsynced State Card
+    // 2. Hero Rank & Energy Summary Card (shown for single-benchmark tabs)
     // -----------------------------------------------------------------------
-    let Some(ev) = eval else {
+    if state.sub_tab != BenchmarkSubTab::EasyWins
+        && let Some(ev) = eval
+    {
+        render_hero_summary(ui, ev, available_friends, state, &mut actions);
+        ui.add_space(6.0);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. Sub-tab switcher & benchmark utility actions bar
+    // -----------------------------------------------------------------------
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        let tabs: &[(BenchmarkSubTab, &str, Color32)] = &[
+            (BenchmarkSubTab::Sheet, "Sheet", theme::LOG_TEXT),
+            (BenchmarkSubTab::Potential, "Potential", theme::ORANGE),
+            (BenchmarkSubTab::EasyWins, "Easy Wins", theme::AUTOPLAY_GREEN),
+            (BenchmarkSubTab::History, "Rank History", theme::YELLOW),
+            (
+                BenchmarkSubTab::Radar,
+                "Radar & Balance",
+                Color32::from_rgb(176, 138, 255),
+            ),
+        ];
+        theme::segmented_control(ui, tabs, &mut state.sub_tab, true);
+
+        if let Some(ev) = eval {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Benchmark Smart Autoplay toggle
+                let auto_style = if benchmark_autoplay_active {
+                    theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN)
+                } else {
+                    theme::ButtonStyle::accent_outline(theme::ORANGE)
+                };
+                if theme::icon_button(
+                    ui,
+                    if benchmark_autoplay_active {
+                        theme::ButtonIcon::Stop
+                    } else {
+                        theme::ButtonIcon::Play
+                    },
+                    Some(if benchmark_autoplay_active {
+                        "Stop Autoplay"
+                    } else {
+                        "Bench Autoplay"
+                    }),
+                    auto_style,
+                )
+                .on_hover_text(
+                    "Run Smart Autoplay strictly inside this benchmark ordered by Benchmark Potential",
+                )
+                .clicked()
+                {
+                    actions.toggle_benchmark_autoplay = true;
+                }
+
+                // Spreadsheet link
+                if let Some(ref url) = ev.spreadsheet_url
+                    && !url.trim().is_empty()
+                    && theme::compact_secondary_button(ui, "Sheet ↗", true)
+                        .on_hover_text("Open original community benchmark spreadsheet")
+                        .clicked()
+                {
+                    actions.open_spreadsheet_url = Some(url.clone());
+                }
+
+                // evxl.app deep-link
+                if theme::compact_secondary_button(ui, "evxl ↗", true)
+                    .on_hover_text(if steam_id.is_some() {
+                        "Open this benchmark for your Steam ID on evxl.app (global leaderboards & heatmaps)"
+                    } else {
+                        "Open KovaaK's benchmarks on evxl.app (set Steam ID in Settings for direct profile links)"
+                    })
+                    .clicked()
+                {
+                    actions.open_evxl_url = true;
+                }
+
+                // Copy Scores
+                if theme::compact_secondary_button(ui, "Copy", true)
+                    .on_hover_text("Copy all scenario scores (one per line) for spreadsheets")
+                    .clicked()
+                {
+                    actions.copy_scores = true;
+                }
+
+                // Prefetch Top-100 Sensitivity for active benchmark difficulty
+                let sens_lbl = if sens_prefetch_in_progress {
+                    "Sens..."
+                } else {
+                    "Sens"
+                };
+                if theme::compact_secondary_button(ui, sens_lbl, !sens_prefetch_in_progress)
+                    .on_hover_text(
+                        "Prefetch Top-100 cm/360, FOV, FPS & score curves for every scenario in this benchmark (~5–7s once, cached in SQLite)",
+                    )
+                    .clicked()
+                {
+                    actions.prefetch_top_meta = true;
+                }
+
+                // Playlist launch button
+                if let Some(ref sc) = ev.sharecode
+                    && !sc.trim().is_empty()
+                    && theme::compact_secondary_button(ui, "Playlist ▶", true)
+                        .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
+                        .clicked()
+                {
+                    actions.launch_playlist = Some(sc.clone());
+                }
+
+                if ev.has_what_if_edits {
+                    if theme::compact_action_button(ui, "Reset What-If", theme::ORANGE, true)
+                        .on_hover_text("Clear simulated score edits and return to live scores")
+                        .clicked()
+                    {
+                        state.what_if_overrides.clear();
+                        state.editing_scenario = None;
+                    }
+                } else if let Some(err) = sync_error {
+                    ui.label(
+                        RichText::new(format!("Sync warning: {err}"))
+                            .color(theme::ORANGE)
+                            .size(10.8),
+                    );
+                }
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+
+    // -----------------------------------------------------------------------
+    // 4. Active Sub-View Content
+    // -----------------------------------------------------------------------
+    if state.sub_tab != BenchmarkSubTab::EasyWins && eval.is_none() {
         let diff = &active_profile.difficulties[state.selected_difficulty_idx];
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -598,7 +861,11 @@ pub fn render_benchmarks_view(
                 ));
                 ui.add_space(6.0);
                 if let Some(err) = sync_error {
-                    ui.label(RichText::new(format!("Sync error: {err}")).color(theme::PRIMARY_RED).size(12.0));
+                    ui.label(
+                        RichText::new(format!("Sync error: {err}"))
+                            .color(theme::PRIMARY_RED)
+                            .size(12.0),
+                    );
                     ui.add_space(6.0);
                 }
                 let hint = if sync_in_progress {
@@ -626,138 +893,17 @@ pub fn render_benchmarks_view(
                         {
                             actions.sync_all_difficulties = true;
                         }
+                        if theme::secondary_button(ui, "Browse Easy Wins", true).clicked() {
+                            state.sub_tab = BenchmarkSubTab::EasyWins;
+                        }
                     });
                 }
                 ui.add_space(18.0);
             });
         });
         return actions;
-    };
+    }
 
-    // -----------------------------------------------------------------------
-    // 3. Hero Rank & Energy Summary Card + Top Push Recommendation
-    // -----------------------------------------------------------------------
-    render_hero_summary(ui, ev, available_friends, state, &mut actions);
-    ui.add_space(6.0);
-
-    // Sub-tab switcher & benchmark utility actions bar
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-        let tabs: &[(BenchmarkSubTab, &str, Color32)] = &[
-            (BenchmarkSubTab::Sheet, "Benchmark Sheet", theme::LOG_TEXT),
-            (BenchmarkSubTab::Potential, "Benchmark Potential", theme::AUTOPLAY_GREEN),
-            (BenchmarkSubTab::History, "Live Rank History", theme::ORANGE),
-            (BenchmarkSubTab::Radar, "Radar & Balance", theme::YELLOW),
-        ];
-        theme::segmented_control(ui, tabs, &mut state.sub_tab, true);
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Benchmark Smart Autoplay toggle
-            let auto_style = if benchmark_autoplay_active {
-                theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN)
-            } else {
-                theme::ButtonStyle::accent_outline(theme::ORANGE)
-            };
-            if theme::icon_button(
-                ui,
-                if benchmark_autoplay_active {
-                    theme::ButtonIcon::Stop
-                } else {
-                    theme::ButtonIcon::Play
-                },
-                Some(if benchmark_autoplay_active {
-                    "Stop Autoplay"
-                } else {
-                    "Bench Autoplay"
-                }),
-                auto_style,
-            )
-            .on_hover_text(
-                "Run Smart Autoplay strictly inside this benchmark ordered by Benchmark Potential",
-            )
-            .clicked()
-            {
-                actions.toggle_benchmark_autoplay = true;
-            }
-
-            // Spreadsheet link
-            if let Some(ref url) = ev.spreadsheet_url
-                && !url.trim().is_empty()
-                && theme::compact_secondary_button(ui, "Sheet ↗", true)
-                    .on_hover_text("Open original community benchmark spreadsheet")
-                    .clicked()
-            {
-                actions.open_spreadsheet_url = Some(url.clone());
-            }
-
-            // evxl.app deep-link
-            if theme::compact_secondary_button(ui, "evxl ↗", true)
-                .on_hover_text(if steam_id.is_some() {
-                    "Open this benchmark for your Steam ID on evxl.app (global leaderboards & heatmaps)"
-                } else {
-                    "Open KovaaK's benchmarks on evxl.app (set Steam ID in Settings for direct profile links)"
-                })
-                .clicked()
-            {
-                actions.open_evxl_url = true;
-            }
-
-            // Copy Scores
-            if theme::compact_secondary_button(ui, "Copy", true)
-                .on_hover_text("Copy all scenario scores (one per line) for spreadsheets")
-                .clicked()
-            {
-                actions.copy_scores = true;
-            }
-
-            // Prefetch Top-100 Sensitivity for active benchmark difficulty
-            let sens_lbl = if sens_prefetch_in_progress {
-                "Sens..."
-            } else {
-                "Sens"
-            };
-            if theme::compact_secondary_button(ui, sens_lbl, !sens_prefetch_in_progress)
-                .on_hover_text(
-                    "Prefetch Top-100 cm/360, FOV, FPS & score curves for every scenario in this benchmark (~5–7s once, cached in SQLite)",
-                )
-                .clicked()
-            {
-                actions.prefetch_top_meta = true;
-            }
-
-            // Playlist launch button
-            if let Some(ref sc) = ev.sharecode
-                && !sc.trim().is_empty()
-                && theme::compact_secondary_button(ui, "Playlist ▶", true)
-                    .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
-                    .clicked()
-            {
-                actions.launch_playlist = Some(sc.clone());
-            }
-
-            if ev.has_what_if_edits {
-                if theme::compact_action_button(ui, "Reset What-If", theme::ORANGE, true)
-                    .on_hover_text("Clear simulated score edits and return to live scores")
-                    .clicked()
-                {
-                    state.what_if_overrides.clear();
-                    state.editing_scenario = None;
-                }
-            } else if let Some(err) = sync_error {
-                ui.label(
-                    RichText::new(format!("Sync warning: {err}"))
-                        .color(theme::ORANGE)
-                        .size(10.8),
-                );
-            }
-        });
-    });
-
-    ui.add_space(6.0);
-
-    // -----------------------------------------------------------------------
-    // 4. Active Sub-View Content
-    // -----------------------------------------------------------------------
     let content_w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(260.0);
     egui::ScrollArea::vertical()
         .id_salt("benchmarks_main_scroll")
@@ -767,12 +913,35 @@ pub fn render_benchmarks_view(
             ui.set_max_width(content_w);
 
             match state.sub_tab {
-                BenchmarkSubTab::Sheet => render_sheet_table(ui, ev, state, &mut actions),
-                BenchmarkSubTab::Potential => {
-                    render_potential_queue(ui, ev, benchmark_boost, &mut actions)
+                BenchmarkSubTab::EasyWins => render_easy_wins_view(
+                    ui,
+                    opportunities,
+                    catalog.is_some(),
+                    catalog_loading,
+                    sync_in_progress,
+                    state,
+                    &mut actions,
+                ),
+                BenchmarkSubTab::Sheet => {
+                    if let Some(ev) = eval {
+                        render_sheet_table(ui, ev, state, &mut actions);
+                    }
                 }
-                BenchmarkSubTab::History => render_rank_history_view(ui, ev, rank_history, state),
-                BenchmarkSubTab::Radar => render_radar_and_breakdown(ui, ev, state, &mut actions),
+                BenchmarkSubTab::Potential => {
+                    if let Some(ev) = eval {
+                        render_potential_queue(ui, ev, benchmark_boost, &mut actions);
+                    }
+                }
+                BenchmarkSubTab::History => {
+                    if let Some(ev) = eval {
+                        render_rank_history_view(ui, ev, rank_history, state);
+                    }
+                }
+                BenchmarkSubTab::Radar => {
+                    if let Some(ev) = eval {
+                        render_radar_and_breakdown(ui, ev, state, &mut actions);
+                    }
+                }
             }
         });
 
@@ -1726,6 +1895,410 @@ fn render_potential_queue(
                                     accent,
                                 ));
                                 ui.label(RichText::new(&p.reason_tag).color(accent).size(10.5));
+                            },
+                        );
+                    });
+                });
+            });
+        ui.add_space(4.0);
+    }
+}
+
+fn render_easy_wins_view(
+    ui: &mut egui::Ui,
+    opportunities: &BenchmarkOpportunityReport,
+    has_catalog: bool,
+    catalog_loading: bool,
+    sync_in_progress: bool,
+    state: &mut BenchmarksViewState,
+    actions: &mut BenchmarksActions,
+) {
+    let active_mode = match state.benchmark_sort {
+        BenchmarkSortMode::TotalPotential => BenchmarkSortMode::TotalPotential,
+        _ => BenchmarkSortMode::EasyWins,
+    };
+
+    let synced_cnt = opportunities
+        .difficulties
+        .iter()
+        .filter(|d| d.is_synced)
+        .count();
+    let est_cnt = opportunities
+        .difficulties
+        .iter()
+        .filter(|d| !d.is_synced && d.catalog_estimated && d.total_global_potential > 0)
+        .count();
+    let total_cnt = opportunities.difficulties.len();
+
+    let ordered_all = opportunities.ordered_difficulty_indices(active_mode);
+    let top_unsynced_ids: Vec<u64> = ordered_all
+        .iter()
+        .filter_map(|&i| {
+            let d = &opportunities.difficulties[i];
+            (!d.is_synced && d.benchmark_id > 0).then_some(d.benchmark_id)
+        })
+        .take(5)
+        .collect();
+
+    // Header / Controls Card
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.label(theme::bold_text(
+                "Easy Wins & Total Potential Ranking",
+                13.0,
+                theme::TEXT_PRIMARY,
+            ));
+            ui.label(
+                RichText::new(format!(
+                    "{synced_cnt} synced · {est_cnt} catalog-est · {total_cnt} difficulties"
+                ))
+                .color(theme::TEXT_MUTED)
+                .size(10.8),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !top_unsynced_ids.is_empty() {
+                    let sync_lbl = if sync_in_progress {
+                        "Syncing..."
+                    } else {
+                        "Sync Top 5 Unsynced"
+                    };
+                    if theme::compact_action_button(
+                        ui,
+                        sync_lbl,
+                        theme::PRIMARY_RED,
+                        !sync_in_progress,
+                    )
+                    .on_hover_text(
+                        "Fetch exact rank thresholds from KovaaK's API for the top 5 unsynced benchmarks in the current ranking",
+                    )
+                    .clicked()
+                    {
+                        actions.sync_benchmark_ids = top_unsynced_ids.clone();
+                    }
+                }
+                if !has_catalog && !catalog_loading
+                    && theme::compact_secondary_button(ui, "Load Catalog Est.", true)
+                        .on_hover_text(
+                            "Fetch KovaaK's 772-pack catalog once (cached offline) to estimate Total Global Potential across all unsynced benchmarks",
+                        )
+                        .clicked()
+                {
+                    actions.fetch_catalog = true;
+                }
+                theme::filter_chip(
+                    ui,
+                    "Synced Only",
+                    &mut state.easy_wins_only_synced,
+                    theme::LOG_TEXT,
+                );
+                let mut mode_sel = active_mode;
+                let modes: &[(BenchmarkSortMode, &str, Color32)] = &[
+                    (BenchmarkSortMode::EasyWins, "Easy Wins", theme::AUTOPLAY_GREEN),
+                    (BenchmarkSortMode::TotalPotential, "Total Potential", theme::YELLOW),
+                ];
+                theme::segmented_control(ui, modes, &mut mode_sel, true);
+                if mode_sel != active_mode {
+                    state.benchmark_sort = mode_sel;
+                }
+            });
+        });
+        ui.add_space(3.0);
+        let subtitle = match active_mode {
+            BenchmarkSortMode::EasyWins => {
+                "Ranks every benchmark difficulty by fastest rank-up / Complete unblocks, empirical hit probability, and top-3 Benchmark Potential (syncing more benchmarks refines estimates into exact threshold math)."
+            }
+            _ => {
+                "Ranks every benchmark difficulty by summed Global Tracker Potential across its scenarios — exact for synced benchmarks and scenario-matched from KovaaK's public catalog for unsynced packs."
+            }
+        };
+        ui.label(
+            RichText::new(subtitle)
+                .color(theme::TEXT_SECONDARY)
+                .size(10.8),
+        );
+    });
+    ui.add_space(6.0);
+
+    let visible: Vec<usize> = ordered_all
+        .into_iter()
+        .filter(|&i| {
+            let d = &opportunities.difficulties[i];
+            if state.easy_wins_only_synced && !d.is_synced {
+                return false;
+            }
+            d.is_synced || d.catalog_estimated || d.total_global_potential > 0
+        })
+        .take(40)
+        .collect();
+
+    if visible.is_empty() {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add_space(20.0);
+                ui.label(
+                    RichText::new(if state.easy_wins_only_synced {
+                        "No synced benchmarks yet. Turn off 'Synced Only' or click Sync to populate exact rankings."
+                    } else {
+                        "Sync a benchmark or load KovaaK's catalog to compute cross-benchmark Easy Wins & Total Potential."
+                    })
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+                );
+                ui.add_space(20.0);
+            });
+        });
+        return;
+    }
+
+    for (rank_pos, idx) in visible.into_iter().enumerate() {
+        let opp = &opportunities.difficulties[idx];
+        let is_active = opp.profile_idx == state.selected_benchmark_idx
+            && opp.difficulty_idx == state.selected_difficulty_idx;
+        let row_bg = if is_active {
+            Color32::from_rgba_unmultiplied(46, 54, 72, 235)
+        } else if rank_pos % 2 == 0 {
+            theme::SURFACE_COLOR
+        } else {
+            theme::ROW_ALT_BG
+        };
+        let border_col = if is_active {
+            theme::AUTOPLAY_GREEN
+        } else {
+            theme::BORDER_COLOR
+        };
+        let diff_accent = readable_on_dark(hex_to_color32(&opp.accent_color, theme::LOG_TEXT));
+        let rank_col = readable_on_dark(hex_to_color32(&opp.overall_rank_color, theme::TEXT_MUTED));
+        let score_col = match active_mode {
+            BenchmarkSortMode::TotalPotential => {
+                if opp.total_global_potential >= 10_000 {
+                    theme::AUTOPLAY_GREEN
+                } else if opp.total_global_potential > 0 {
+                    theme::YELLOW
+                } else {
+                    theme::TEXT_MUTED
+                }
+            }
+            _ => {
+                if opp.unblocks_overall_rank || opp.unblocks_complete {
+                    theme::AUTOPLAY_GREEN
+                } else if opp.easy_win_score >= 300 {
+                    theme::YELLOW
+                } else if opp.easy_win_score > 0 {
+                    theme::LOG_TEXT
+                } else {
+                    theme::TEXT_MUTED
+                }
+            }
+        };
+
+        Frame::new()
+            .fill(row_bg)
+            .stroke(Stroke::new(if is_active { 1.2_f32 } else { 0.8_f32 }, border_col))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                let row_w = ui.available_width().max(480.0);
+                ui.set_width(row_w);
+                let right_reserve = if opp.is_synced { 262.0 } else { 318.0 };
+                let left_w = (row_w - 66.0 - right_reserve).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let rank_num_col = if rank_pos == 0 {
+                        theme::AUTOPLAY_GREEN
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    ui.add_sized(
+                        [26.0, 22.0],
+                        egui::Label::new(theme::bold_text(
+                            format!("#{}", rank_pos + 1),
+                            12.0,
+                            rank_num_col,
+                        )),
+                    );
+
+                    if let Some(ref sc_name) = opp.best_push_scenario {
+                        if theme::play_icon_button(ui, 22.0)
+                            .on_hover_text(format!("Play top push scenario '{sc_name}' in KovaaK's"))
+                            .clicked()
+                        {
+                            actions.play_scenario = Some(sc_name.clone());
+                        }
+                    } else {
+                        ui.add_space(22.0);
+                    }
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 34.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.label(theme::bold_text(
+                                    &opp.benchmark_name,
+                                    12.4,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.label(theme::bold_text(&opp.difficulty_name, 11.4, diff_accent));
+                                if opp.is_synced {
+                                    let status_str = if let Some(ref nr) = opp.next_overall_rank_name
+                                    {
+                                        format!(
+                                            "·  {} ({:.0}% -> {nr})",
+                                            opp.overall_rank_name,
+                                            (opp.overall_progress_to_next * 100.0).clamp(0.0, 100.0)
+                                        )
+                                    } else {
+                                        format!("·  {}", opp.overall_rank_name)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(status_str).color(rank_col).size(10.8),
+                                        )
+                                        .truncate(),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("·  Catalog Est.")
+                                            .color(theme::TEXT_MUTED)
+                                            .size(10.5),
+                                    );
+                                }
+                                if is_active {
+                                    ui.label(theme::bold_text(
+                                        "[Active]",
+                                        10.2,
+                                        theme::AUTOPLAY_GREEN,
+                                    ));
+                                }
+                            });
+
+                            let mut detail = format!(
+                                "Global Pot +{} pts (avg +{}) · {}/{} unplayed",
+                                format_with_commas(opp.total_global_potential),
+                                format_with_commas(opp.avg_global_potential),
+                                opp.unplayed_count,
+                                opp.scenario_count
+                            );
+                            if let Some(ref sc) = opp.best_push_scenario {
+                                if opp.is_synced && opp.best_hit_prob > 0.0 {
+                                    detail.push_str(&format!(
+                                        " · Push: {sc} ({:.0}%)",
+                                        opp.best_hit_prob * 100.0
+                                    ));
+                                } else {
+                                    detail.push_str(&format!(" · Top: {sc}"));
+                                }
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(detail)
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(10.8),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if opp.is_synced {
+                            if theme::compact_action_button(ui, "Open", theme::LOG_TEXT, true)
+                                .on_hover_text(format!(
+                                    "Switch to {} {} Potential queue",
+                                    opp.benchmark_name, opp.difficulty_name
+                                ))
+                                .clicked()
+                            {
+                                actions.select_benchmark_diff = Some((
+                                    opp.profile_idx,
+                                    opp.difficulty_idx,
+                                    Some(BenchmarkSubTab::Potential),
+                                ));
+                            }
+                        } else {
+                            if theme::compact_action_button(
+                                ui,
+                                "Sync",
+                                theme::PRIMARY_RED,
+                                !sync_in_progress,
+                            )
+                            .on_hover_text(format!(
+                                "Fetch exact thresholds for {} {} (#{}) from KovaaK's API",
+                                opp.benchmark_name, opp.difficulty_name, opp.benchmark_id
+                            ))
+                            .clicked()
+                            {
+                                actions.sync_benchmark_ids.push(opp.benchmark_id);
+                            }
+                            if theme::compact_secondary_button(ui, "Open", true)
+                                .on_hover_text("Select this benchmark difficulty")
+                                .clicked()
+                            {
+                                actions.select_benchmark_diff = Some((
+                                    opp.profile_idx,
+                                    opp.difficulty_idx,
+                                    Some(BenchmarkSubTab::Sheet),
+                                ));
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(192.0, 32.0),
+                            Layout::top_down(Align::RIGHT),
+                            |ui| {
+                                let headline = match active_mode {
+                                    BenchmarkSortMode::TotalPotential => format!(
+                                        "+{} pts",
+                                        format_with_commas(opp.total_global_potential)
+                                    ),
+                                    _ => {
+                                        if opp.is_synced {
+                                            format!(
+                                                "Easy {}",
+                                                format_with_commas(opp.easy_win_score)
+                                            )
+                                        } else {
+                                            format!(
+                                                "Est. {}",
+                                                format_with_commas(opp.easy_win_score)
+                                            )
+                                        }
+                                    }
+                                };
+                                ui.label(theme::bold_text(headline, 12.6, score_col));
+                                let sub_str = match active_mode {
+                                    BenchmarkSortMode::TotalPotential => {
+                                        if opp.unblocks_overall_rank || opp.unblocks_complete {
+                                            opp.summary_badge.clone()
+                                        } else if !opp.is_synced && opp.catalog_estimated {
+                                            format!(
+                                                "Catalog est. · {} unplayed",
+                                                opp.unplayed_count
+                                            )
+                                        } else {
+                                            format!(
+                                                "Easy {} · avg +{}",
+                                                format_with_commas(opp.easy_win_score),
+                                                format_with_commas(opp.avg_global_potential)
+                                            )
+                                        }
+                                    }
+                                    _ => opp.summary_badge.clone(),
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(sub_str).color(score_col).size(10.3),
+                                    )
+                                    .truncate(),
+                                );
                             },
                         );
                     });

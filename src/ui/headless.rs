@@ -14,9 +14,10 @@ use super::{
     benchmarks, theme, twin,
 };
 use crate::benchmarks::{
-    BenchmarkApiCategory, BenchmarkDefinition, BenchmarkRankHistory, BenchmarkRankMeta,
-    BenchmarkScenarioDef, BenchmarkTaxonomy, ScenarioTopMeta, bundled_starter_benchmarks,
-    compute_sensitivity_distribution, load_all_benchmark_profiles,
+    BenchmarkApiCategory, BenchmarkDefinition, BenchmarkOpportunityReport, BenchmarkRankHistory,
+    BenchmarkRankMeta, BenchmarkScenarioDef, BenchmarkTaxonomy, KovaaksCatalogBenchmark,
+    ScenarioTopMeta, bundled_starter_benchmarks, compute_sensitivity_distribution,
+    load_all_benchmark_profiles, load_kovaaks_catalog_cache,
 };
 use crate::config::{AppConfig, load_config};
 use crate::constants::ALL_COLUMNS;
@@ -162,11 +163,12 @@ impl KovaaksApp {
         app.global_twin_report = Some(demo_global_twins);
         app.twin_ui_state.selected_global = Some("viscose_aim".to_string());
 
-        // Populate a realistic Voltaic S5 Advanced benchmark definition + historical progression
-        // so headless snapshots of Benchmarks (Sheet, Potential, History, Radar) and Inspector
-        // membership badges render full realistic data with zero network calls.
-        let demo_bench_def = build_demo_vt_s5_advanced_def();
-        app.benchmark_definitions.insert(460, demo_bench_def);
+        // Populate realistic Voltaic S5 Advanced (#460) & Intermediate (#458) definitions plus
+        // sample catalog entries so Benchmarks (Sheet, Potential, Easy Wins, History, Radar) and
+        // Inspector membership badges render rich synced + unsynced rankings with zero network calls.
+        app.benchmark_definitions.insert(460, build_demo_vt_s5_advanced_def());
+        app.benchmark_definitions.insert(458, build_demo_vt_s5_inter_def());
+        app.benchmark_catalog = Some(build_demo_benchmark_catalog());
         app.benchmarks_ui_state.selected_benchmark_idx = 0; // Voltaic S5
         app.benchmarks_ui_state.selected_difficulty_idx = 2; // Advanced
         app.benchmarks_ui_state.compare_friend = Some("RiddBTW".to_string());
@@ -310,6 +312,7 @@ impl KovaaksApp {
         app.benchmark_definitions = ro_db
             .load_all_benchmark_definitions_readonly()
             .unwrap_or_default();
+        app.benchmark_catalog = load_kovaaks_catalog_cache(source_data_dir);
         app.restore_saved_benchmark_selection();
         if let Some((_, _, bid)) = app.active_benchmark_profile_and_diff()
             && let Some(def) = app.benchmark_definitions.get(&bid)
@@ -527,11 +530,13 @@ impl KovaaksApp {
             benchmark_taxonomy: Arc::new(BenchmarkTaxonomy::default()),
             benchmarks_ui_state: benchmarks::BenchmarksViewState::default(),
             evaluated_benchmark: None,
+            benchmark_opportunities: BenchmarkOpportunityReport::default(),
             benchmark_rank_history_bid: None,
             benchmark_rank_history_runs: Vec::new(),
             benchmark_rank_history: BenchmarkRankHistory::default(),
             benchmark_catalog: None,
             benchmark_catalog_loading: false,
+            benchmark_catalog_auto_attempted: true,
             evxl_catalog_loading: false,
             evxl_catalog_auto_attempted: true,
             benchmark_sens_prefetch_in_progress: false,
@@ -970,6 +975,111 @@ fn build_demo_vt_s5_advanced_def() -> BenchmarkDefinition {
         fetched_at: 1_796_000_000,
         fetched_for_steam_id: Some("76561198000000001".to_string()),
     }
+}
+
+fn build_demo_vt_s5_inter_def() -> BenchmarkDefinition {
+    let ranks = vec![
+        BenchmarkRankMeta {
+            name: "Platinum".to_string(),
+            color: "#2FCFC2".to_string(),
+        },
+        BenchmarkRankMeta {
+            name: "Diamond".to_string(),
+            color: "#B9F2FF".to_string(),
+        },
+        BenchmarkRankMeta {
+            name: "Jade".to_string(),
+            color: "#85FA85".to_string(),
+        },
+        BenchmarkRankMeta {
+            name: "Master".to_string(),
+            color: "#EC44CA".to_string(),
+        },
+    ];
+    let mk = |name: &str, lid: &str, maxes: &[f64], score: f64| BenchmarkScenarioDef {
+        name: name.to_string(),
+        leaderboard_id: lid.to_string(),
+        rank_maxes: maxes.to_vec(),
+        api_score: Some(score),
+        api_leaderboard_rank: Some(410),
+    };
+    BenchmarkDefinition {
+        benchmark_id: 458,
+        ranks,
+        categories: vec![
+            BenchmarkApiCategory {
+                name: "Clicking".to_string(),
+                scenarios: vec![
+                    mk("VT Pasu Rasp Intermediate", "121", &[780.0, 860.0, 940.0, 1020.0], 955.0),
+                    mk("VT Bounceshot Intermediate", "128", &[700.0, 790.0, 880.0, 960.0], 892.0),
+                    mk("1w6ts reload v2", "119", &[110.0, 122.0, 134.0, 146.0], 138.0),
+                    mk("1wall 6targets small", "130", &[950.0, 1060.0, 1170.0, 1280.0], 1190.0),
+                    mk("Pokeball Wide Wall 4t Small", "129", &[90.0, 100.0, 110.0, 120.0], 112.0),
+                    mk("1w5ts Pasu Reload", "120", &[92.0, 104.0, 116.0, 128.0], 118.0),
+                ],
+            },
+            BenchmarkApiCategory {
+                name: "Tracking".to_string(),
+                scenarios: vec![
+                    mk("Centering I 180 no strafes", "123", &[2500.0, 2850.0, 3200.0, 3550.0], 3280.0),
+                    mk("Smooth Thin Strafes Raspberry", "122", &[2400.0, 2750.0, 3100.0, 3450.0], 3140.0),
+                    mk("Ground Plaza Voltaic", "125", &[820.0, 875.0, 920.0, 960.0], 926.0),
+                    mk("Air Nun AIO", "124", &[760.0, 830.0, 900.0, 970.0], 908.0),
+                    mk("Close Fast Strafes Invincible", "111", &[2600.0, 2950.0, 3300.0, 3650.0], 3350.0),
+                    mk("PGTI Voltaic", "112", &[1200.0, 1380.0, 1560.0, 1740.0], 1580.0),
+                ],
+            },
+            BenchmarkApiCategory {
+                name: "Switching".to_string(),
+                scenarios: vec![
+                    mk("B180T Voltaic", "108", &[88.0, 98.0, 108.0, 118.0], 110.0),
+                    mk("voxTargetSwitch Click", "113", &[102.0, 114.0, 126.0, 138.0], 129.0),
+                    mk("psalmTS Voltaic", "127", &[92.0, 104.0, 116.0, 128.0], 118.0),
+                    mk("patTargetSwitch Small No Reload", "126", &[86.0, 96.0, 106.0, 116.0], 108.0),
+                    mk("devTargetSwitch Goated", "114", &[96.0, 108.0, 120.0, 132.0], 121.0),
+                    mk("KinTS NR Extra Small", "118", &[74.0, 84.0, 94.0, 104.0], 92.0),
+                ],
+            },
+        ],
+        fetched_at: 1_796_000_000,
+        fetched_for_steam_id: Some("76561198000000001".to_string()),
+    }
+}
+
+fn build_demo_benchmark_catalog() -> Vec<KovaaksCatalogBenchmark> {
+    vec![
+        KovaaksCatalogBenchmark {
+            id: 459,
+            name: "Voltaic S5 Novice".to_string(),
+            description: "Voltaic Season 5 Novice".to_string(),
+            author: "Voltaic".to_string(),
+            play_count: 180_000,
+            algorithm: "vt-energy".to_string(),
+            scenarios: vec![
+                "VT Smoothsphere Novice S5".to_string(),
+                "Pasu Voltaic Easy".to_string(),
+                "1w4ts reload".to_string(),
+                "Tile Frenzy 180".to_string(),
+                "Pokeball Frenzy Auto 1w4ts".to_string(),
+                "B180T Voltaic".to_string(),
+            ],
+        },
+        KovaaksCatalogBenchmark {
+            id: 2335,
+            name: "Viscose Benchmarks S2 Easier".to_string(),
+            description: "Viscose Season 2 Easier".to_string(),
+            author: "Viscose".to_string(),
+            play_count: 64_000,
+            algorithm: "basic".to_string(),
+            scenarios: vec![
+                "ControlSphere Extra Small".to_string(),
+                "1w2ts smallflicks 60s".to_string(),
+                "Smooth Thin Strafes Raspberry".to_string(),
+                "Popcorn Goated Tracking Invincible".to_string(),
+                "KinTS NR Extra Small".to_string(),
+            ],
+        },
+    ]
 }
 
 fn build_demo_benchmark_runs() -> Vec<RunHistoryRow> {

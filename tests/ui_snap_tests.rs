@@ -161,6 +161,14 @@ fn wgpu_renders_all_primary_views_to_png_headlessly() {
             },
         ),
         (
+            "benchmarks_easy_wins",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::EasyWins,
+                ..Default::default()
+            },
+        ),
+        (
             "benchmarks_history",
             HeadlessViewOptions {
                 tab: ActiveTab::Benchmarks,
@@ -349,6 +357,38 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
             },
         ),
         (
+            "benchmarks-easy-wins",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::EasyWins,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-sheet",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Sheet,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-potential",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Potential,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-easy-wins",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::EasyWins,
+                ..Default::default()
+            },
+        ),
+        (
             "benchmarks-history",
             HeadlessViewOptions {
                 tab: ActiveTab::Benchmarks,
@@ -382,11 +422,19 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
         if label == "benchmarks-sheet" {
             let elite = find_node(&wide, "Elite (Unofficial)")
                 .expect("Benchmarks Elite difficulty chip should exist");
+            let easy_win =
+                find_node(&wide, "Easy Win").expect("Benchmarks Easy Win button should exist");
             let sync = find_node(&wide, "Sync").expect("Benchmarks Sync button should exist");
             assert!(
-                elite.rect.right() <= sync.rect.left() + 1.0,
-                "Benchmarks Row 1 difficulty pills overlapped Sync button ({:.1} > {:.1})",
+                elite.rect.right() <= easy_win.rect.left() + 1.0,
+                "Benchmarks Row 1 difficulty pills overlapped Easy Win button ({:.1} > {:.1})",
                 elite.rect.right(),
+                easy_win.rect.left()
+            );
+            assert!(
+                easy_win.rect.right() <= sync.rect.left() + 1.0,
+                "Benchmarks Row 1 Easy Win button overlapped Sync button ({:.1} > {:.1})",
+                easy_win.rect.right(),
                 sync.rect.left()
             );
             let radar = find_node(&wide, "Radar & Balance")
@@ -457,6 +505,30 @@ fn all_views_pass_automated_clickable_surface_audit() {
             HeadlessViewOptions {
                 tab: ActiveTab::AimerTwin,
                 twin_source: TwinSourceTab::Global,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-sheet",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Sheet,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-potential",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Potential,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks-easy-wins",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::EasyWins,
                 ..Default::default()
             },
         ),

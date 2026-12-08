@@ -28,7 +28,8 @@ use crate::api::{
 };
 use crate::benchmarks::{
     BenchmarkDefinition, KovaaksCatalogBenchmark, ProfileBenchmark, ScenarioTopMeta,
-    load_all_benchmark_profiles, save_evxl_catalog_profiles,
+    load_all_benchmark_profiles, load_kovaaks_catalog_cache, save_evxl_catalog_profiles,
+    save_kovaaks_catalog_cache,
 };
 use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
@@ -483,6 +484,7 @@ pub enum WorkerEvent {
     BenchmarksCacheLoaded {
         profiles: Vec<ProfileBenchmark>,
         definitions: HashMap<u64, BenchmarkDefinition>,
+        catalog: Option<Vec<KovaaksCatalogBenchmark>>,
     },
     BenchmarkDefinitionSynced {
         benchmark_id: u64,
@@ -870,9 +872,11 @@ pub fn spawn_load_benchmarks_cache(db: CacheDb, data_dir: PathBuf, notifier: UiN
         .spawn(move || {
             let profiles = load_all_benchmark_profiles(&data_dir);
             let definitions = db.load_all_benchmark_definitions().unwrap_or_default();
+            let catalog = load_kovaaks_catalog_cache(&data_dir);
             notifier.send(WorkerEvent::BenchmarksCacheLoaded {
                 profiles,
                 definitions,
+                catalog,
             });
         })
         .ok();
@@ -968,8 +972,13 @@ pub fn spawn_sync_benchmark_difficulties(
         .ok();
 }
 
-/// Fetch KovaaK's full public benchmark list (`/webapp-backend/benchmarks/benchmark-list`).
-pub fn spawn_fetch_benchmark_catalog(cancel: Arc<AtomicBool>, notifier: UiNotifier) {
+/// Fetch KovaaK's full public benchmark list (`/webapp-backend/benchmarks/benchmark-list`)
+/// and cache it in `<data_dir>/benchmarks/_kovaaks_catalog.json` for offline Total Potential scoring.
+pub fn spawn_fetch_benchmark_catalog(
+    data_dir: PathBuf,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
     std::thread::Builder::new()
         .name("kovaaks-bench-catalog".to_string())
         .spawn(move || {
@@ -977,6 +986,11 @@ pub fn spawn_fetch_benchmark_catalog(cancel: Arc<AtomicBool>, notifier: UiNotifi
                 Ok(client) => kovaaks_fetch_benchmark_catalog(client, &cancel).map_err(|e| e.to_string()),
                 Err(err) => Err(err.to_string()),
             };
+            if let Ok(ref list) = res
+                && let Err(err) = save_kovaaks_catalog_cache(&data_dir, list)
+            {
+                log::warn!("Could not cache KovaaK's benchmark catalog to disk: {err}");
+            }
             notifier.send(WorkerEvent::BenchmarkCatalogLoaded { catalog: res });
             release_unused_memory();
         })

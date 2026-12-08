@@ -104,6 +104,7 @@ const ALL_VIEWS: &[&str] = &[
     "twin-global",
     "benchmarks",
     "benchmarks-potential",
+    "benchmarks-easy-wins",
     "benchmarks-history",
     "benchmarks-radar",
     "settings",
@@ -128,6 +129,7 @@ PRESET VIEWS (--view <name> | --all):
   twin-global     Aimer Twin Finder (Global sub-view)
   benchmarks      Benchmarks tab (Interactive Sheet)
   benchmarks-potential Benchmarks tab (Benchmark Potential queue)
+  benchmarks-easy-wins Benchmarks tab (Easy Wins & Total Potential ranking)
   benchmarks-history   Benchmarks tab (Live Local-CSV Rank History)
   benchmarks-radar     Benchmarks tab (Radar & Subcategory Balance)
   settings        Settings modal over Tracker
@@ -407,6 +409,11 @@ fn preset_options(view: &str, cli: &CliArgs) -> Result<HeadlessViewOptions, Stri
         "benchmarks-potential" => HeadlessViewOptions {
             tab: ActiveTab::Benchmarks,
             benchmark_sub_tab: BenchmarkSubTab::Potential,
+            ..Default::default()
+        },
+        "benchmarks-easy-wins" => HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: BenchmarkSubTab::EasyWins,
             ..Default::default()
         },
         "benchmarks-history" => HeadlessViewOptions {
