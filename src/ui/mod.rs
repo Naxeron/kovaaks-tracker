@@ -1874,7 +1874,7 @@ impl KovaaksApp {
                     log::warn!("Could not save calibrated potential_profile.json: {err}");
                 }
                 self.status_text = format!(
-                    "Calibrated on {} runs ({} unpl, {} played) · MAE {} -> {} pts (unpl {:.0}%, center +{:.2} dL)",
+                    "Calibrated on {} runs ({} unpl, {} played) · MAE {} -> {} pts (unpl {:.0}%, center +{:.2} dL, fl {:.0}%, ovh {:.0}s)",
                     res.total_runs,
                     res.unplayed_runs,
                     res.played_runs,
@@ -1882,6 +1882,8 @@ impl KovaaksApp {
                     format_with_commas(res.new_mae.round() as i64),
                     res.profile.unplayed_capture_rate * 100.0,
                     res.profile.capture_logit_center,
+                    res.profile.capture_floor * 100.0,
+                    res.profile.duration_overhead_secs,
                 );
                 log::info!("{}", self.status_text);
                 self.potential_profile = res.profile;

@@ -78,10 +78,10 @@ fn default_capture_logit_center() -> f64 {
     1.55
 }
 fn default_capture_floor() -> f64 {
-    0.10
+    0.05
 }
 fn default_capture_span() -> f64 {
-    0.65
+    0.70
 }
 fn default_capture_scale() -> f64 {
     0.45
@@ -117,7 +117,7 @@ fn default_duration_min_factor() -> f64 {
     0.35
 }
 fn default_duration_max_factor() -> f64 {
-    2.5
+    2.0
 }
 fn default_aim_resid_prior() -> f64 {
     8.0
@@ -135,7 +135,7 @@ fn default_pb_age_half_life_days() -> f64 {
     90.0
 }
 fn default_score_prob_weight() -> f64 {
-    0.15
+    0.35
 }
 fn default_popularity_growth_weight() -> f64 {
     0.08
@@ -735,12 +735,12 @@ impl PotentialProfile {
         self.unplayed_capture_rate = clean_clamp(self.unplayed_capture_rate, 0.25, 1.25, 0.75);
         self.capture_logit_center = clean_clamp(self.capture_logit_center, 0.40, 2.80, 1.55);
 
-        self.capture_floor = clean_clamp(self.capture_floor, 0.01, 0.60, 0.10);
+        self.capture_floor = clean_clamp(self.capture_floor, 0.01, 0.60, default_capture_floor());
         self.capture_span = clean_clamp(
             self.capture_span,
             0.05,
             (1.0 - self.capture_floor).max(0.05),
-            0.65,
+            default_capture_span(),
         );
         self.capture_scale = clean_clamp(self.capture_scale, 0.10, 2.0, 0.45);
         self.tie_wall_min_ahead = self.tie_wall_min_ahead.clamp(1, 5_000);
@@ -758,14 +758,14 @@ impl PotentialProfile {
         self.readiness_center = clean_clamp(self.readiness_center, 0.70, 0.99, 0.91);
         self.readiness_scale = clean_clamp(self.readiness_scale, 0.02, 0.30, 0.08);
         self.duration_min_factor = clean_clamp(self.duration_min_factor, 0.10, 1.0, 0.35);
-        self.duration_max_factor = clean_clamp(self.duration_max_factor, 1.0, 5.0, 2.5);
+        self.duration_max_factor = clean_clamp(self.duration_max_factor, 1.0, 5.0, default_duration_max_factor());
         self.aim_resid_prior = clean_clamp(self.aim_resid_prior, 1.0, 100.0, 8.0);
         self.friend_overlap_prior = clean_clamp(self.friend_overlap_prior, 1.0, 200.0, 20.0);
         self.friend_var_floor = clean_clamp(self.friend_var_floor, 0.01, 2.0, 0.08);
 
         self.pb_age_weight = clean_clamp(self.pb_age_weight, 0.0, 1.0, 0.10);
         self.pb_age_half_life_days = clean_clamp(self.pb_age_half_life_days, 7.0, 730.0, 90.0);
-        self.score_prob_weight = clean_clamp(self.score_prob_weight, 0.0, 1.0, 0.15);
+        self.score_prob_weight = clean_clamp(self.score_prob_weight, 0.0, 1.0, default_score_prob_weight());
         self.popularity_growth_weight = clean_clamp(self.popularity_growth_weight, 0.0, 1.0, 0.08);
         self.abort_friction_weight = clean_clamp(self.abort_friction_weight, 0.0, 1.0, 0.15);
         self.friend_dispersion_weight = clean_clamp(self.friend_dispersion_weight, -0.5, 0.5, 0.0);
@@ -881,8 +881,50 @@ pub fn played_capture_probability_curved(
     (floor + span * sigmoid((logit_gap - center) / s)).clamp(0.01, 1.0)
 }
 
-/// Fit `unplayed_capture_rate` and `capture_logit_center` directly from logged `local_run`
-/// `score_events` with Bayesian shrinkage toward the prior defaults so small sample sizes stay stable.
+/// Pool prior logit-gap capture odds with empirical `P(next_score > PB)` from clean local runs
+/// using a sample-size-ramped logarithmic opinion pool (`prior^(1 - w) * emp^w`) so consistent
+/// deep-cold misses (`emp_prob ~ 1%`) break dry-run traps while near-PB runs stay viable.
+pub(crate) fn blend_capture_with_empirical_prob(
+    prior_cap: f64,
+    emp_prob: f64,
+    clean_runs: u32,
+    score_prob_weight: f64,
+) -> f64 {
+    if score_prob_weight <= 0.0 || !emp_prob.is_finite() {
+        return prior_cap.clamp(0.01, 1.0);
+    }
+    let sample_ramp = 1.0 + 0.8 * ((clean_runs.saturating_sub(3) as f64) / 4.0).clamp(0.0, 1.0);
+    let eff_w = (score_prob_weight * sample_ramp).clamp(0.0, 0.85);
+    let p_prior = prior_cap.clamp(0.005, 1.0);
+    let p_emp = emp_prob.clamp(0.005, 0.95);
+    (p_prior.powf(1.0 - eff_w) * p_emp.powf(eff_w)).clamp(0.01, 1.0)
+}
+
+/// Compute PB readiness multiplier from `recent_median / true_pb` and clean sample count.
+/// Positive boosts remain bounded at `+1.0` scale unit, while deep cold misses (`ratio < center - scale`)
+/// extend down to `-2.5` scale units so 70%-of-PB openers dampen immediately instead of saturating flat.
+pub(crate) fn compute_readiness_factor(
+    ratio: f64,
+    sample_count: u32,
+    profile: &PotentialProfile,
+) -> f64 {
+    if profile.readiness_weight <= 0.0 || !ratio.is_finite() {
+        return 1.0;
+    }
+    let raw_delta = (ratio - profile.readiness_center) / profile.readiness_scale.max(0.02);
+    let delta = raw_delta.clamp(-2.5, 1.0);
+    let min_conf = if raw_delta < -1.0 { 0.50 } else { 0.35 };
+    let conf = if sample_count > 0 {
+        (sample_count as f64 / 3.0).clamp(min_conf, 1.0)
+    } else {
+        1.0
+    };
+    (1.0 + profile.readiness_weight * conf * delta).clamp(0.50, 1.50)
+}
+
+/// Fit `unplayed_capture_rate`, `(capture_logit_center, capture_floor)`, and empirical
+/// `duration_overhead_secs` directly from logged `local_run` `score_events` with Bayesian
+/// shrinkage toward prior defaults so small sample sizes stay stable.
 pub fn calibrate_profile_from_events(
     base: &PotentialProfile,
     events: &[ScoreEventRecord],
@@ -891,12 +933,19 @@ pub fn calibrate_profile_from_events(
     let mut unpl_gain = 0.0f64;
     let mut unplayed_runs = 0usize;
     let mut played_obs: Vec<(f64, f64, f64)> = Vec::new(); // (raw_gap, dL, gain)
+    let mut overheads: Vec<f64> = Vec::new();
     let mut old_ae_sum = 0.0f64;
     let mut valid_rows: Vec<(bool, f64, f64, f64)> = Vec::new(); // (is_unpl, raw_gap, dL, gain)
 
     for ev in events {
         if ev.trigger != "local_run" || ev.entries_after <= 0 {
             continue;
+        }
+        if let Some(ovh) = ev.overhead_secs
+            && ovh.is_finite()
+            && (0.0..=180.0).contains(&ovh)
+        {
+            overheads.push(ovh);
         }
         let (Some(pred_before), Some(exp_pct)) = (ev.potential_before, ev.expected_pct_before)
         else {
@@ -916,8 +965,26 @@ pub fn calibrate_profile_from_events(
             let Some(cur_pct) = calculate_rank_percentile(rb, ev.entries_after) else {
                 continue;
             };
-            let dl = logit(exp_pct / 100.0) - logit(cur_pct / 100.0);
-            let raw_gap = (rb as f64 - target_rank).max(1.0);
+            // Match live `evaluate_scenario` pre-Jensen `dL = expected_logit - logit(cur_pct)`
+            // whenever `breakdown_before_json` is available; fall back to `expected_pct_before`
+            // for legacy pre-Jensen events.
+            let bd_opt = ev
+                .breakdown_before_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<PotentialBreakdown>(raw).ok());
+            let dl = bd_opt
+                .as_ref()
+                .and_then(|bd| {
+                    bd.logit_gap.filter(|v| v.is_finite()).or_else(|| {
+                        (bd.expected_logit.is_finite() && bd.expected_logit != 0.0)
+                            .then(|| bd.expected_logit - logit(cur_pct / 100.0))
+                    })
+                })
+                .unwrap_or_else(|| logit(exp_pct / 100.0) - logit(cur_pct / 100.0));
+            let headroom = (rb - 1).max(0) as f64;
+            let raw_gap = (rb as f64 - target_rank)
+                .max(headroom * base.stretch_floor)
+                .max(1.0);
             played_obs.push((raw_gap, dl, gain));
             valid_rows.push((false, raw_gap, dl, gain));
         } else {
@@ -946,41 +1013,68 @@ pub fn calibrate_profile_from_events(
         base.unplayed_capture_rate
     };
 
-    // 2. Regularized grid-search for `capture_logit_center` on played runs (prior 1.55).
+    // 2. Joint regularized MSE grid-search for `(capture_logit_center, capture_floor)` on played runs,
+    //    preserving the profile's upper capture asymptote (`floor + span`).
     let played_runs = played_obs.len();
-    let cal_center = if played_runs >= 4 {
+    let cap_ceiling = (base.capture_floor + base.capture_span).clamp(0.25, 1.0);
+    let (cal_center, cal_floor, cal_span) = if played_runs >= 4 {
         let avg_g2 = played_obs.iter().map(|(g, _, _)| g * g).sum::<f64>() / played_runs as f64;
         let reg_scale = (5.0 / (played_runs as f64 + 5.0)) * avg_g2 * 0.04;
+        let floor_grid = [0.04, 0.05, 0.07, 0.10, 0.14];
         let mut best_c = default_capture_logit_center();
+        let mut best_fl = default_capture_floor().min((cap_ceiling - 0.10).max(0.04));
         let mut best_loss = f64::INFINITY;
-        for step in 0..=40 {
-            let c = 0.60 + step as f64 * 0.05; // 0.60 ..= 2.60
-            let mse = played_obs
-                .iter()
-                .map(|&(gap, dl, gain)| {
-                    let pred = gap
-                        * played_capture_probability_curved(
-                            dl,
-                            c,
-                            base.capture_floor,
-                            base.capture_span,
-                            base.capture_scale,
-                        );
-                    let err = pred - gain;
-                    err * err
-                })
-                .sum::<f64>()
-                / played_runs as f64;
-            let reg = reg_scale * (c - default_capture_logit_center()).powi(2);
-            let loss = mse + reg;
-            if loss < best_loss {
-                best_loss = loss;
-                best_c = c;
+        for &fl in &floor_grid {
+            if fl > cap_ceiling - 0.10 {
+                continue;
+            }
+            let sp = (cap_ceiling - fl).max(0.05);
+            for step in 0..=44 {
+                let c = 0.60 + step as f64 * 0.05; // 0.60 ..= 2.80
+                let mse = played_obs
+                    .iter()
+                    .map(|&(gap, dl, gain)| {
+                        let pred = gap
+                            * played_capture_probability_curved(
+                                dl,
+                                c,
+                                fl,
+                                sp,
+                                base.capture_scale,
+                            );
+                        let err = pred - gain;
+                        err * err
+                    })
+                    .sum::<f64>()
+                    / played_runs as f64;
+                let reg_c = reg_scale * (c - default_capture_logit_center()).powi(2);
+                let reg_fl =
+                    reg_scale * 3.0 * ((fl - default_capture_floor()) / 0.05).powi(2);
+                let loss = mse + reg_c + reg_fl;
+                if loss < best_loss {
+                    best_loss = loss;
+                    best_c = c;
+                    best_fl = fl;
+                }
             }
         }
-        (best_c * 100.0).round() / 100.0
+        let c_round = (best_c * 100.0).round() / 100.0;
+        let fl_round = (best_fl * 100.0).round() / 100.0;
+        let sp_round = ((cap_ceiling - fl_round).max(0.05) * 100.0).round() / 100.0;
+        (c_round, fl_round, sp_round)
     } else {
-        base.capture_logit_center
+        (base.capture_logit_center, base.capture_floor, base.capture_span)
+    };
+
+    // 3. Bayesian-shrunk empirical turnaround overhead (prior 15s with pseudo-count 5 runs).
+    let cal_ovh = if overheads.len() >= 5
+        && let Some(med) = crate::stats::median_f64(&overheads)
+    {
+        let n = overheads.len() as f64;
+        let shrunk = (n * med + 5.0 * default_duration_overhead_secs()) / (n + 5.0);
+        (shrunk.clamp(5.0, 60.0) * 2.0).round() / 2.0
+    } else {
+        base.duration_overhead_secs
     };
 
     let new_ae_sum: f64 = valid_rows
@@ -993,8 +1087,8 @@ pub fn calibrate_profile_from_events(
                     * played_capture_probability_curved(
                         dl,
                         cal_center,
-                        base.capture_floor,
-                        base.capture_span,
+                        cal_floor,
+                        cal_span,
                         base.capture_scale,
                     )
             };
@@ -1004,13 +1098,25 @@ pub fn calibrate_profile_from_events(
 
     let mut calibrated = base.clone();
     calibrated.name = "Calibrated Climb".to_string();
-    calibrated.note = Some(format!(
-        "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{cal_center:.2})",
-        cal_unpl * 100.0
-    ));
+    calibrated.note = Some(if overheads.len() >= 5 {
+        format!(
+            "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{cal_center:.2}, fl {:.0}%, ovh {cal_ovh:.0}s)",
+            cal_unpl * 100.0,
+            cal_floor * 100.0,
+        )
+    } else {
+        format!(
+            "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{cal_center:.2}, fl {:.0}%)",
+            cal_unpl * 100.0,
+            cal_floor * 100.0,
+        )
+    });
     calibrated.played_capture_weight = 1.0;
     calibrated.unplayed_capture_rate = (cal_unpl * 1000.0).round() / 1000.0;
     calibrated.capture_logit_center = cal_center;
+    calibrated.capture_floor = cal_floor;
+    calibrated.capture_span = cal_span;
+    calibrated.duration_overhead_secs = cal_ovh;
     calibrated = calibrated.sanitized();
 
     Ok(CalibrationResult {
@@ -2204,8 +2310,15 @@ impl PotentialModel {
             if self.profile.score_prob_weight > 0.0
                 && let Some(emp_prob) = bd.empirical_pb_prob
             {
-                let sw = self.profile.score_prob_weight;
-                rc = (1.0 - sw) * rc + sw * emp_prob;
+                let clean_n = lstats
+                    .map(|ls| ls.pb_observations.max(ls.clean_recent_scores.len() as u32))
+                    .unwrap_or(3);
+                rc = blend_capture_with_empirical_prob(
+                    rc,
+                    emp_prob,
+                    clean_n,
+                    self.profile.score_prob_weight,
+                );
             }
             rc
         } else {
@@ -2456,13 +2569,8 @@ impl PotentialModel {
                 {
                     let ratio = (med / best).clamp(0.0, 1.2);
                     bd.readiness_ratio = Some(ratio);
-                    if self.profile.readiness_weight > 0.0 {
-                        let conf = (ls.recent_sample_count as f64 / 3.0).clamp(0.35, 1.0);
-                        let delta = ((ratio - self.profile.readiness_center)
-                            / self.profile.readiness_scale)
-                            .clamp(-1.0, 1.0);
-                        bd.readiness_factor = 1.0 + self.profile.readiness_weight * conf * delta;
-                    }
+                    bd.readiness_factor =
+                        compute_readiness_factor(ratio, ls.recent_sample_count, &self.profile);
                 }
 
                 // Active trend: sparse histories (<5 clean samples) stay neutral.
@@ -3459,5 +3567,31 @@ mod tests {
             p1.content_hash(None, None),
             p1.content_hash(Some("default_potential * 1.1"), None)
         );
+    }
+
+    #[test]
+    fn empirical_prob_pooling_and_asymmetric_readiness_break_dry_traps() {
+        // Weight = 0 leaves prior capture untouched.
+        assert!((blend_capture_with_empirical_prob(0.32, 0.01, 5, 0.0) - 0.32).abs() < 1e-9);
+
+        // Deep-cold 1% empirical PB chance sharply dampens prior 32% capture and intensifies with runs.
+        let p3 = blend_capture_with_empirical_prob(0.32, 0.01, 3, 0.35);
+        let p7 = blend_capture_with_empirical_prob(0.32, 0.01, 7, 0.35);
+        assert!(p3 < 0.12, "3-run 1% empirical PB odds should drop 32% capture below 12%, got {p3}");
+        assert!(p7 < p3 * 0.5, "7-run 1% odds should dampen much harder than 3-run ({p7} vs {p3})");
+
+        // Near-PB runs (~25% empirical PB chance) remain viable so genuine retries are preserved.
+        let p_near = blend_capture_with_empirical_prob(0.32, 0.25, 3, 0.35);
+        assert!(p_near > 0.27, "near-PB 25% odds should remain viable, got {p_near}");
+
+        // Asymmetric readiness distinguishes 70%-of-PB cold openers from mild 83% warm-up misses
+        // while keeping hot boosts bounded.
+        let prof = PotentialProfile::default();
+        let rf_hot = compute_readiness_factor(1.05, 3, &prof);
+        let rf_mild = compute_readiness_factor(0.83, 1, &prof);
+        let rf_cold = compute_readiness_factor(0.70, 1, &prof);
+        assert!(rf_hot <= 1.0 + prof.readiness_weight + 1e-9);
+        assert!(rf_cold < rf_mild - 0.10, "70% cold miss ({rf_cold}) must penalize more than 83% ({rf_mild})");
+        assert!(rf_cold >= 0.75 && rf_cold <= 0.85, "single cold run stays recoverable: {rf_cold}");
     }
 }

@@ -582,15 +582,30 @@ pub fn format_duration_compact(secs: f64) -> String {
     }
 }
 
-fn event_expected_pts_per_run(ev: &ScoreEventRecord) -> Option<f64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EventPredTier {
+    /// Modern event with explicit physical `expected_pts_per_run`.
+    ExactEpr,
+    /// Pre-`expected_pts_per_run` event with a structured `PotentialBreakdown`.
+    BreakdownFallback,
+    /// Legacy event with only `potential_before` (often uncalibrated priority points).
+    LegacyPotential,
+}
+
+fn event_expected_pts_per_run(ev: &ScoreEventRecord) -> Option<(f64, EventPredTier)> {
     if let Some(raw_bd) = ev.breakdown_before_json.as_deref()
         && let Ok(bd) = serde_json::from_str::<PotentialBreakdown>(raw_bd)
     {
         if bd.expected_pts_per_run.is_finite() && bd.expected_pts_per_run > 0.0 {
-            return Some(bd.expected_pts_per_run);
+            return Some((bd.expected_pts_per_run, EventPredTier::ExactEpr));
         }
         // Back-compatibility for historical events logged before `expected_pts_per_run` existed.
-        let mut base = (bd.base_gain_pts.max(0) as f64) * bd.capture_factor.clamp(0.01, 1.25);
+        let cap = if bd.raw_capture_prob.is_finite() && bd.raw_capture_prob > 0.0 {
+            bd.raw_capture_prob.clamp(0.01, 1.25)
+        } else {
+            bd.capture_factor.clamp(0.01, 1.25)
+        };
+        let mut base = (bd.base_gain_pts.max(0) as f64) * cap;
         if bd.tie_wall_bonus > 0 {
             base += bd.tie_wall_bonus as f64;
         }
@@ -602,12 +617,55 @@ fn event_expected_pts_per_run(ev: &ScoreEventRecord) -> Option<f64> {
             * bd.trend_factor.clamp(0.5, 1.5)
             * bd.pb_age_factor.clamp(0.5, 2.0);
         if phys.is_finite() && phys > 0.0 {
-            return Some(phys);
+            return Some((phys, EventPredTier::BreakdownFallback));
         }
     }
     ev.potential_before
         .filter(|&p| p > 0)
-        .map(|p| p as f64)
+        .map(|p| (p as f64, EventPredTier::LegacyPotential))
+}
+
+#[derive(Default)]
+struct TieredBucket {
+    exact: (f64, f64, usize),    // (pred_sum, act_sum, count)
+    breakdown: (f64, f64, usize),
+    legacy: (f64, f64, usize),
+}
+
+impl TieredBucket {
+    fn push(&mut self, pred: f64, act: f64, tier: EventPredTier) {
+        let slot = match tier {
+            EventPredTier::ExactEpr => &mut self.exact,
+            EventPredTier::BreakdownFallback => &mut self.breakdown,
+            EventPredTier::LegacyPotential => &mut self.legacy,
+        };
+        slot.0 += pred;
+        slot.1 += act;
+        slot.2 += 1;
+    }
+
+    /// Prefer exact modern `expected_pts_per_run` events once `>= 8` exist; otherwise
+    /// prefer structured breakdowns (`>= 8`) over legacy `potential_before` fallbacks so
+    /// uncalibrated historical runs do not poison realization ratios.
+    fn select(&self) -> (f64, f64, usize) {
+        const MIN_TIER_SAMPLES: usize = 8;
+        if self.exact.2 >= MIN_TIER_SAMPLES {
+            return self.exact;
+        }
+        let modern_n = self.exact.2 + self.breakdown.2;
+        if modern_n >= MIN_TIER_SAMPLES {
+            return (
+                self.exact.0 + self.breakdown.0,
+                self.exact.1 + self.breakdown.1,
+                modern_n,
+            );
+        }
+        (
+            self.exact.0 + self.breakdown.0 + self.legacy.0,
+            self.exact.1 + self.breakdown.1 + self.legacy.1,
+            modern_n + self.legacy.2,
+        )
+    }
 }
 
 /// Derive Bayesian-shrunk realization ratios and empirical turnaround overhead from `local_run` events.
@@ -621,30 +679,22 @@ pub fn calibrate_grind_from_events(
         15.0
     };
 
-    let mut unpl_pred = 0.0f64;
-    let mut unpl_act = 0.0f64;
-    let mut unpl_n = 0usize;
-    let mut play_pred = 0.0f64;
-    let mut play_act = 0.0f64;
-    let mut play_n = 0usize;
+    let mut unpl_bucket = TieredBucket::default();
+    let mut play_bucket = TieredBucket::default();
     let mut overheads: Vec<f64> = Vec::new();
 
     for ev in events {
         if ev.trigger != "local_run" || ev.entries_after <= 0 {
             continue;
         }
-        if let Some(pred) = event_expected_pts_per_run(ev)
+        if let Some((pred, tier)) = event_expected_pts_per_run(ev)
             && pred > 0.0
         {
             let act = ev.climb_points_delta.max(0) as f64;
             if ev.rank_before.is_none() {
-                unpl_pred += pred;
-                unpl_act += act;
-                unpl_n += 1;
+                unpl_bucket.push(pred, act, tier);
             } else {
-                play_pred += pred;
-                play_act += act;
-                play_n += 1;
+                play_bucket.push(pred, act, tier);
             }
         }
         if let Some(ovh) = ev.overhead_secs
@@ -654,6 +704,9 @@ pub fn calibrate_grind_from_events(
             overheads.push(ovh);
         }
     }
+
+    let (unpl_pred, unpl_act, unpl_n) = unpl_bucket.select();
+    let (play_pred, play_act, play_n) = play_bucket.select();
 
     const UNPL_PRIOR_RUNS: f64 = 8.0;
     const PLAY_PRIOR_RUNS: f64 = 10.0;

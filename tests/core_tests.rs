@@ -4734,3 +4734,297 @@ fn test_stream_top_meta_and_potential_v3_upgrades() {
     };
     assert_eq!(tm, &compact_copy);
 }
+
+#[test]
+fn test_calibration_uses_live_jensen_dl_calibrates_overhead_and_resists_legacy_grind_poison() {
+    use chrono::NaiveDate;
+    use kovaaks_tracker::db::{ScenarioRecord, ScoreEventRecord, ScoreRecord, UserScore};
+    use kovaaks_tracker::eval::{EvalDataset, evaluate_model, optimize_profile};
+    use kovaaks_tracker::potential::{
+        PotentialBreakdown, PotentialProfile, calibrate_profile_from_events,
+    };
+    use kovaaks_tracker::table::calibrate_grind_from_events;
+
+    // 1. Calibration honors pre-Jensen `bd.logit_gap` from `breakdown_before_json`, calibrates
+    //    `capture_floor` + `capture_span` jointly, and auto-calibrates empirical `duration_overhead_secs`.
+    let make_played_events = |with_jensen_bd: bool| -> Vec<ScoreEventRecord> {
+        let mut out = Vec::new();
+        // 4 unplayed runs at ~80% realization + 28s overhead.
+        for i in 0..4 {
+            out.push(ScoreEventRecord {
+                recorded_at: 1_760_000_000 + i * 90,
+                lid: format!("u_{i}"),
+                scenario_name: format!("Unpl {i}"),
+                trigger: "local_run".to_string(),
+                entries_after: 5_000,
+                rank_before: None,
+                rank_after: 1_400,
+                score_after: "100".to_string(),
+                climb_points_delta: 3_600,
+                net_points_delta: 3_600,
+                potential_before: Some(3_400),
+                expected_pct_before: Some(90.0),
+                run_duration_secs: Some(60.0),
+                overhead_secs: Some(28.0),
+                ..Default::default()
+            });
+        }
+        // 6 played dry runs where post-Jensen `expected_pct = 98.8%` vs `cur = 97.5%` gives
+        // `dl_cal = +0.75`, while live pre-Jensen `bd.logit_gap = +1.55`!
+        for i in 0..6 {
+            let bd_json = with_jensen_bd.then(|| {
+                serde_json::to_string(&PotentialBreakdown {
+                    expected_pct: 98.8,
+                    expected_logit: 5.21,
+                    current_pct: Some(97.5),
+                    logit_gap: Some(1.55),
+                    base_gain_pts: 1_300,
+                    capture_factor: 0.30,
+                    raw_capture_prob: 0.30,
+                    expected_pts_per_run: 390.0,
+                    ..Default::default()
+                })
+                .unwrap()
+            });
+            out.push(ScoreEventRecord {
+                recorded_at: 1_760_001_000 + i * 90,
+                lid: format!("dry_{i}"),
+                scenario_name: format!("MegaDry {i}"),
+                trigger: "local_run".to_string(),
+                entries_after: 100_000,
+                rank_before: Some(2_500),
+                rank_after: 2_500,
+                score_before: Some("100".to_string()),
+                score_after: "90".to_string(),
+                climb_points_delta: 0,
+                net_points_delta: 0,
+                potential_before: Some(400),
+                expected_pct_before: Some(98.8),
+                breakdown_before_json: bd_json,
+                run_duration_secs: Some(60.0),
+                overhead_secs: Some(28.0),
+                ..Default::default()
+            });
+        }
+        // 4 played PB hits where `dl_cal = +1.55` while live pre-Jensen `bd.logit_gap = +2.35`!
+        for i in 0..4 {
+            let bd_json = with_jensen_bd.then(|| {
+                serde_json::to_string(&PotentialBreakdown {
+                    expected_pct: 95.0,
+                    expected_logit: 3.74,
+                    current_pct: Some(80.0),
+                    logit_gap: Some(2.35),
+                    base_gain_pts: 1_500,
+                    capture_factor: 0.55,
+                    raw_capture_prob: 0.55,
+                    expected_pts_per_run: 825.0,
+                    ..Default::default()
+                })
+                .unwrap()
+            });
+            out.push(ScoreEventRecord {
+                recorded_at: 1_760_002_000 + i * 90,
+                lid: format!("hit_{i}"),
+                scenario_name: format!("BigHit {i}"),
+                trigger: "local_run".to_string(),
+                entries_after: 10_000,
+                rank_before: Some(2_000),
+                rank_after: 1_000,
+                score_before: Some("80".to_string()),
+                score_after: "100".to_string(),
+                climb_points_delta: 1_000,
+                net_points_delta: 1_000,
+                potential_before: Some(900),
+                expected_pct_before: Some(95.0),
+                breakdown_before_json: bd_json,
+                run_duration_secs: Some(60.0),
+                overhead_secs: Some(28.0),
+                ..Default::default()
+            });
+        }
+        out
+    };
+
+    let base = PotentialProfile::default();
+    let cal_no_bd = calibrate_profile_from_events(&base, &make_played_events(false)).unwrap();
+    let cal_with_bd = calibrate_profile_from_events(&base, &make_played_events(true)).unwrap();
+    assert!(
+        cal_with_bd.profile.capture_logit_center > cal_no_bd.profile.capture_logit_center + 0.35,
+        "using live pre-Jensen bd.logit_gap must shift center up to match live dL ({:.2} vs {:.2})",
+        cal_with_bd.profile.capture_logit_center,
+        cal_no_bd.profile.capture_logit_center
+    );
+    assert!(
+        ((cal_with_bd.profile.capture_floor + cal_with_bd.profile.capture_span)
+            - (base.capture_floor + base.capture_span))
+            .abs()
+            < 0.02,
+        "joint floor calibration must preserve upper capture asymptote"
+    );
+    assert!(
+        cal_with_bd.profile.duration_overhead_secs > 23.0
+            && cal_with_bd.profile.duration_overhead_secs <= 28.0,
+        "empirical 28s overhead should pull duration_overhead_secs from 15s toward ~25s, got {}",
+        cal_with_bd.profile.duration_overhead_secs
+    );
+
+    // 2. `calibrate_grind_from_events` isolates modern `expected_pts_per_run` runs (>= 8) from
+    //    legacy inflated `potential_before` rows so `played_ratio` is never poisoned to 0.35.
+    let mut mixed_events = Vec::new();
+    for i in 0..20 {
+        mixed_events.push(ScoreEventRecord {
+            recorded_at: 1_750_000_000 + i * 60,
+            lid: format!("leg_{i}"),
+            scenario_name: format!("Legacy {i}"),
+            trigger: "local_run".to_string(),
+            entries_after: 80_000,
+            rank_before: Some(10_000),
+            rank_after: 10_000,
+            score_after: "100".to_string(),
+            climb_points_delta: 0,
+            net_points_delta: 0,
+            potential_before: Some(15_000), // legacy inflated pot without breakdown_before_json
+            ..Default::default()
+        });
+    }
+    for i in 0..10 {
+        let modern_bd = serde_json::to_string(&PotentialBreakdown {
+            expected_pts_per_run: 1_000.0,
+            ..Default::default()
+        })
+        .unwrap();
+        mixed_events.push(ScoreEventRecord {
+            recorded_at: 1_760_000_000 + i * 60,
+            lid: format!("mod_{i}"),
+            scenario_name: format!("Modern {i}"),
+            trigger: "local_run".to_string(),
+            entries_after: 10_000,
+            rank_before: Some(2_000),
+            rank_after: 1_300,
+            score_after: "100".to_string(),
+            climb_points_delta: 700,
+            net_points_delta: 700,
+            potential_before: Some(1_100),
+            breakdown_before_json: Some(modern_bd),
+            overhead_secs: Some(26.0),
+            ..Default::default()
+        });
+    }
+    let grind_cal = calibrate_grind_from_events(&mixed_events, 15.0);
+    assert_eq!(
+        grind_cal.played_samples, 10,
+        "should use only the 10 exact modern EPR samples, ignoring 20 legacy rows"
+    );
+    assert!(
+        grind_cal.played_ratio > 0.78 && grind_cal.played_ratio < 0.92,
+        "modern played_ratio should reflect 0.70 empirical shrunk toward 1.0 (~0.85), got {}",
+        grind_cal.played_ratio
+    );
+
+    // 3. Stage-2 RMSE optimizer does not collapse zero-inflated played expectations to 0.
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    for i in 0..24 {
+        let lid = format!("opt_{i}");
+        let entries = 2_000 + i as i64 * 1_500;
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("1w6ts opt {i}"),
+            entries,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+            top_meta: None,
+        });
+        scores.insert(
+            lid,
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: (entries as f64 * 0.12).round().max(1.0) as i64,
+                    score: "100".to_string(),
+                    date: "2026-06-01".to_string(),
+                }),
+                friends: vec![],
+            },
+        );
+    }
+    // 30 played events at dL = +2.0, gap = 3,000: 70% dry (0 pts), 30% hit (+3,000 pts -> mean 900).
+    let mut opt_events = Vec::new();
+    for i in 0..30 {
+        let hit = i % 10 < 3;
+        let bd_json = serde_json::to_string(&PotentialBreakdown {
+            expected_pct: 95.0,
+            expected_logit: 2.944,
+            current_pct: Some(72.0),
+            logit_gap: Some(2.0),
+            base_gain_pts: 3_000,
+            capture_factor: 0.30,
+            raw_capture_prob: 0.30,
+            expected_pts_per_run: 900.0,
+            leverage_factor: 1.0,
+            duration_secs: Some(60.0),
+            duration_factor: 1.0,
+            readiness_factor: 1.0,
+            trend_factor: 1.0,
+            plateau_factor: 1.0,
+            effort_factor: 1.0,
+            pb_age_factor: 1.0,
+            abort_factor: 1.0,
+            popularity_factor: 1.0,
+            benchmark_boost_factor: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        opt_events.push(ScoreEventRecord {
+            recorded_at: 1_760_100_000 + i * 75,
+            lid: format!("opt_{}", i % 24),
+            scenario_name: format!("1w6ts opt {}", i % 24),
+            trigger: "local_run".to_string(),
+            entries_after: 13_000,
+            rank_before: Some(3_650), // gap to 95% (#650) = 3,000
+            rank_after: if hit { 650 } else { 3_650 },
+            score_before: Some("80".to_string()),
+            score_after: if hit { "110" } else { "79" }.to_string(),
+            climb_points_delta: if hit { 3_000 } else { 0 },
+            net_points_delta: if hit { 3_000 } else { 0 },
+            potential_before: Some(900),
+            expected_pct_before: Some(95.0),
+            breakdown_before_json: Some(bd_json),
+            run_duration_secs: Some(60.0),
+            overhead_secs: Some(20.0),
+            ..Default::default()
+        });
+    }
+    let ds = EvalDataset {
+        scenarios,
+        scores,
+        local_stats: HashMap::new(),
+        zombies: HashSet::new(),
+        user_played_lids: HashSet::new(),
+        hidden_lids: HashSet::new(),
+        local_run_events: opt_events,
+        profile_snapshots: Vec::new(),
+        recent_user_actions: Vec::new(),
+        reference_date: NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
+        benchmark_taxonomy: None,
+    };
+    let opt = optimize_profile(&ds, &PotentialProfile::default());
+    let eval_after = evaluate_model(&ds, &opt.optimized_profile, None, None, 10);
+    assert!(eval_after.replay.candidate_replay_rmse.is_some());
+    // Under L1 MAE on 70% zeros, capture_logit_center would peg at 2.75 and floor at 0.03;
+    // under proper-scoring RMSE, predicted capture at dL=2.0 stays right near the true 30% mean!
+    let cap_at_2 = kovaaks_tracker::potential::played_capture_probability_curved(
+        2.0,
+        opt.optimized_profile.capture_logit_center,
+        opt.optimized_profile.capture_floor,
+        opt.optimized_profile.capture_span,
+        opt.optimized_profile.capture_scale,
+    );
+    assert!(
+        cap_at_2 >= 0.20 && cap_at_2 <= 0.45,
+        "RMSE optimizer should keep capture@dL=2.0 near true 30% mean instead of collapsing to 0, got {cap_at_2:.3} (center={}, floor={})",
+        opt.optimized_profile.capture_logit_center,
+        opt.optimized_profile.capture_floor
+    );
+}
