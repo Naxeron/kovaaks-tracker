@@ -643,13 +643,19 @@ fn render_friend_rankings_card(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         hdr.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
-        hdr.add_sized([cols.rank, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.name, 16.0], egui::Label::new(theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.score, 16.0], egui::Label::new(theme::bold_text(score_hdr, 10.5, accent)).truncate());
-        hdr.add_sized([cols.shared, 16.0], egui::Label::new(theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.gap, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.rmse, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.dna, 16.0], egui::Label::new(theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY)).truncate());
+        let hdr_lbl = |text: RichText| {
+            egui::Label::new(text)
+                .truncate()
+                .selectable(false)
+                .sense(Sense::empty())
+        };
+        hdr.add_sized([cols.rank, 16.0], hdr_lbl(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.name, 16.0], hdr_lbl(theme::bold_text("Friend", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.score, 16.0], hdr_lbl(theme::bold_text(score_hdr, 10.5, accent)));
+        hdr.add_sized([cols.shared, 16.0], hdr_lbl(theme::bold_text("Shared", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.gap, 16.0], hdr_lbl(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.rmse, 16.0], hdr_lbl(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.dna, 16.0], hdr_lbl(theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY)));
         ui.separator();
 
         egui::ScrollArea::vertical()
@@ -661,6 +667,17 @@ fn render_friend_rankings_card(
                     let is_sel = i == selected_idx;
                     let (rect, resp) =
                         ui.allocate_exact_size(Vec2::new(row_w, 25.0), Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            is_sel,
+                            &row.friend,
+                        )
+                    });
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     let bg = if is_sel {
                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
                     } else if resp.hovered() {
@@ -703,60 +720,57 @@ fn render_friend_rankings_card(
                             .layout(Layout::left_to_right(Align::Center)),
                     );
                     child.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
+                    // Keep row labels inert (`selectable(false)` + `Sense::empty()`) so the
+                    // full clickable row underneath owns hover, cursor, and clicks.
+                    let row_lbl = |text: RichText| {
+                        egui::Label::new(text)
+                            .truncate()
+                            .selectable(false)
+                            .sense(Sense::empty())
+                    };
                     child.add_sized(
                         [cols.rank, 20.0],
-                        egui::Label::new(
+                        row_lbl(
                             RichText::new(format!("{}", i + 1))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        )
-                        .truncate(),
+                        ),
                     );
                     child.add_sized(
                         [cols.name, 20.0],
-                        egui::Label::new(theme::bold_text(&row.friend, 11.5, theme::TEXT_PRIMARY))
-                            .truncate(),
+                        row_lbl(theme::bold_text(&row.friend, 11.5, theme::TEXT_PRIMARY)),
                     );
                     child.add_sized(
                         [cols.score, 20.0],
-                        egui::Label::new(theme::bold_text(
-                            format!("{score_val:.1}"),
-                            11.5,
-                            accent,
-                        ))
-                        .truncate(),
+                        row_lbl(theme::bold_text(format!("{score_val:.1}"), 11.5, accent)),
                     );
                     child.add_sized(
                         [cols.shared, 20.0],
-                        egui::Label::new(
+                        row_lbl(
                             RichText::new(format_with_commas(row.overlap as i64))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        )
-                        .truncate(),
+                        ),
                     );
                     child.add_sized(
                         [cols.gap, 20.0],
-                        egui::Label::new(
+                        row_lbl(
                             RichText::new(format!("{:+.2}", row.mean_logit_diff))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        )
-                        .truncate(),
+                        ),
                     );
                     child.add_sized(
                         [cols.rmse, 20.0],
-                        egui::Label::new(
+                        row_lbl(
                             RichText::new(format!("{:.2}", row.rmse_logit))
                                 .color(theme::TEXT_SECONDARY)
                                 .size(11.0),
-                        )
-                        .truncate(),
+                        ),
                     );
                     child.add_sized(
                         [cols.dna, 20.0],
-                        egui::Label::new(RichText::new(dna_str).color(dna_col).size(11.2))
-                            .truncate(),
+                        row_lbl(RichText::new(dna_str).color(dna_col).size(11.2)),
                     );
 
                     if resp.clicked() {
@@ -1009,19 +1023,36 @@ fn render_global_rankings_card(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         hdr.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
-        hdr.add_sized([cols.rank, 16.0], egui::Label::new(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.name, 16.0], egui::Label::new(theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.score, 16.0], egui::Label::new(theme::bold_text("Match", 10.5, theme::ORANGE)).truncate());
-        hdr.add_sized([cols.live, 16.0], egui::Label::new(theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.gap, 16.0], egui::Label::new(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.rmse, 16.0], egui::Label::new(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.resid, 16.0], egui::Label::new(theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY)).truncate());
-        hdr.add_sized([cols.dna, 16.0], egui::Label::new(theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY)).truncate());
+        let hdr_lbl = |text: RichText| {
+            egui::Label::new(text)
+                .truncate()
+                .selectable(false)
+                .sense(Sense::empty())
+        };
+        hdr.add_sized([cols.rank, 16.0], hdr_lbl(theme::bold_text("#", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.name, 16.0], hdr_lbl(theme::bold_text("Player", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.score, 16.0], hdr_lbl(theme::bold_text("Match", 10.5, theme::ORANGE)));
+        hdr.add_sized([cols.live, 16.0], hdr_lbl(theme::bold_text("Live", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.gap, 16.0], hdr_lbl(theme::bold_text("Gap", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.rmse, 16.0], hdr_lbl(theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.resid, 16.0], hdr_lbl(theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY)));
+        hdr.add_sized([cols.dna, 16.0], hdr_lbl(theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY)));
         ui.separator();
 
         for (i, row) in rep.results.iter().enumerate() {
             let is_sel = i == selected_idx;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(inner_w, 26.0), Sense::click());
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    true,
+                    is_sel,
+                    &row.webapp_username,
+                )
+            });
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
             let bg = if is_sel {
                 Color32::from_rgba_unmultiplied(
                     theme::ORANGE.r(),
@@ -1054,19 +1085,24 @@ fn render_global_rankings_card(
                     .layout(Layout::left_to_right(Align::Center)),
             );
             child.spacing_mut().item_spacing.x = RANKINGS_COL_GAP;
+            let row_lbl = |text: RichText| {
+                egui::Label::new(text)
+                    .truncate()
+                    .selectable(false)
+                    .sense(Sense::empty())
+            };
             child.add_sized(
                 [cols.rank, 20.0],
-                egui::Label::new(
+                row_lbl(
                     RichText::new(format!("{}", i + 1))
                         .color(theme::TEXT_SECONDARY)
                         .size(11.0),
-                )
-                .truncate(),
+                ),
             );
             let tag_suffix = if row.is_friend { " [F]" } else { "" };
             child.add_sized(
                 [cols.name, 20.0],
-                egui::Label::new(theme::bold_text(
+                row_lbl(theme::bold_text(
                     format!("{}{tag_suffix}", row.webapp_username),
                     11.5,
                     if row.is_friend {
@@ -1074,30 +1110,27 @@ fn render_global_rankings_card(
                     } else {
                         theme::TEXT_PRIMARY
                     },
-                ))
-                .truncate(),
+                )),
             );
             child.add_sized(
                 [cols.score, 20.0],
-                egui::Label::new(theme::bold_text(
+                row_lbl(theme::bold_text(
                     format!("{:.1}", row.live_exact_score),
                     11.5,
                     theme::ORANGE,
-                ))
-                .truncate(),
+                )),
             );
             child.add_sized(
                 [cols.live, 20.0],
-                egui::Label::new(
+                row_lbl(
                     RichText::new(format!("{}", row.live_shared))
                         .color(theme::TEXT_SECONDARY)
                         .size(11.0),
-                )
-                .truncate(),
+                ),
             );
             child.add_sized(
                 [cols.gap, 20.0],
-                egui::Label::new(
+                row_lbl(
                     RichText::new(
                         row.live_mean_diff
                             .map(|v| format!("{v:+.2}"))
@@ -1105,12 +1138,11 @@ fn render_global_rankings_card(
                     )
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                )
-                .truncate(),
+                ),
             );
             child.add_sized(
                 [cols.rmse, 20.0],
-                egui::Label::new(
+                row_lbl(
                     RichText::new(
                         row.live_rmse
                             .map(|v| format!("{v:.2}"))
@@ -1118,12 +1150,11 @@ fn render_global_rankings_card(
                     )
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                )
-                .truncate(),
+                ),
             );
             child.add_sized(
                 [cols.resid, 20.0],
-                egui::Label::new(
+                row_lbl(
                     RichText::new(
                         row.live_resid_corr
                             .map(|v| format!("{v:+.2}"))
@@ -1131,8 +1162,7 @@ fn render_global_rankings_card(
                     )
                     .color(theme::TEXT_SECONDARY)
                     .size(11.0),
-                )
-                .truncate(),
+                ),
             );
             let best_dna = row.live_dna_cos.or(row.tp_dna_cos);
             let dna_col = match best_dna {
@@ -1142,7 +1172,7 @@ fn render_global_rankings_card(
             };
             child.add_sized(
                 [cols.dna, 20.0],
-                egui::Label::new(
+                row_lbl(
                     RichText::new(
                         best_dna
                             .map(|v| format!("{v:+.2}"))
@@ -1150,8 +1180,7 @@ fn render_global_rankings_card(
                     )
                     .color(dna_col)
                     .size(11.2),
-                )
-                .truncate(),
+                ),
             );
 
             if resp.clicked() {
@@ -1435,24 +1464,34 @@ fn render_head_to_head_table(
             .layout(Layout::left_to_right(Align::Center)),
     );
     hdr.spacing_mut().item_spacing.x = H2H_COL_GAP;
-    hdr.add_sized([cols.play, 16.0], egui::Label::new(""));
+    let hdr_lbl = |text: RichText| {
+        egui::Label::new(text)
+            .truncate()
+            .selectable(false)
+            .sense(Sense::empty())
+    };
+    hdr.add_sized([cols.play, 16.0], hdr_lbl(RichText::new("")));
     hdr.add_sized(
         [cols.name, 16.0],
-        egui::Label::new(theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY)).truncate(),
+        hdr_lbl(theme::bold_text("Scenario", 10.5, theme::TEXT_SECONDARY)),
     );
     hdr.add_sized(
         [cols.rank, 16.0],
-        egui::Label::new(theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT)).truncate(),
+        hdr_lbl(theme::bold_text("Your Rank", 10.5, theme::LOG_TEXT)),
     );
     hdr.add_sized(
         [cols.rank, 16.0],
-        egui::Label::new(theme::bold_text(other_name, 10.5, theme::ORANGE)).truncate(),
+        hdr_lbl(theme::bold_text(other_name, 10.5, theme::ORANGE)),
     );
     ui.separator();
 
     for (i, r) in rows.iter().take(12).enumerate() {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &r.scenario_name)
+        });
         if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(2), theme::SURFACE_HOVER);
         } else if i % 2 == 1 {
@@ -1466,34 +1505,31 @@ fn render_head_to_head_table(
                 .layout(Layout::left_to_right(Align::Center)),
         );
         child.spacing_mut().item_spacing.x = H2H_COL_GAP;
+        let mut play_clicked = false;
         if theme::play_icon_button(&mut child, cols.play)
             .on_hover_text(format!("Launch {} in KovaaK's", r.scenario_name))
             .clicked()
         {
+            play_clicked = true;
             actions.play_scenario = Some(r.scenario_name.clone());
         }
-        let name_resp = child
-            .add_sized(
-                [cols.name, 18.0],
-                egui::Label::new(
-                    RichText::new(&r.scenario_name)
-                        .color(theme::TEXT_PRIMARY)
-                        .size(11.0),
-                )
+        let row_lbl = |text: RichText| {
+            egui::Label::new(text)
                 .truncate()
-                .sense(Sense::click()),
-            )
-            .on_hover_text(format!(
-                "{} ({} entries) — click to jump to Tracker table",
-                r.scenario_name,
-                format_with_commas(r.entries)
-            ));
-        if name_resp.clicked() {
-            actions.jump_to_scenario = Some(r.scenario_name.clone());
-        }
+                .selectable(false)
+                .sense(Sense::empty())
+        };
+        child.add_sized(
+            [cols.name, 18.0],
+            row_lbl(
+                RichText::new(&r.scenario_name)
+                    .color(theme::TEXT_PRIMARY)
+                    .size(11.0),
+            ),
+        );
         child.add_sized(
             [cols.rank, 18.0],
-            egui::Label::new(
+            row_lbl(
                 RichText::new(format!(
                     "#{} ({})",
                     format_with_commas(r.user_rank),
@@ -1501,13 +1537,12 @@ fn render_head_to_head_table(
                 ))
                 .color(theme::TEXT_PRIMARY)
                 .size(10.8),
-            )
-            .truncate(),
+            ),
         );
         let other_better = r.other_rank < r.user_rank;
         child.add_sized(
             [cols.rank, 18.0],
-            egui::Label::new(
+            row_lbl(
                 RichText::new(format!(
                     "#{} ({})",
                     format_with_commas(r.other_rank),
@@ -1519,9 +1554,18 @@ fn render_head_to_head_table(
                     theme::AUTOPLAY_GREEN
                 })
                 .size(10.8),
-            )
-            .truncate(),
+            ),
         );
+
+        let clicked = resp.clicked();
+        resp.on_hover_text(format!(
+            "{} ({} entries) — click to jump to Tracker table",
+            r.scenario_name,
+            format_with_commas(r.entries)
+        ));
+        if clicked && !play_clicked {
+            actions.jump_to_scenario = Some(r.scenario_name.clone());
+        }
     }
 }
 

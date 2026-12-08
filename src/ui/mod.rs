@@ -5,6 +5,8 @@ pub mod analytics;
 pub mod headless;
 pub mod theme;
 pub mod twin;
+#[cfg(feature = "ui-snap")]
+pub mod ui_probe;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -2504,7 +2506,9 @@ impl KovaaksApp {
                         ui.add_space(14.0);
 
                         let val_resp = ui.add(
-                            egui::Label::new(build_next_rank_job(12.0)).sense(Sense::hover()),
+                            egui::Label::new(build_next_rank_job(12.0))
+                                .selectable(false)
+                                .sense(Sense::hover()),
                         );
                         theme::paint_dashed_underline(
                             ui.painter(),
@@ -2522,8 +2526,12 @@ impl KovaaksApp {
                                     .color(theme::TEXT_SECONDARY)
                                     .size(12.0),
                             )
+                            .selectable(false)
                             .sense(Sense::hover()),
                         );
+                        if lbl_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
+                        }
                         lbl_resp.on_hover_ui(tooltip_ui);
                     });
                 },
@@ -2552,11 +2560,18 @@ impl KovaaksApp {
                             .color(theme::TEXT_SECONDARY)
                             .size(11.5),
                     )
+                    .selectable(false)
                     .sense(Sense::hover()),
                 );
+                if lbl_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
+                }
                 lbl_resp.on_hover_ui(tooltip_ui.clone());
-                let val_resp =
-                    ui.add(egui::Label::new(build_next_rank_job(11.5)).sense(Sense::hover()));
+                let val_resp = ui.add(
+                    egui::Label::new(build_next_rank_job(11.5))
+                        .selectable(false)
+                        .sense(Sense::hover()),
+                );
                 theme::paint_dashed_underline(ui.painter(), val_resp.rect, theme::TEXT_SECONDARY);
                 if val_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Help);
@@ -2792,6 +2807,7 @@ impl KovaaksApp {
                                     11.0,
                                     theme::AUTOPLAY_GREEN,
                                 ))
+                                .selectable(false)
                                 .sense(Sense::click()),
                             )
                             .on_hover_text("Click to toggle Smart Rotate / Every Run");
@@ -3192,6 +3208,7 @@ impl KovaaksApp {
                                             let lbl = ui.add(
                                                 egui::Label::new(rt)
                                                     .truncate()
+                                                    .selectable(false)
                                                     .sense(Sense::click()),
                                             );
                                             if lbl.double_clicked() {
@@ -3231,6 +3248,7 @@ impl KovaaksApp {
                                             let lbl = ui.add(
                                                 egui::Label::new(rt)
                                                     .truncate()
+                                                    .selectable(false)
                                                     .sense(Sense::click()),
                                             );
                                             if col_idx == 5 {
@@ -5243,6 +5261,42 @@ impl KovaaksApp {
 
     pub fn is_column_menu_open(&self) -> bool {
         self.column_menu_pos.is_some()
+    }
+
+    pub fn selected_twin_friend(&self) -> Option<&str> {
+        self.twin_ui_state.selected_friend.as_deref()
+    }
+
+    pub fn selected_twin_global(&self) -> Option<&str> {
+        self.twin_ui_state.selected_global.as_deref()
+    }
+
+    pub fn twin_source(&self) -> twin::TwinSourceTab {
+        self.twin_ui_state.source
+    }
+
+    pub fn twin_archetype(&self) -> twin::FriendArchetype {
+        self.twin_ui_state.friend_archetype
+    }
+
+    pub fn twin_show_modifiers(&self) -> bool {
+        self.twin_ui_state.show_modifiers
+    }
+
+    pub fn twin_strangers_only(&self) -> bool {
+        self.twin_ui_state.strangers_only
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.filters.search
+    }
+
+    pub fn sort_state(&self) -> (usize, bool) {
+        (self.sort_col, self.sort_asc)
+    }
+
+    pub fn is_autoplay_active(&self) -> bool {
+        self.autoplay_active
     }
 }
 

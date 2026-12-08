@@ -479,6 +479,17 @@ pub fn icon_button(
 
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    resp.widget_info(|| {
+        let accessible_label = label.unwrap_or(match icon {
+            ButtonIcon::Play => "Play",
+            ButtonIcon::Refresh => "Refresh",
+            ButtonIcon::Stop => "Stop",
+            ButtonIcon::Gear => "Settings",
+            ButtonIcon::ChevronRight | ButtonIcon::ChevronDown => "Toggle",
+            ButtonIcon::Close => "Close",
+        });
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible_label)
+    });
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -587,6 +598,7 @@ pub fn paint_sort_arrow(ui: &mut egui::Ui, ascending: bool, color: Color32) {
 /// Interactive vector play triangle (`▶`) with a comfortable hit target and hover pill.
 pub fn play_icon_button(ui: &mut egui::Ui, hit_size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Play"));
     let hovered = resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -669,8 +681,12 @@ pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> eg
         ui.spacing_mut().item_spacing.x = 8.0;
         let box_size = 16.0;
         let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::click());
+        box_resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
+        });
         let lbl_resp = ui.add(
             egui::Label::new(RichText::new(label).color(TEXT_PRIMARY).size(12.0))
+                .selectable(false)
                 .sense(Sense::click()),
         );
         let resp = box_resp.union(lbl_resp);
@@ -783,6 +799,13 @@ pub fn column_menu_item(
     let enabled = matches!(state, ColumnMenuItemState::Toggleable { .. });
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (row_rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    resp.widget_info(|| {
+        let checked = matches!(
+            state,
+            ColumnMenuItemState::Pinned | ColumnMenuItemState::Toggleable { visible: true }
+        );
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, checked, label)
+    });
 
     let hovered = enabled && resp.hovered();
     let pressed = enabled && resp.is_pointer_button_down_on();
@@ -954,6 +977,7 @@ pub fn compact_menu_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> egu
     let size = Vec2::new(galley.size().x + 10.0, 20.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let hovered = enabled && resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

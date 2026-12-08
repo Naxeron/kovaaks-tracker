@@ -5,13 +5,38 @@
 
 use std::collections::HashSet;
 
-use egui::Vec2;
+use egui::{CursorIcon, Key, Pos2, Vec2};
+use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use kovaaks_tracker::ui::headless::{HeadlessModal, HeadlessViewOptions};
-use kovaaks_tracker::ui::twin::TwinSourceTab;
+use kovaaks_tracker::ui::twin::{FriendArchetype, TwinSourceTab};
+use kovaaks_tracker::ui::ui_probe::{
+    audit_clickable_surfaces, click_pos, collect_nodes, find_node, hover_pos, press_key,
+    probe_rect_cursors, right_click_pos, type_text_at,
+};
 use kovaaks_tracker::ui::{ActiveTab, KovaaksApp};
 use tempfile::TempDir;
+
+fn build_cpu_harness(scratch: &TempDir, size: Vec2) -> Harness<'static, KovaaksApp> {
+    let app = KovaaksApp::new_headless_demo(scratch.path());
+    let mut theme_applied = false;
+    Harness::builder()
+        .with_size(size)
+        .with_max_steps(8)
+        .build_state(
+            move |ctx, app: &mut KovaaksApp| {
+                if !theme_applied {
+                    KovaaksApp::apply_headless_theme(ctx, false);
+                    theme_applied = true;
+                    ctx.request_repaint();
+                    return;
+                }
+                app.render_ui(ctx);
+            },
+            app,
+        )
+}
 
 fn build_wgpu_harness(
     scratch: &TempDir,
@@ -251,4 +276,291 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
         }
     }
     wide.state_mut().shutdown_background();
+}
+
+#[test]
+fn all_views_pass_automated_clickable_surface_audit() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+
+    let presets = [
+        ("tracker", HeadlessViewOptions::default()),
+        (
+            "inspector",
+            HeadlessViewOptions {
+                inspector_open: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "analytics",
+            HeadlessViewOptions {
+                tab: ActiveTab::Analytics,
+                ..Default::default()
+            },
+        ),
+        (
+            "twin-friends-exact",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Friends,
+                twin_archetype: FriendArchetype::Exact,
+                ..Default::default()
+            },
+        ),
+        (
+            "twin-friends-dna",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Friends,
+                twin_archetype: FriendArchetype::AimDna,
+                ..Default::default()
+            },
+        ),
+        (
+            "twin-friends-nemesis",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Friends,
+                twin_archetype: FriendArchetype::Nemesis,
+                ..Default::default()
+            },
+        ),
+        (
+            "twin-global",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Global,
+                ..Default::default()
+            },
+        ),
+        (
+            "settings",
+            HeadlessViewOptions {
+                modal: Some(HeadlessModal::Settings),
+                ..Default::default()
+            },
+        ),
+        (
+            "login",
+            HeadlessViewOptions {
+                modal: Some(HeadlessModal::Login),
+                ..Default::default()
+            },
+        ),
+        (
+            "columns",
+            HeadlessViewOptions {
+                modal: Some(HeadlessModal::ColumnMenu(None)),
+                ..Default::default()
+            },
+        ),
+        (
+            "logs",
+            HeadlessViewOptions {
+                log_open: true,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (name, opts) in &presets {
+        harness.state_mut().apply_headless_view(opts);
+        harness.run_steps(3);
+        let issues = audit_clickable_surfaces(&mut harness);
+        assert!(
+            issues.is_empty(),
+            "view {name:?} failed clickable-surface audit:\n{}",
+            issues
+                .iter()
+                .map(|i| format!("  - {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    harness.state_mut().shutdown_background();
+}
+
+#[test]
+fn twin_player_and_h2h_rows_accept_clicks_everywhere_with_pointing_hand() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::AimerTwin,
+        twin_source: TwinSourceTab::Friends,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+
+    // 1. Friends list: hover multiple points across RiddBTW's row (including right over
+    //    the text label) and assert PointingHand everywhere—never CursorIcon::Text.
+    let ridd_row = find_node(&harness, "RiddBTW").expect("RiddBTW row should exist");
+    let ridd_label = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Label && n.value.as_deref() == Some("RiddBTW"))
+        .expect("RiddBTW text label should exist");
+    for sample in probe_rect_cursors(&mut harness, ridd_row.rect)
+        .into_iter()
+        .filter(|s| s.name != "below+2px")
+    {
+        assert_eq!(
+            sample.cursor,
+            CursorIcon::PointingHand,
+            "RiddBTW row sample {:?} at {:?} should show PointingHand",
+            sample.name,
+            sample.pos
+        );
+    }
+    assert_eq!(
+        hover_pos(&mut harness, ridd_label.rect.center(), 2),
+        CursorIcon::PointingHand,
+        "hovering directly on RiddBTW's text must show PointingHand, not Text"
+    );
+
+    // Click directly on the player name text center (previously swallowed by selectable Label).
+    click_pos(&mut harness, ridd_label.rect.center());
+    assert_eq!(
+        harness.state().selected_twin_friend(),
+        Some("RiddBTW"),
+        "clicking directly on RiddBTW's text must select RiddBTW"
+    );
+
+    // Click on the right-hand stats column of Bardoz's row to verify full-row clickability.
+    let bardoz_row = find_node(&harness, "Bardoz").expect("Bardoz row should exist");
+    let right_col_pos = Pos2::new(bardoz_row.rect.right() - 20.0, bardoz_row.rect.center().y);
+    assert_eq!(
+        hover_pos(&mut harness, right_col_pos, 2),
+        CursorIcon::PointingHand
+    );
+    click_pos(&mut harness, right_col_pos);
+    assert_eq!(harness.state().selected_twin_friend(), Some("Bardoz"));
+
+    // Toggle "Show modifiers" checkbox by clicking its text label; cursor must be PointingHand.
+    let show_mod = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Label && n.value.as_deref() == Some("Show modifiers"))
+        .expect("Show modifiers label should exist");
+    assert_eq!(
+        hover_pos(&mut harness, show_mod.rect.center(), 2),
+        CursorIcon::PointingHand
+    );
+    assert!(!harness.state().twin_show_modifiers());
+    click_pos(&mut harness, show_mod.rect.center());
+    assert!(harness.state().twin_show_modifiers());
+
+    // 2. Global Twins tab: click chip, probe & click kairu_fps right on its text label.
+    let global_chip =
+        find_node(&harness, "Global Search").expect("Global Search chip should exist");
+    click_pos(&mut harness, global_chip.rect.center());
+    assert_eq!(harness.state().twin_source(), TwinSourceTab::Global);
+
+    let kairu_row = find_node(&harness, "kairu_fps").expect("kairu_fps row should exist");
+    let kairu_label = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Label && n.value.as_deref() == Some("kairu_fps"))
+        .expect("kairu_fps label should exist");
+    assert_eq!(
+        hover_pos(&mut harness, kairu_label.rect.center(), 2),
+        CursorIcon::PointingHand
+    );
+    assert_eq!(
+        hover_pos(
+            &mut harness,
+            Pos2::new(kairu_row.rect.right() - 20.0, kairu_row.rect.center().y),
+            2
+        ),
+        CursorIcon::PointingHand
+    );
+    click_pos(&mut harness, kairu_label.rect.center());
+    assert_eq!(
+        harness.state().selected_twin_global(),
+        Some("kairu_fps"),
+        "clicking kairu_fps text must select kairu_fps in Global Twins"
+    );
+
+    // 3. Head-to-Head scenario row: hover shows PointingHand (never Text) and clicking jumps
+    //    back to the Tracker tab with that scenario selected.
+    let h2h_row = find_node(&harness, "ww3t Voltaic").expect("ww3t Voltaic H2H row should exist");
+    assert_eq!(
+        hover_pos(&mut harness, h2h_row.rect.center(), 2),
+        CursorIcon::PointingHand
+    );
+    click_pos(&mut harness, h2h_row.rect.center());
+    assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
+    assert_eq!(
+        harness.state().selected_scenario_name(),
+        Some("ww3t Voltaic")
+    );
+
+    harness.state_mut().shutdown_background();
+}
+
+#[test]
+fn interactive_tracker_workflows_search_sort_right_click_and_modals() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    harness.run_steps(3);
+
+    // 1. Table cell cursor is Default (never CursorIcon::Text) and clicking selects the row.
+    let ww3t_cell = find_node(&harness, "ww3t Voltaic").expect("ww3t Voltaic row should exist");
+    assert_eq!(
+        hover_pos(&mut harness, ww3t_cell.rect.center(), 2),
+        CursorIcon::Default
+    );
+    click_pos(&mut harness, ww3t_cell.rect.center());
+    assert_eq!(
+        harness.state().selected_scenario_name(),
+        Some("ww3t Voltaic")
+    );
+
+    // 2. Hovering "Next Rank:" shows Help cursor (not Text).
+    let next_rank = find_node(&harness, "Next Rank:").expect("Next Rank label should exist");
+    assert_eq!(
+        hover_pos(&mut harness, next_rank.rect.center(), 2),
+        CursorIcon::Help
+    );
+
+    // 3. Clicking a sortable column header updates sort state; right-clicking opens column picker
+    //    and Escape dismisses it.
+    let initial_sort = harness.state().sort_state();
+    let entries_hdr = find_node(&harness, "Entries").expect("Entries header should exist");
+    assert_eq!(
+        hover_pos(&mut harness, entries_hdr.rect.center(), 2),
+        CursorIcon::PointingHand
+    );
+    click_pos(&mut harness, entries_hdr.rect.center());
+    assert_ne!(harness.state().sort_state(), initial_sort);
+
+    let potential_hdr = find_node(&harness, "Potential").expect("Potential header should exist");
+    right_click_pos(&mut harness, potential_hdr.rect.center());
+    assert!(harness.state().is_column_menu_open());
+    press_key(&mut harness, Key::Escape);
+    assert!(!harness.state().is_column_menu_open());
+
+    // 4. Typing in the Filter search input narrows the table rows live.
+    let search_input = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::TextInput)
+        .expect("Filter search TextInput should exist");
+    let before_count = harness.state().filtered_row_count();
+    type_text_at(&mut harness, search_input.rect.center(), "Voltaic");
+    assert_eq!(harness.state().search_query(), "Voltaic");
+    assert!(
+        harness.state().filtered_row_count() > 0
+            && harness.state().filtered_row_count() < before_count
+    );
+
+    // 5. Clicking the Settings gear button opens Settings modal; Escape closes it.
+    let settings_btn = find_node(&harness, "Settings").expect("Settings button should exist");
+    assert_eq!(
+        hover_pos(&mut harness, settings_btn.rect.center(), 2),
+        CursorIcon::PointingHand
+    );
+    click_pos(&mut harness, settings_btn.rect.center());
+    assert!(harness.state().is_settings_modal_open());
+    press_key(&mut harness, Key::Escape);
+    assert!(!harness.state().is_settings_modal_open());
+
+    harness.state_mut().shutdown_background();
 }

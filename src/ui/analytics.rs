@@ -1167,6 +1167,7 @@ fn render_recent_gains_card(
                                     theme::TEXT_PRIMARY,
                                 ))
                                 .truncate()
+                                .selectable(false)
                                 .sense(Sense::click()),
                             );
                             if name_resp.hovered() {
