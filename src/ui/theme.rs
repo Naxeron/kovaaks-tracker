@@ -28,6 +28,13 @@ pub const ZOMBIE_TEXT: Color32 = Color32::from_rgb(90, 92, 110); // #5a5c6e
 pub const LOG_BG: Color32 = Color32::from_rgb(12, 12, 16);
 pub const LOG_TEXT: Color32 = Color32::from_rgb(96, 165, 250); // #60a5fa
 pub const ROW_ALT_BG: Color32 = Color32::from_rgb(40, 41, 53);
+/// Calm elevated slate fill/border for selected rows across Tracker and Aimer Twin.
+pub const ROW_SELECT_BG: Color32 = Color32::from_rgb(46, 50, 66);
+pub const ROW_SELECT_BORDER: Color32 = Color32::from_rgb(86, 92, 118);
+/// Restrained neutral active state for segmented controls & tabs (avoids multi-accent rainbow noise).
+pub const NEUTRAL_ACCENT: Color32 = Color32::from_rgb(120, 124, 148);
+pub const SEGMENT_ACTIVE_BG: Color32 = Color32::from_rgb(52, 55, 70);
+pub const SEGMENT_ACTIVE_BORDER: Color32 = Color32::from_rgb(90, 94, 118);
 
 const BOLD_FAMILY_NAME: &str = "Bold";
 
@@ -237,8 +244,8 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.extreme_bg_color = INPUT_BG;
     visuals.faint_bg_color = ROW_ALT_BG;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(242, 66, 93, 56);
-    visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY_RED);
+    visuals.selection.bg_fill = ROW_SELECT_BG;
+    visuals.selection.stroke = Stroke::new(1.0_f32, ROW_SELECT_BORDER);
 
     visuals.widgets.noninteractive.bg_fill = SURFACE_COLOR;
     visuals.widgets.noninteractive.weak_bg_fill = SURFACE_COLOR;
@@ -715,7 +722,7 @@ pub fn nav_tab(ui: &mut egui::Ui, label: &str, active: bool, accent: Color32) ->
     }
 
     let bg = if active {
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
     } else if resp.hovered() {
         SURFACE_HOVER
     } else {
@@ -810,11 +817,19 @@ pub fn segmented_control<T: Copy + PartialEq>(
 
         let (fill, stroke, fg) = if is_active {
             if enabled {
-                (
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44),
-                    Stroke::new(1.0_f32, accent.gamma_multiply(0.9)),
-                    Color32::WHITE,
-                )
+                if accent == NEUTRAL_ACCENT {
+                    (
+                        SEGMENT_ACTIVE_BG,
+                        Stroke::new(1.0_f32, SEGMENT_ACTIVE_BORDER),
+                        Color32::WHITE,
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 40),
+                        Stroke::new(1.0_f32, accent.gamma_multiply(0.85)),
+                        Color32::WHITE,
+                    )
+                }
             } else {
                 (SURFACE_COLOR, Stroke::new(1.0_f32, BORDER_COLOR), TEXT_MUTED)
             }
@@ -854,8 +869,8 @@ pub fn segmented_control<T: Copy + PartialEq>(
     changed
 }
 
-/// Multi-select filter toggle chip: quiet neutral outline with a subtle accent dot when OFF,
-/// and vivid semantic accent fill when ON so active filters pop cleanly.
+/// Multi-select filter toggle chip: quiet neutral outline when OFF (never looks active),
+/// and restrained semantic tint + status dot when ON so active filters stand out cleanly.
 pub fn filter_chip(
     ui: &mut egui::Ui,
     label: &str,
@@ -871,7 +886,7 @@ pub fn filter_chip(
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
     let dot_r = 3.0_f32;
-    let dot_lead = if *active { 0.0 } else { dot_r * 2.0 + 5.0 };
+    let dot_lead = if *active { dot_r * 2.0 + 5.0 } else { 0.0 };
     let pad_x = 9.0;
     let total_w = pad_x * 2.0 + dot_lead + galley.size().x;
     let total_h = 26.0;
@@ -886,14 +901,14 @@ pub fn filter_chip(
     }
 
     let (fill, stroke_col, fg) = if *active {
-        let base_fill = if hovered {
-            accent.linear_multiply(1.08)
-        } else {
-            accent
-        };
-        (base_fill, accent, ink_on_accent(accent))
+        let alpha = if hovered { 50 } else { 36 };
+        (
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
+            accent.gamma_multiply(0.85),
+            Color32::WHITE,
+        )
     } else if hovered {
-        (SURFACE_HOVER, accent.gamma_multiply(0.65), TEXT_PRIMARY)
+        (SURFACE_HOVER, ROW_SELECT_BORDER, TEXT_PRIMARY)
     } else {
         (Color32::TRANSPARENT, BORDER_COLOR, TEXT_SECONDARY)
     };
@@ -907,9 +922,9 @@ pub fn filter_chip(
         egui::StrokeKind::Inside,
     );
 
-    if !*active {
+    if *active {
         let dot_center = Pos2::new(rect.left() + pad_x + dot_r, rect.center().y);
-        painter.circle_filled(dot_center, dot_r, accent.gamma_multiply(0.85));
+        painter.circle_filled(dot_center, dot_r, accent);
     }
     let text_pos = Pos2::new(
         rect.left() + pad_x + dot_lead,
@@ -922,6 +937,141 @@ pub fn filter_chip(
         return true;
     }
     false
+}
+
+/// Compact toolbar menu button (`label` + crisp vector chevron) with a dark popup anchored below it.
+pub fn dropdown_menu_button(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    tooltip: &str,
+    min_popup_w: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let font = FontId::proportional(11.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let pad_l = 9.0;
+    let pad_r = 7.0;
+    let gap = 4.0;
+    let icon_size = 11.0;
+    let total_w = (pad_l + galley.size().x + gap + icon_size + pad_r).ceil();
+    let total_h = 23.0;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let (fill, border_col, fg) = if is_open {
+        (SEGMENT_ACTIVE_BG, SEGMENT_ACTIVE_BORDER, Color32::WHITE)
+    } else if hovered {
+        (SURFACE_HOVER, ROW_SELECT_BORDER, Color32::WHITE)
+    } else {
+        (Color32::TRANSPARENT, BORDER_COLOR, TEXT_PRIMARY)
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.left() + pad_l,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    let icon_center = Pos2::new(rect.right() - pad_r - icon_size * 0.5, rect.center().y);
+    draw_vector_icon(painter, icon_center, icon_size, ButtonIcon::ChevronDown, fg);
+
+    let resp = resp.on_hover_text(tooltip);
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(min_popup_w);
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+            add_contents(ui);
+        },
+    );
+    resp
+}
+
+/// Full-width clickable row inside a dropdown popover menu.
+pub fn popup_menu_item(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let w = ui.available_width().max(160.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(3), SURFACE_HOVER);
+    }
+    let fg = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(11.8), fg);
+    let pos = Pos2::new(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, fg);
+    resp
+}
+
+/// Full-width selectable radio/check item inside a dropdown popover menu.
+pub fn popup_menu_check_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let w = ui.available_width().max(160.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), sense);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, label)
+    });
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(3), SURFACE_HOVER);
+    }
+    let dot_c = Pos2::new(rect.left() + 10.0, rect.center().y);
+    if selected {
+        ui.painter().circle_filled(
+            dot_c,
+            3.0,
+            if enabled { AUTOPLAY_GREEN } else { TEXT_MUTED },
+        );
+    }
+    let fg = if !enabled {
+        TEXT_MUTED
+    } else if selected {
+        Color32::WHITE
+    } else {
+        TEXT_PRIMARY
+    };
+    let font = if selected {
+        FontId::new(11.8, bold_family())
+    } else {
+        FontId::proportional(11.8)
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let pos = Pos2::new(rect.left() + 20.0, rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(pos, galley, fg);
+    resp
 }
 
 /// Compact secondary button (22px tall) for dense toolbars, inspector actions, and chart footers.

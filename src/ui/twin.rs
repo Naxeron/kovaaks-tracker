@@ -152,17 +152,17 @@ pub fn render_twin_view(
                     "Global Search (2.3M+)".to_string()
                 };
                 let source_opts: &[(TwinSourceTab, &str, Color32)] = &[
-                    (TwinSourceTab::Friends, &friends_label, theme::AUTOPLAY_GREEN),
-                    (TwinSourceTab::Global, &global_label, theme::ORANGE),
+                    (TwinSourceTab::Friends, &friends_label, theme::NEUTRAL_ACCENT),
+                    (TwinSourceTab::Global, &global_label, theme::NEUTRAL_ACCENT),
                 ];
                 theme::segmented_control(ui, source_opts, &mut state.source, true);
 
                 if state.source == TwinSourceTab::Friends {
                     let nem_label = format!("Evil Twins ({})", friend_report.nemeses.len());
                     let arch_opts: &[(FriendArchetype, &str, Color32)] = &[
-                        (FriendArchetype::Exact, "Exact Twins", theme::LOG_TEXT),
-                        (FriendArchetype::AimDna, "Aim-DNA / Style", theme::YELLOW),
-                        (FriendArchetype::Nemesis, &nem_label, theme::PRIMARY_RED),
+                        (FriendArchetype::Exact, "Exact Twins", theme::NEUTRAL_ACCENT),
+                        (FriendArchetype::AimDna, "Aim-DNA / Style", theme::NEUTRAL_ACCENT),
+                        (FriendArchetype::Nemesis, &nem_label, theme::NEUTRAL_ACCENT),
                     ];
                     theme::segmented_control(ui, arch_opts, &mut state.friend_archetype, true);
                 }
@@ -778,16 +778,16 @@ fn render_friend_rankings_card(
             cols.rmse,
             16.0,
             true,
-            theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY),
-            Some("Root-mean-square logit rank difference across shared scenarios (lower = closer head-to-head)."),
+            theme::bold_text("Spread", 10.5, theme::TEXT_SECONDARY),
+            Some("Rank spread (RMSE in log-odds) across shared scenarios — lower means closer head-to-head ranks."),
         );
         add_aligned_header_cell(
             &mut hdr,
             cols.dna,
             16.0,
             true,
-            theme::bold_text("DNA cos", 10.5, theme::TEXT_SECONDARY),
-            Some("Cosine similarity of relative Aim-DNA shape (+1.0 = identical style, -1.0 = polar opposite)."),
+            theme::bold_text("Style", 10.5, theme::TEXT_SECONDARY),
+            Some("Aim-DNA style match (cosine similarity: +1.0 = identical strengths, -1.0 = opposite)."),
         );
         ui.separator();
 
@@ -822,7 +822,7 @@ fn render_friend_rankings_card(
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     let bg = if is_sel {
-                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
+                        theme::ROW_SELECT_BG
                     } else if resp.hovered() {
                         theme::SURFACE_HOVER
                     } else if vis_idx % 2 == 1 {
@@ -837,7 +837,7 @@ fn render_friend_rankings_card(
                         ui.painter().rect_stroke(
                             rect,
                             CornerRadius::same(3),
-                            Stroke::new(1.0_f32, accent),
+                            Stroke::new(1.0_f32, theme::ROW_SELECT_BORDER),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -955,16 +955,19 @@ fn render_friend_spotlight_card(
                 .unwrap_or_else(|| "n/a".to_string());
             ui.label(
                 RichText::new(format!(
-                    "{} shared · {} · RMSE {:.2} · Resid r {:+.2} · DNA cos {}",
+                    "{} shared · {} · Style {} · Spread {:.2}",
                     format_with_commas(row.overlap as i64),
                     format_gap(row.mean_logit_diff),
-                    row.rmse_logit,
-                    row.resid_corr,
                     dna_txt,
+                    row.rmse_logit,
                 ))
                 .color(theme::TEXT_SECONDARY)
                 .size(11.2),
-            );
+            )
+            .on_hover_text(format!(
+                "Model details — RMSE: {:.2} · Residual r: {:+.2} · Aim-DNA cosine: {}",
+                row.rmse_logit, row.resid_corr, dna_txt,
+            ));
         });
         ui.add_space(6.0);
 
@@ -1018,16 +1021,16 @@ fn render_global_section(
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::bold_text("Mode:", 11.5, theme::TEXT_SECONDARY));
             let mode_opts: &[(GlobalHuntMode, &str, Color32)] = &[
-                (GlobalHuntMode::Exact, GlobalHuntMode::Exact.label(), theme::ORANGE),
+                (GlobalHuntMode::Exact, GlobalHuntMode::Exact.label(), theme::NEUTRAL_ACCENT),
                 (
                     GlobalHuntMode::Mentor,
                     GlobalHuntMode::Mentor.label(),
-                    theme::AUTOPLAY_GREEN,
+                    theme::NEUTRAL_ACCENT,
                 ),
                 (
                     GlobalHuntMode::Padawan,
                     GlobalHuntMode::Padawan.label(),
-                    theme::LOG_TEXT,
+                    theme::NEUTRAL_ACCENT,
                 ),
             ];
             theme::segmented_control(ui, mode_opts, &mut state.global_mode, !status.running);
@@ -1046,7 +1049,7 @@ fn render_global_section(
                     {
                         actions.cancel_global_hunt = true;
                     }
-                } else if theme::action_button(ui, "Scan Global Leaderboards", theme::ORANGE, true)
+                } else if theme::action_button(ui, "Scan Global Leaderboards", theme::PRIMARY_RED, true)
                     .on_hover_text(
                         "Scans ~26 diverse anchors around your rank (or shifted rank), screens top global players, and verifies live ranks via public KovaaK's API (no login needed).",
                     )
@@ -1236,24 +1239,24 @@ fn render_global_rankings_card(
             cols.rmse,
             16.0,
             true,
-            theme::bold_text("RMSE", 10.5, theme::TEXT_SECONDARY),
-            Some("Root-mean-square logit rank spread across verified anchors."),
+            theme::bold_text("Spread", 10.5, theme::TEXT_SECONDARY),
+            Some("Rank spread (RMSE in log-odds) across verified anchors — lower means closer ranks."),
         );
         add_aligned_header_cell(
             &mut hdr,
             cols.resid,
             16.0,
             true,
-            theme::bold_text("Resid r", 10.5, theme::TEXT_SECONDARY),
-            Some("Correlation of scenario-by-scenario residual strengths."),
+            theme::bold_text("Corr", 10.5, theme::TEXT_SECONDARY),
+            Some("Scenario-by-scenario residual strength correlation (Resid r)."),
         );
         add_aligned_header_cell(
             &mut hdr,
             cols.dna,
             16.0,
             true,
-            theme::bold_text("DNA", 10.5, theme::TEXT_SECONDARY),
-            Some("Aim-DNA sub-tag shape cosine similarity."),
+            theme::bold_text("Style", 10.5, theme::TEXT_SECONDARY),
+            Some("Aim-DNA style match (sub-tag cosine similarity)."),
         );
         ui.separator();
 
@@ -1272,12 +1275,7 @@ fn render_global_rankings_card(
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let bg = if is_sel {
-                Color32::from_rgba_unmultiplied(
-                    theme::ORANGE.r(),
-                    theme::ORANGE.g(),
-                    theme::ORANGE.b(),
-                    36,
-                )
+                theme::ROW_SELECT_BG
             } else if resp.hovered() {
                 theme::SURFACE_HOVER
             } else if i % 2 == 1 {
@@ -1292,7 +1290,7 @@ fn render_global_rankings_card(
                 ui.painter().rect_stroke(
                     rect,
                     CornerRadius::same(3),
-                    Stroke::new(1.0_f32, theme::ORANGE),
+                    Stroke::new(1.0_f32, theme::ROW_SELECT_BORDER),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -1451,7 +1449,7 @@ fn render_global_spotlight_card(
                 });
             ui.label(
                 RichText::new(format!(
-                    "{} total played · {} live verified ({} TP overlap)",
+                    "{} total played · {} live verified ({} total shared)",
                     format_with_commas(row.total_played_reported as i64),
                     row.live_shared,
                     row.tp_shared,
@@ -1485,17 +1483,19 @@ fn render_global_spotlight_card(
 
         ui.label(
             RichText::new(format!(
-                "Mode: {} · {} · RMSE {} · Live r {} · Live DNA {} (Broad TP DNA {})",
+                "Mode: {} · {} · Style {} · Spread {}",
                 mode.label(),
                 gap_txt,
-                rmse_txt,
-                rc_txt,
                 live_cos_txt,
-                tp_cos_txt,
+                rmse_txt,
             ))
             .color(theme::TEXT_SECONDARY)
             .size(11.0),
-        );
+        )
+        .on_hover_text(format!(
+            "Model details — RMSE: {} · Live residual r: {} · Live DNA: {} · Broad DNA: {}",
+            rmse_txt, rc_txt, live_cos_txt, tp_cos_txt,
+        ));
         ui.add_space(6.0);
 
         paint_subtag_comparison_chart(
@@ -1663,19 +1663,19 @@ fn render_global_empty_guide(ui: &mut egui::Ui, content_w: f32, active_mode: Glo
             GlobalHuntMode::Exact,
             "Exact Twin",
             "Scans ~26 diverse anchor leaderboards right around your own ranks to find players matching both your skill tier and your Aim-DNA shape.",
-            theme::ORANGE,
+            theme::TEXT_PRIMARY,
         ),
         (
             GlobalHuntMode::Mentor,
-            "Pro Mentor (+1.2)",
-            "Shifts the search window +1.2 logits above your ranks to surface stronger aimers who share your exact style so you can study their playlists & scores.",
-            theme::AUTOPLAY_GREEN,
+            "Pro Mentor",
+            "Searches ~1 tier above your ranks (+1.2 logit) to surface stronger aimers who share your exact style so you can study their playlists & scores.",
+            theme::TEXT_PRIMARY,
         ),
         (
             GlobalHuntMode::Padawan,
-            "Padawan (-1.2)",
-            "Shifts the search window -1.2 logits below your ranks to spot rising players developing the same aim profile as yours.",
-            theme::LOG_TEXT,
+            "Padawan",
+            "Searches ~1 tier below your ranks (-1.2 logit) to spot rising players developing the same aim profile as yours.",
+            theme::TEXT_PRIMARY,
         ),
     ];
 

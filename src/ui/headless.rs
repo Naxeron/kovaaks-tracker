@@ -548,6 +548,7 @@ impl KovaaksApp {
             progress_indeterminate: false,
             log_open: false,
             inspector_open: false,
+            inspector_model_details_open: false,
             log_cached_rev: 0,
             log_cached_text: String::new(),
             login_modal: LoginModalState::default(),

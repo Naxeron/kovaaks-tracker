@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::constants::MIN_ENTRIES;
+use crate::constants::{DEFAULT_VISIBLE_COLUMNS, MIN_ENTRIES};
 use crate::paths::{default_stats_dir, existing_data_path, migrate_legacy_file};
 
 fn default_min_entries() -> u32 {
@@ -29,6 +29,15 @@ fn default_autoplay_max_dry_runs() -> u32 {
 
 fn default_mouse_dpi() -> u32 {
     800
+}
+
+fn default_visible_columns() -> Option<Vec<String>> {
+    Some(
+        DEFAULT_VISIBLE_COLUMNS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    )
 }
 
 fn deserialize_mouse_dpi<'de, D>(deserializer: D) -> Result<u32, D::Error>
@@ -142,7 +151,7 @@ pub struct AppConfig {
     )]
     pub autoplay_max_dry_runs: u32,
 
-    #[serde(default)]
+    #[serde(default = "default_visible_columns")]
     pub visible_columns: Option<Vec<String>>,
 
     #[serde(default)]
@@ -187,7 +196,7 @@ impl Default for AppConfig {
             auto_fit_columns: false,
             autoplay_mode: AutoplayMode::default(),
             autoplay_max_dry_runs: default_autoplay_max_dry_runs(),
-            visible_columns: None,
+            visible_columns: default_visible_columns(),
             column_widths: HashMap::new(),
             hidden_scenarios: Vec::new(),
             last_etags: HashMap::new(),
@@ -366,5 +375,28 @@ fn replace_file(src: &Path, dst: &Path) -> io::Result<()> {
         }
         #[cfg(not(windows))]
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_visible_columns_fit_without_scroll_while_explicit_null_shows_all() {
+        let def = AppConfig::default();
+        let cols = def
+            .visible_columns
+            .as_ref()
+            .expect("fresh config should default to curated visible columns");
+        assert_eq!(cols.len(), DEFAULT_VISIBLE_COLUMNS.len());
+        assert!(cols.iter().any(|c| c == "Potential"));
+        assert!(cols.iter().any(|c| c == "Top Friend"));
+
+        // Missing key uses curated defaults; explicit `null` preserves Show All (`None`).
+        let from_missing: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_missing.visible_columns.as_ref().map(Vec::len), Some(DEFAULT_VISIBLE_COLUMNS.len()));
+        let from_null: AppConfig = serde_json::from_str(r#"{"visible_columns": null}"#).unwrap();
+        assert!(from_null.visible_columns.is_none());
     }
 }

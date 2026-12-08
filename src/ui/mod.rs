@@ -28,7 +28,9 @@ use crate::benchmarks::{
     save_user_benchmark_profile,
 };
 use crate::config::{AppConfig, AutoplayMode, load_config, save_config};
-use crate::constants::{ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX};
+use crate::constants::{
+    ALL_COLUMNS, DEFAULT_COLUMN_WIDTHS, STEAM_LAUNCH_URI_PREFIX, display_column_label,
+};
 use crate::credentials::CredentialStorage;
 use crate::db::{
     CacheDb, ProfileSnapshotRecord, ScenarioRecord, ScoreEventRecord, ScoreRecord, UserActionRecord,
@@ -439,6 +441,7 @@ pub struct KovaaksApp {
     progress_indeterminate: bool,
     log_open: bool,
     inspector_open: bool,
+    inspector_model_details_open: bool,
     log_cached_rev: u64,
     log_cached_text: String,
 
@@ -537,13 +540,13 @@ pub fn render_column_picker_contents(
             ui.add_space(4.0);
             ui.label(RichText::new("Presets:").color(theme::TEXT_MUTED).size(10.5));
             if theme::compact_menu_action(ui, "Climb", true)
-                .on_hover_text("Scenario, Entry Count, Potential, My Rank, Percentile")
+                .on_hover_text("Scenario, Entry Count, Climb Score, My Rank, Percentile")
                 .clicked()
             {
                 action = Some(ColumnMenuAction::PresetClimb);
             }
             if theme::compact_menu_action(ui, "Friends", true)
-                .on_hover_text("Scenario, Entry Count, Potential, My Rank, Top Friend, Friend Rank, Rank Diff")
+                .on_hover_text("Scenario, Entry Count, Climb Score, My Rank, Top Friend, Friend Rank, Rank Diff")
                 .clicked()
             {
                 action = Some(ColumnMenuAction::PresetFriends);
@@ -607,7 +610,7 @@ pub fn render_column_picker_contents(
                     }
                 };
 
-                let resp = theme::column_menu_item(ui, col_name, item_state);
+                let resp = theme::column_menu_item(ui, display_column_label(col_name), item_state);
                 match item_state {
                     theme::ColumnMenuItemState::Pinned => {
                         resp.on_hover_text("Scenario column is always visible");
@@ -822,6 +825,7 @@ impl KovaaksApp {
             progress_indeterminate: true,
             log_open: false,
             inspector_open: true,
+            inspector_model_details_open: false,
             log_cached_rev: 0,
             log_cached_text: String::new(),
             login_modal: LoginModalState::default(),
@@ -2915,7 +2919,7 @@ impl KovaaksApp {
                     ui,
                     "Analytics",
                     self.active_tab == ActiveTab::Analytics,
-                    theme::LOG_TEXT,
+                    theme::PRIMARY_RED,
                 ) {
                     self.active_tab = ActiveTab::Analytics;
                 }
@@ -2923,7 +2927,7 @@ impl KovaaksApp {
                     ui,
                     "Aimer Twin",
                     self.active_tab == ActiveTab::AimerTwin,
-                    theme::ORANGE,
+                    theme::PRIMARY_RED,
                 ) {
                     self.active_tab = ActiveTab::AimerTwin;
                 }
@@ -2931,7 +2935,7 @@ impl KovaaksApp {
                     ui,
                     "Benchmarks",
                     self.active_tab == ActiveTab::Benchmarks,
-                    theme::AUTOPLAY_GREEN,
+                    theme::PRIMARY_RED,
                 ) {
                     self.active_tab = ActiveTab::Benchmarks;
                     self.recompute_active_benchmark();
@@ -3007,7 +3011,7 @@ impl KovaaksApp {
                 let autoplay_style = if self.autoplay_active {
                     theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN)
                 } else {
-                    theme::ButtonStyle::accent_outline(theme::ORANGE)
+                    theme::ButtonStyle::subtle()
                 };
                 let autoplay_lbl = if self.autoplay_active {
                     if self.autoplay_scope == AutoplayScope::ActiveBenchmark {
@@ -3018,33 +3022,218 @@ impl KovaaksApp {
                             AutoplayMode::EveryRun => "Autoplay: ON",
                         }
                     }
+                } else if self.active_tab == ActiveTab::Benchmarks
+                    && self.evaluated_benchmark.is_some()
+                {
+                    "Autoplay Bench"
                 } else {
                     "Autoplay"
                 };
-                let autoplay_tip = match self.config.autoplay_mode {
-                    AutoplayMode::SmartRotate => format!(
-                        "Smart Rotate (auto-rotates after {} dry runs or PB drop) — right-click to change mode",
-                        self.config.autoplay_max_dry_runs
-                    ),
-                    AutoplayMode::EveryRun => {
-                        "Every Run (advances after every score CSV) — right-click for Smart Rotate"
-                            .to_string()
+                let bench_name_opt = self
+                    .evaluated_benchmark
+                    .as_ref()
+                    .map(|ev| format!("{} {}", ev.benchmark_name, ev.difficulty_name));
+                let has_synced_bench = bench_name_opt.is_some();
+                let autoplay_tip = if self.autoplay_active {
+                    match self.autoplay_scope {
+                        AutoplayScope::ActiveBenchmark => {
+                            "Benchmark Autoplay active — click to stop, or open menu to change scope/mode"
+                                .to_string()
+                        }
+                        AutoplayScope::GlobalTracker => format!(
+                            "Tracker Autoplay active ({}) — click to stop, or open menu to change scope/mode",
+                            self.config.autoplay_mode.label()
+                        ),
+                    }
+                } else if let Some(ref bname) = bench_name_opt {
+                    if self.active_tab == ActiveTab::Benchmarks {
+                        format!(
+                            "Start Autoplay inside {bname} (ordered by Push Queue) — right-click or use ▾ for options"
+                        )
+                    } else {
+                        match self.config.autoplay_mode {
+                            AutoplayMode::SmartRotate => format!(
+                                "Start Smart Rotate (rotates after {} dry runs or PB drop) — right-click or use ▾ for options",
+                                self.config.autoplay_max_dry_runs
+                            ),
+                            AutoplayMode::EveryRun => {
+                                "Start Every Run (advances after every score CSV) — right-click or use ▾ for options"
+                                    .to_string()
+                            }
+                        }
+                    }
+                } else {
+                    match self.config.autoplay_mode {
+                        AutoplayMode::SmartRotate => format!(
+                            "Smart Rotate (auto-rotates after {} dry runs or PB drop) — right-click or use ▾ for options",
+                            self.config.autoplay_max_dry_runs
+                        ),
+                        AutoplayMode::EveryRun => {
+                            "Every Run (advances after every score CSV) — right-click or use ▾ for options"
+                                .to_string()
+                        }
                     }
                 };
+
+                let mut menu_set_scope: Option<AutoplayScope> = None;
+                let mut menu_set_mode: Option<AutoplayMode> = None;
+                let mut menu_set_dry: Option<u32> = None;
+                let mut menu_skip = false;
+                let mut menu_stop = false;
+
+                if !compact {
+                    let popup_id = ui.make_persistent_id("header_autoplay_options_popup");
+                    let menu_open = ui.memory(|m| m.is_popup_open(popup_id));
+                    let caret_style = if menu_open {
+                        theme::ButtonStyle {
+                            fill: theme::SEGMENT_ACTIVE_BG,
+                            border: Stroke::new(1.0_f32, theme::SEGMENT_ACTIVE_BORDER),
+                            fg: egui::Color32::WHITE,
+                            bold: false,
+                            enabled: true,
+                        }
+                    } else {
+                        theme::ButtonStyle::subtle()
+                    };
+                    let caret_resp = theme::icon_button(
+                        ui,
+                        theme::ButtonIcon::ChevronDown,
+                        None,
+                        caret_style,
+                    )
+                    .on_hover_text("Autoplay scope & rotation options");
+                    if caret_resp.clicked() {
+                        ui.memory_mut(|m| m.toggle_popup(popup_id));
+                    }
+                    egui::popup::popup_below_widget(
+                        ui,
+                        popup_id,
+                        &caret_resp,
+                        egui::PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
+                            ui.set_min_width(225.0);
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+                            ui.label(theme::bold_text(
+                                "QUEUE SCOPE",
+                                10.0,
+                                theme::TEXT_MUTED,
+                            ));
+                            if theme::popup_menu_check_item(
+                                ui,
+                                "Tracker Queue",
+                                self.autoplay_scope == AutoplayScope::GlobalTracker,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                menu_set_scope = Some(AutoplayScope::GlobalTracker);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            let bench_item = match &bench_name_opt {
+                                Some(n) => format!("Benchmark: {n}"),
+                                None => "Active Benchmark (sync a pack)".to_string(),
+                            };
+                            if theme::popup_menu_check_item(
+                                ui,
+                                &bench_item,
+                                self.autoplay_scope == AutoplayScope::ActiveBenchmark,
+                                has_synced_bench,
+                            )
+                            .clicked()
+                            {
+                                menu_set_scope = Some(AutoplayScope::ActiveBenchmark);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            ui.label(theme::bold_text(
+                                "ROTATION MODE",
+                                10.0,
+                                theme::TEXT_MUTED,
+                            ));
+                            let is_smart = self.config.autoplay_mode == AutoplayMode::SmartRotate;
+                            if theme::popup_menu_check_item(
+                                ui,
+                                "Smart Rotate (recommended)",
+                                is_smart,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                menu_set_mode = Some(AutoplayMode::SmartRotate);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if theme::popup_menu_check_item(
+                                ui,
+                                "Every Run (classic sweep)",
+                                !is_smart,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                menu_set_mode = Some(AutoplayMode::EveryRun);
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            ui.separator();
+                            ui.label(theme::bold_text(
+                                "ROTATE AFTER DRY RUNS",
+                                10.0,
+                                theme::TEXT_MUTED,
+                            ));
+                            for n in [2u32, 3, 5] {
+                                let sel = self.config.autoplay_max_dry_runs == n;
+                                if theme::popup_menu_check_item(
+                                    ui,
+                                    &format!("{n} runs without PB"),
+                                    sel,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    menu_set_dry = Some(n);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                            if self.autoplay_active {
+                                ui.separator();
+                                if theme::popup_menu_item(ui, "Skip to Next Scenario", true)
+                                    .clicked()
+                                {
+                                    menu_skip = true;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                if theme::popup_menu_item(ui, "Stop Autoplay", true).clicked() {
+                                    menu_stop = true;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            }
+                        },
+                    );
+                }
+
                 let autoplay_resp = theme::icon_button(
                     ui,
-                    theme::ButtonIcon::Play,
+                    if self.autoplay_active {
+                        theme::ButtonIcon::Stop
+                    } else {
+                        theme::ButtonIcon::Play
+                    },
                     Some(autoplay_lbl),
                     autoplay_style,
                 )
                 .on_hover_text(autoplay_tip);
                 if autoplay_resp.clicked() {
-                    self.autoplay_active = !self.autoplay_active;
-                    self.autoplay_scope = AutoplayScope::GlobalTracker;
-                    self.autoplay_runs_on_current = 0;
-                    self.autoplay_dry_runs_on_current = 0;
-                    self.autoplay_recently_finished.clear();
                     if self.autoplay_active {
+                        self.autoplay_active = false;
+                        self.autoplay_current_scenario = None;
+                        self.status_text = "Autoplay OFF".to_string();
+                    } else if self.active_tab == ActiveTab::Benchmarks && has_synced_bench {
+                        self.toggle_benchmark_autoplay();
+                    } else {
+                        self.autoplay_active = true;
+                        self.autoplay_scope = AutoplayScope::GlobalTracker;
+                        self.autoplay_runs_on_current = 0;
+                        self.autoplay_dry_runs_on_current = 0;
+                        self.autoplay_recently_finished.clear();
                         let target = self.selected_scenario.clone().or_else(|| {
                             self.filtered_indices
                                 .first()
@@ -3062,28 +3251,51 @@ impl KovaaksApp {
                             self.status_text =
                                 "Autoplay ON - select or play a scenario to begin".to_string();
                         }
-                    } else {
-                        self.autoplay_current_scenario = None;
-                        self.status_text = "Autoplay OFF".to_string();
                     }
                 }
                 autoplay_resp.context_menu(|ui| {
+                    ui.label(theme::bold_text("QUEUE SCOPE", 10.5, theme::TEXT_SECONDARY));
+                    if ui
+                        .selectable_label(
+                            self.autoplay_scope == AutoplayScope::GlobalTracker,
+                            "Tracker Queue",
+                        )
+                        .clicked()
+                    {
+                        menu_set_scope = Some(AutoplayScope::GlobalTracker);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_synced_bench,
+                            egui::SelectableLabel::new(
+                                self.autoplay_scope == AutoplayScope::ActiveBenchmark,
+                                bench_name_opt
+                                    .as_deref()
+                                    .map(|n| format!("Benchmark: {n}"))
+                                    .unwrap_or_else(|| "Active Benchmark".to_string()),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        menu_set_scope = Some(AutoplayScope::ActiveBenchmark);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     ui.label(theme::bold_text("AUTOPLAY MODE", 10.5, theme::TEXT_SECONDARY));
                     let is_smart = self.config.autoplay_mode == AutoplayMode::SmartRotate;
                     if ui
                         .selectable_label(is_smart, "Smart Rotate (recommended)")
                         .clicked()
                     {
-                        self.config.autoplay_mode = AutoplayMode::SmartRotate;
-                        self.persist_config();
+                        menu_set_mode = Some(AutoplayMode::SmartRotate);
                         ui.close_menu();
                     }
                     if ui
                         .selectable_label(!is_smart, "Every Run (classic sweep)")
                         .clicked()
                     {
-                        self.config.autoplay_mode = AutoplayMode::EveryRun;
-                        self.persist_config();
+                        menu_set_mode = Some(AutoplayMode::EveryRun);
                         ui.close_menu();
                     }
                     ui.separator();
@@ -3098,13 +3310,49 @@ impl KovaaksApp {
                             .selectable_label(sel, format!("{n} runs without PB"))
                             .clicked()
                         {
-                            self.config.autoplay_max_dry_runs = n;
-                            self.config.autoplay_mode = AutoplayMode::SmartRotate;
-                            self.persist_config();
+                            menu_set_dry = Some(n);
                             ui.close_menu();
                         }
                     }
                 });
+
+                if let Some(scope) = menu_set_scope {
+                    match scope {
+                        AutoplayScope::ActiveBenchmark => {
+                            if !(self.autoplay_active
+                                && self.autoplay_scope == AutoplayScope::ActiveBenchmark)
+                            {
+                                self.toggle_benchmark_autoplay();
+                            }
+                        }
+                        AutoplayScope::GlobalTracker => {
+                            self.autoplay_scope = AutoplayScope::GlobalTracker;
+                            if self.autoplay_active {
+                                self.status_text = format!(
+                                    "Autoplay scope: Tracker ({})",
+                                    self.config.autoplay_mode.label()
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(mode) = menu_set_mode {
+                    self.config.autoplay_mode = mode;
+                    self.persist_config();
+                }
+                if let Some(n) = menu_set_dry {
+                    self.config.autoplay_max_dry_runs = n;
+                    self.config.autoplay_mode = AutoplayMode::SmartRotate;
+                    self.persist_config();
+                }
+                if menu_skip {
+                    self.autoplay_skip_to_next();
+                }
+                if menu_stop {
+                    self.autoplay_active = false;
+                    self.autoplay_current_scenario = None;
+                    self.status_text = "Autoplay OFF".to_string();
+                }
             });
             },
         );
@@ -3288,11 +3536,17 @@ impl KovaaksApp {
                         );
                         ui.add_space(14.0);
 
-                        ui.label(theme::bold_text(&pot_display, 12.0, theme::TEXT_PRIMARY));
+                        ui.label(theme::bold_text(&pot_display, 12.0, theme::TEXT_PRIMARY))
+                            .on_hover_text(
+                                "Maximum remaining global leaderboard points if you ranked #1 on every listed scenario (separate from Climb Score)",
+                            );
                         ui.label(
-                            RichText::new("Potential Points:")
+                            RichText::new("Point Ceiling:")
                                 .color(theme::TEXT_SECONDARY)
                                 .size(12.0),
+                        )
+                        .on_hover_text(
+                            "Maximum remaining global leaderboard points if you ranked #1 on every listed scenario (separate from Climb Score)",
                         );
                         ui.add_space(14.0);
 
@@ -3378,9 +3632,12 @@ impl KovaaksApp {
                 ui.add_space(10.0);
 
                 ui.label(
-                    RichText::new("Potential:")
+                    RichText::new("Ceiling:")
                         .color(theme::TEXT_SECONDARY)
                         .size(11.5),
+                )
+                .on_hover_text(
+                    "Maximum remaining global leaderboard points if you ranked #1 on every listed scenario",
                 );
                 ui.label(theme::bold_text(&pot_display, 11.5, theme::TEXT_PRIMARY));
                 ui.add_space(10.0);
@@ -3448,9 +3705,9 @@ impl KovaaksApp {
                         theme::ButtonIcon::Sidebar,
                         "Inspector",
                         self.inspector_open,
-                        theme::AUTOPLAY_GREEN,
+                        theme::SEGMENT_ACTIVE_BORDER,
                     )
-                    .on_hover_text("Toggle Potential Inspector (I)")
+                    .on_hover_text("Toggle Scenario Inspector (I)")
                     .clicked()
                     {
                         self.inspector_open = !self.inspector_open;
@@ -3460,7 +3717,7 @@ impl KovaaksApp {
                         theme::ButtonIcon::Columns,
                         &cols_label,
                         self.column_menu_pos.is_some(),
-                        theme::LOG_TEXT,
+                        theme::SEGMENT_ACTIVE_BORDER,
                     )
                     .on_hover_text("Choose visible table columns (or right-click any header)");
                     if cols_resp.clicked() {
@@ -3515,7 +3772,7 @@ impl KovaaksApp {
                     theme::ButtonIcon::Columns,
                     &cols_label,
                     self.column_menu_pos.is_some(),
-                    theme::LOG_TEXT,
+                    theme::SEGMENT_ACTIVE_BORDER,
                 );
                 if cols_resp.clicked() {
                     if self.column_menu_pos.is_some() {
@@ -3532,7 +3789,7 @@ impl KovaaksApp {
                     theme::ButtonIcon::Sidebar,
                     "Inspector",
                     self.inspector_open,
-                    theme::AUTOPLAY_GREEN,
+                    theme::SEGMENT_ACTIVE_BORDER,
                 )
                 .clicked()
                 {
@@ -3617,6 +3874,7 @@ impl KovaaksApp {
         };
 
         let autoplay_active = self.autoplay_active;
+        let autoplay_scope = self.autoplay_scope;
         let autoplay_mode = self.config.autoplay_mode;
         let dry_runs = self.autoplay_dry_runs_on_current;
         let max_dry = self.effective_max_dry_runs();
@@ -3675,11 +3933,16 @@ impl KovaaksApp {
                     ui.label(RichText::new(&detail_str).color(theme::TEXT_SECONDARY).size(11.0));
                     if autoplay_active {
                         ui.label(RichText::new("·").color(theme::TEXT_SECONDARY).size(11.0));
+                        let scope_prefix = if autoplay_scope == AutoplayScope::ActiveBenchmark {
+                            "Bench · "
+                        } else {
+                            ""
+                        };
                         let mode_badge = match autoplay_mode {
                             AutoplayMode::SmartRotate => {
-                                format!("Smart ({dry_runs}/{max_dry} dry)")
+                                format!("{scope_prefix}Smart ({dry_runs}/{max_dry} dry)")
                             }
-                            AutoplayMode::EveryRun => "Every Run".to_string(),
+                            AutoplayMode::EveryRun => format!("{scope_prefix}Every Run"),
                         };
                         let mode_resp = ui
                             .add(
@@ -3708,9 +3971,9 @@ impl KovaaksApp {
                 };
 
                 let preset_opts: &[(Option<ClimbPreset>, &str, egui::Color32)] = &[
-                    (Some(ClimbPreset::Balanced), "Balanced", theme::LOG_TEXT),
-                    (Some(ClimbPreset::MaxVelocity), "Velocity", theme::AUTOPLAY_GREEN),
-                    (Some(ClimbPreset::PbPush), "PB Push", theme::YELLOW),
+                    (Some(ClimbPreset::Balanced), "Balanced", theme::NEUTRAL_ACCENT),
+                    (Some(ClimbPreset::MaxVelocity), "Velocity", theme::NEUTRAL_ACCENT),
+                    (Some(ClimbPreset::PbPush), "PB Push", theme::NEUTRAL_ACCENT),
                 ];
 
                 if avail_w >= 820.0 {
@@ -3767,6 +4030,93 @@ impl KovaaksApp {
             self.status_text = format!("Autoplay mode: {}", self.config.autoplay_mode.label());
         }
         if skip_clicked {
+            self.autoplay_skip_to_next();
+        }
+    }
+
+    /// Slim active-Autoplay status strip shown on non-Tracker tabs (Benchmarks, Analytics, Aimer Twin)
+    /// so users always see which queue is active and can Skip or Stop without leaving their tab.
+    fn render_global_autoplay_banner(&mut self, ui: &mut egui::Ui) {
+        if !self.autoplay_active || self.active_tab == ActiveTab::Tracker {
+            return;
+        }
+        let avail_w = ui.available_width();
+        let scope_label = match self.autoplay_scope {
+            AutoplayScope::ActiveBenchmark => match &self.evaluated_benchmark {
+                Some(ev) => format!("Benchmark ({} {})", ev.benchmark_name, ev.difficulty_name),
+                None => "Benchmark".to_string(),
+            },
+            AutoplayScope::GlobalTracker => "Tracker".to_string(),
+        };
+        let dry_runs = self.autoplay_dry_runs_on_current;
+        let max_dry = self.effective_max_dry_runs();
+        let mode_str = match self.config.autoplay_mode {
+            AutoplayMode::SmartRotate => format!("Smart ({dry_runs}/{max_dry} dry)"),
+            AutoplayMode::EveryRun => "Every Run".to_string(),
+        };
+        let cur_sc = self
+            .autoplay_current_scenario
+            .as_deref()
+            .unwrap_or("Waiting for run...");
+
+        let mut skip_clicked = false;
+        let mut stop_clicked = false;
+
+        Frame::new()
+            .fill(theme::INPUT_BG)
+            .stroke(Stroke::new(1.0_f32, theme::AUTOPLAY_GREEN.gamma_multiply(0.6)))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_min_width((avail_w - 22.0).max(160.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_r.center(), 3.5, theme::AUTOPLAY_GREEN);
+                    ui.label(theme::bold_text(
+                        format!("Autoplay · {scope_label}"),
+                        11.5,
+                        theme::AUTOPLAY_GREEN,
+                    ));
+                    ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(cur_sc)
+                                .color(theme::TEXT_PRIMARY)
+                                .size(11.5),
+                        )
+                        .truncate(),
+                    );
+                    ui.label(
+                        RichText::new(format!("· {mode_str}"))
+                            .color(theme::TEXT_SECONDARY)
+                            .size(11.0),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if theme::compact_secondary_button(ui, "Stop", true)
+                            .on_hover_text("Turn off Autoplay")
+                            .clicked()
+                        {
+                            stop_clicked = true;
+                        }
+                        if theme::compact_secondary_button(ui, "Skip", true)
+                            .on_hover_text("Rotate immediately to the next scenario")
+                            .clicked()
+                        {
+                            skip_clicked = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+
+        if stop_clicked {
+            self.autoplay_active = false;
+            self.autoplay_current_scenario = None;
+            self.status_text = "Autoplay OFF".to_string();
+        } else if skip_clicked {
             self.autoplay_skip_to_next();
         }
     }
@@ -3986,6 +4336,7 @@ impl KovaaksApp {
                                         observed_widths
                                             .push((col_name.to_string(), ui.available_width()));
                                     }
+                                    let col_display = display_column_label(col_name);
                                     if is_numeric_table_col(col_idx) {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -4001,7 +4352,7 @@ impl KovaaksApp {
                                                 }
                                                 ui.add(
                                                     egui::Label::new(theme::bold_text(
-                                                        col_name,
+                                                        col_display,
                                                         13.0,
                                                         theme::TEXT_PRIMARY,
                                                     ))
@@ -4015,7 +4366,7 @@ impl KovaaksApp {
                                         ui.add_space(10.0);
                                         ui.add(
                                             egui::Label::new(theme::bold_text(
-                                                col_name,
+                                                col_display,
                                                 13.0,
                                                 theme::TEXT_PRIMARY,
                                             ))
@@ -4043,11 +4394,11 @@ impl KovaaksApp {
                                     }
                                     if col_name == "Potential" {
                                         resp.clone().on_hover_text(
-                                            "Calibrated global-point opportunity (pts per standard minute): combines your self-fitted population skill curve, sub-tags, friend anchors, tie walls, score leverage, and clean local run stats. Live-tweakable via data/potential_profile.json.",
+                                            "Climb Score (expected global pts/min): combines your skill curve, aim tags, friend anchors, tie walls, score leverage, and clean local run stats.",
                                         );
                                     } else if col_name == "Trend Mult" {
                                         resp.clone().on_hover_text(
-                                            "Leaderboard population growth. Informational only; does not multiply Potential.",
+                                            "Leaderboard population growth trend (informational only).",
                                         );
                                     }
                                 });
@@ -4141,9 +4492,13 @@ impl KovaaksApp {
                                             } else {
                                                 ui.add_space(24.0);
                                             }
-                                            let mut rt = RichText::new(&disp_text)
-                                                .color(text_color)
-                                                .size(13.0);
+                                            let mut rt = if is_selected {
+                                                theme::bold_text(&disp_text, 13.0, egui::Color32::WHITE)
+                                            } else {
+                                                RichText::new(&disp_text)
+                                                    .color(text_color)
+                                                    .size(13.0)
+                                            };
                                             if rec.is_zombie {
                                                 rt = rt.strikethrough();
                                             }
@@ -4219,6 +4574,11 @@ impl KovaaksApp {
                                                         lbl.clone().on_hover_text(
                                                             rec.potential_breakdown.short_summary(),
                                                         );
+                                                    } else if matches!(col_idx, 8 | 12)
+                                                        && !rec.cells[col_idx].is_empty()
+                                                    {
+                                                        lbl.clone()
+                                                            .on_hover_text(&rec.cells[col_idx]);
                                                     }
                                                     if lbl.double_clicked() {
                                                         play_requested =
@@ -5482,7 +5842,7 @@ impl KovaaksApp {
                         // Header
                         ui.horizontal(|ui| {
                             ui.label(theme::bold_text(
-                                "Potential Inspector",
+                                "Scenario Inspector",
                                 13.5,
                                 theme::TEXT_PRIMARY,
                             ));
@@ -5499,10 +5859,12 @@ impl KovaaksApp {
                         ui.separator();
                         ui.add_space(6.0);
 
-                        // Compact Live Profile footer (Climb Mode presets live in the Tracker bar
-                        // so we don't duplicate them here), giving generous room to metrics while
-                        // keeping the action buttons comfortably clear of the bottom frame border.
-                        let footer_h = 98.0;
+                        // Collapsible Model Details footer frees vertical room for sparklines & benchmarks.
+                        let footer_h = if self.inspector_model_details_open {
+                            116.0
+                        } else {
+                            42.0
+                        };
                         let scroll_h = (ui.available_height() - footer_h).max(110.0);
 
                         ui.allocate_ui_with_layout(
@@ -5568,7 +5930,7 @@ impl KovaaksApp {
                                     let pot_label = if bd.is_unsynced_played {
                                         "Unsynced".to_string()
                                     } else {
-                                        format!("Potential: {}", format_with_commas(bd.final_potential))
+                                        format!("Climb Score: {}", format_with_commas(bd.final_potential))
                                     };
                                     ui.label(theme::bold_text(pot_label, 13.0, pot_color));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5576,7 +5938,7 @@ impl KovaaksApp {
                                             ui,
                                             theme::ButtonIcon::Play,
                                             Some("Play"),
-                                            theme::ButtonStyle::solid(theme::PRIMARY_RED),
+                                            theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN),
                                         )
                                         .on_hover_text("Launch in KovaaK's (Enter)")
                                         .clicked()
@@ -5631,7 +5993,7 @@ impl KovaaksApp {
                                 }
 
                                 // Logit-scaled Percentile Gauge (readable even at 98%-99.97%!)
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 paint_percentile_gauge(
                                     ui,
                                     bd.current_pct,
@@ -5639,13 +6001,13 @@ impl KovaaksApp {
                                     best_friend_pct,
                                 );
 
-                                ui.add_space(10.0);
+                                ui.add_space(7.0);
                                 ui.label(theme::bold_text(
                                     "EXPECTED PERCENTILE",
                                     10.5,
                                     theme::TEXT_MUTED,
                                 ));
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
 
                                 inspector_kv_tip(
                                     ui,
@@ -5706,13 +6068,13 @@ impl KovaaksApp {
                                     );
                                 }
 
-                                ui.add_space(10.0);
+                                ui.add_space(7.0);
                                 ui.label(theme::bold_text(
                                     "DRIVERS & MODIFIERS",
                                     10.5,
                                     theme::TEXT_MUTED,
                                 ));
-                                ui.add_space(3.0);
+                                ui.add_space(2.0);
 
                                 let (base_lbl, base_tip) = if bd.used_stretch_floor {
                                     (
@@ -5741,10 +6103,14 @@ impl KovaaksApp {
                                     let cap_pct = bd.capture_factor * 100.0;
                                     let cap_str = if bd.is_unplayed {
                                         format!("{cap_pct:.0}% (1st run)")
-                                    } else if let Some(dl) = bd.logit_gap {
-                                        format!("{cap_pct:.0}% ({dl:+.2} dL)")
                                     } else {
-                                        format!("{cap_pct:.0}%")
+                                        format!("{cap_pct:.0}% per run")
+                                    };
+                                    let cap_tip = match bd.logit_gap {
+                                        Some(dl) if !bd.is_unplayed => format!(
+                                            "Estimated share of the target gap capturable per clean run (log-odds gap: {dl:+.2})."
+                                        ),
+                                        _ => "Estimated share of the target gap capturable per clean run.".to_string(),
                                     };
                                     let cap_col = if bd.capture_factor >= 0.55 {
                                         theme::AUTOPLAY_GREEN
@@ -5758,7 +6124,7 @@ impl KovaaksApp {
                                         "Capture Odds",
                                         &cap_str,
                                         cap_col,
-                                        "Estimated fraction of the target gap capturable per clean run. dL is log-odds distance below (+) or above (-) target.",
+                                        &cap_tip,
                                     );
                                 }
                                 if bd.tie_wall_ranks >= 10 {
@@ -5827,20 +6193,22 @@ impl KovaaksApp {
                                     );
                                 }
                                 if let Some(prob) = bd.empirical_pb_prob {
-                                    let z_txt = bd
+                                    let z_note = bd
                                         .pb_zscore
-                                        .map(|z| format!(" (z={z:+.2})"))
+                                        .map(|z| format!(" (z-score {z:+.2} vs recent runs)"))
                                         .unwrap_or_default();
                                     inspector_kv_tip(
                                         ui,
-                                        "Score PB Odds",
-                                        &format!("{:.0}%{z_txt}", prob * 100.0),
+                                        "PB Hit Chance",
+                                        &format!("{:.0}%", prob * 100.0),
                                         if prob >= 0.25 {
                                             theme::AUTOPLAY_GREEN
                                         } else {
                                             theme::TEXT_PRIMARY
                                         },
-                                        "Single-run chance of beating your PB from your local score distribution (z = standard deviations above recent average).",
+                                        &format!(
+                                            "Single-run chance of beating your PB based on your recent local scores{z_note}."
+                                        ),
                                     );
                                 }
                                 if bd.popularity_factor > 1.005 {
@@ -5855,10 +6223,10 @@ impl KovaaksApp {
                                 if bd.sens_logit_adj.abs() > 0.005 {
                                     inspector_kv_tip(
                                         ui,
-                                        "Sens Align",
-                                        &format!("{:+.2} logit", bd.sens_logit_adj),
+                                        "Sens Match",
+                                        &format!("{:+.2}", bd.sens_logit_adj),
                                         theme::ORANGE,
-                                        "Self-calibrated LOO adjustment when your cm/360 sits far outside this scenario's Top-100 IQR.",
+                                        "Adjustment when your cm/360 sits far outside this scenario's Top-100 sensitivity range (in log-odds).",
                                     );
                                 }
                                 if bd.benchmark_boost_factor > 1.005 {
@@ -6008,13 +6376,13 @@ impl KovaaksApp {
                                 if let Some(sc_rec) =
                                     self.scenarios.iter().find(|s| s.lid == row.lid)
                                 {
-                                    ui.add_space(10.0);
+                                    ui.add_space(7.0);
                                     ui.label(theme::bold_text(
                                         "7-DAY POPULARITY",
                                         10.5,
                                         theme::TEXT_MUTED,
                                     ));
-                                    ui.add_space(3.0);
+                                    ui.add_space(2.0);
                                     let hist_pts: &[(String, u32)] =
                                         if self.selected_history_lid.as_deref()
                                             == Some(row.lid.as_str())
@@ -6221,80 +6589,85 @@ impl KovaaksApp {
                             });
                         });
 
-                        // Compact Live Profile Footer (no duplicate Climb Mode buttons)
+                        // Collapsible Model Details Footer (keeps sparklines & benchmarks visible above the fold)
                         ui.add_space(4.0);
                         ui.separator();
-                        ui.add_space(4.0);
+                        ui.add_space(3.0);
                         let c = &self.global_stats.fitted_curve;
                         let profile_tip = if c.sample_count >= 2 {
                             format!(
-                                "{} played · {} friend anchors · hot-reload watching data/potential_profile.json",
+                                "{} played · {} friend anchors · watching data/potential_profile.json",
                                 format_with_commas(c.sample_count as i64),
                                 c.qualified_friends
                             )
                         } else {
-                            "Hot-reload watching data/potential_profile.json".to_string()
+                            "Watching data/potential_profile.json for live edits".to_string()
                         };
-                        ui.horizontal(|ui| {
-                            ui.label(theme::bold_text(
-                                format!("PROFILE · {}", self.potential_profile.name),
-                                10.5,
-                                theme::TEXT_MUTED,
-                            ))
-                            .on_hover_text(&profile_tip);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_icon = if self.inspector_model_details_open {
+                            theme::ButtonIcon::ChevronDown
+                        } else {
+                            theme::ButtonIcon::ChevronRight
+                        };
+                        let toggle_lbl = format!("Model Details · {}", self.potential_profile.name);
+                        if theme::toolbar_toggle_button(
+                            ui,
+                            toggle_icon,
+                            &toggle_lbl,
+                            self.inspector_model_details_open,
+                            theme::SEGMENT_ACTIVE_BORDER,
+                        )
+                        .on_hover_text(&profile_tip)
+                        .clicked()
+                        {
+                            self.inspector_model_details_open = !self.inspector_model_details_open;
+                        }
+                        if self.inspector_model_details_open {
+                            ui.add_space(2.0);
+                            if c.sample_count >= 2 {
                                 ui.label(
-                                    RichText::new("hot-reload")
-                                        .color(theme::AUTOPLAY_GREEN)
-                                        .size(10.0),
+                                    RichText::new(format!(
+                                        "Skill curve — 1k: {:.1}% · 10k: {:.1}% · 100k: {:.1}%",
+                                        c.pct_at_1k, c.pct_at_10k, c.pct_at_100k
+                                    ))
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(10.8),
                                 )
                                 .on_hover_text(&profile_tip);
+                            } else {
+                                ui.label(
+                                    RichText::new("Watching data/potential_profile.json")
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(10.8),
+                                );
+                            }
+                            ui.add_space(5.0);
+                            let can_calibrate = self.analytics.local_run_events.len() >= 10;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if theme::compact_secondary_button(ui, "Calibrate", can_calibrate)
+                                    .on_hover_text(if can_calibrate {
+                                        "Auto-fit capture rates from your logged local runs"
+                                    } else {
+                                        "Log at least 10 local runs to auto-calibrate"
+                                    })
+                                    .clicked()
+                                {
+                                    calibrate_profile = true;
+                                }
+                                if theme::compact_secondary_button(ui, "Open JSON", true)
+                                    .on_hover_text("Edit data/potential_profile.json to live-tweak")
+                                    .clicked()
+                                {
+                                    open_profile = true;
+                                }
+                                if theme::compact_secondary_button(ui, "Reset", true)
+                                    .on_hover_text("Reset potential_profile.json to Balanced defaults")
+                                    .clicked()
+                                {
+                                    reset_profile = true;
+                                }
                             });
-                        });
-                        if c.sample_count >= 2 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "1k: {:.1}% · 10k: {:.1}% · 100k: {:.1}%",
-                                    c.pct_at_1k, c.pct_at_10k, c.pct_at_100k
-                                ))
-                                .color(theme::TEXT_PRIMARY)
-                                .size(11.0),
-                            )
-                            .on_hover_text(&profile_tip);
-                        } else {
-                            ui.label(
-                                RichText::new("Watching data/potential_profile.json")
-                                    .color(theme::TEXT_SECONDARY)
-                                    .size(11.0),
-                            );
                         }
-                        ui.add_space(5.0);
-                        let can_calibrate = self.analytics.local_run_events.len() >= 10;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            if theme::compact_secondary_button(ui, "Calibrate", can_calibrate)
-                                .on_hover_text(if can_calibrate {
-                                    "Auto-fit capture rates from your logged local runs"
-                                } else {
-                                    "Log at least 10 local runs to auto-calibrate"
-                                })
-                                .clicked()
-                            {
-                                calibrate_profile = true;
-                            }
-                            if theme::compact_secondary_button(ui, "Open JSON", true)
-                                .on_hover_text("Edit data/potential_profile.json to live-tweak")
-                                .clicked()
-                            {
-                                open_profile = true;
-                            }
-                            if theme::compact_secondary_button(ui, "Reset", true)
-                                .on_hover_text("Reset potential_profile.json to Balanced defaults")
-                                .clicked()
-                            {
-                                reset_profile = true;
-                            }
-                        });
                     });
             });
 
@@ -6655,6 +7028,32 @@ fn default_sort_asc_for_col(col_idx: usize) -> bool {
     matches!(col_idx, 0 | 6 | 9 | 10 | 15)
 }
 
+/// Format ISO-8601 score timestamps (`2026-12-07T18:30:00Z` / `2026-12-07`) into concise
+/// readable dates (`Dec 7, 2026`) so table date columns never truncate into `2026-12-07T1...`.
+pub fn format_short_date(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "—".to_string();
+    }
+    let date_part = trimmed
+        .split(['T', ' '])
+        .next()
+        .unwrap_or(trimmed);
+    let mut parts = date_part.split('-');
+    if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next())
+        && y.len() == 4
+        && let (Ok(month), Ok(day)) = (m.parse::<u32>(), d.parse::<u32>())
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+    {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        return format!("{} {day}, {y}", MONTHS[(month - 1) as usize]);
+    }
+    trimmed.to_string()
+}
+
 fn format_table_cell_display(col_idx: usize, rec: &TableRow) -> (String, egui::Color32, bool) {
     let raw = rec.cells[col_idx].as_str();
     let format_int = |s: &str| -> String {
@@ -6668,6 +7067,7 @@ fn format_table_cell_display(col_idx: usize, rec: &TableRow) -> (String, egui::C
         let disp = match col_idx {
             1 | 2 | 4 | 5 => format_int(raw),
             6 | 10 if !raw.is_empty() => format!("#{}", format_int(raw)),
+            8 | 12 => format_short_date(raw),
             _ if raw.is_empty() => "—".to_string(),
             _ => raw.to_string(),
         };
@@ -6729,6 +7129,21 @@ fn format_table_cell_display(col_idx: usize, rec: &TableRow) -> (String, egui::C
                 ("—".to_string(), theme::TEXT_MUTED, false)
             } else {
                 (format!("#{}", format_int(raw)), theme::TEXT_PRIMARY, false)
+            }
+        }
+        8 | 12 => {
+            if raw.is_empty() {
+                ("—".to_string(), theme::TEXT_MUTED, false)
+            } else {
+                (
+                    format_short_date(raw),
+                    if col_idx == 8 {
+                        theme::TEXT_SECONDARY
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    false,
+                )
             }
         }
         10 => {
@@ -6952,6 +7367,7 @@ impl KovaaksApp {
                     .show(ui, |ui| {
                         // Fill full CentralPanel height even when 0 rows or a few filtered rows show.
                         ui.set_min_size(ui.available_size());
+                        self.render_global_autoplay_banner(ui);
                         match self.active_tab {
                             ActiveTab::Tracker => {
                                 if let Some(pos) = self.render_top_and_filter_bars(ui) {
@@ -7087,9 +7503,6 @@ impl KovaaksApp {
                                     self.benchmarks_ui_state.history_start_date.clone(),
                                     self.benchmarks_ui_state.history_end_date.clone(),
                                 );
-                                let bench_auto = self.autoplay_active
-                                    && self.autoplay_scope == AutoplayScope::ActiveBenchmark;
-
                                 let actions = benchmarks::render_benchmarks_view(
                                     ui,
                                     &self.benchmark_profiles,
@@ -7103,7 +7516,6 @@ impl KovaaksApp {
                                     self.benchmark_sens_prefetch_in_progress,
                                     self.benchmark_sync_in_progress,
                                     self.benchmark_sync_error.as_deref(),
-                                    bench_auto,
                                     self.potential_profile.benchmark_boost,
                                     self.config.steam_id.as_deref(),
                                     &mut self.benchmarks_ui_state,
@@ -7194,9 +7606,6 @@ impl KovaaksApp {
                                 }
                                 if let Some(url) = actions.open_spreadsheet_url {
                                     let _ = open::that(&url);
-                                }
-                                if actions.toggle_benchmark_autoplay {
-                                    self.toggle_benchmark_autoplay();
                                 }
                                 if let Some(raw_json) = actions.import_evxl_json {
                                     match parse_profile_benchmarks_json(&raw_json) {
@@ -7446,6 +7855,10 @@ impl KovaaksApp {
     pub fn is_autoplay_active(&self) -> bool {
         self.autoplay_active
     }
+
+    pub fn autoplay_scope(&self) -> AutoplayScope {
+        self.autoplay_scope
+    }
 }
 
 impl eframe::App for KovaaksApp {
@@ -7591,6 +8004,7 @@ mod tests {
             progress_indeterminate: false,
             log_open: false,
             inspector_open: false,
+            inspector_model_details_open: false,
             log_cached_rev: 0,
             log_cached_text: String::new(),
             login_modal: LoginModalState::default(),
@@ -8099,5 +8513,18 @@ mod tests {
         app.cancel_global_twin_hunt();
         assert!(app.twin_cancel.load(Ordering::Relaxed));
         app.telemetry.shutdown_and_wait();
+    }
+
+    #[test]
+    fn format_short_date_and_column_display_labels_stay_concise() {
+        assert_eq!(format_short_date("2026-12-07T18:30:00Z"), "Dec 7, 2026");
+        assert_eq!(format_short_date("2025-01-15 09:00:00"), "Jan 15, 2025");
+        assert_eq!(format_short_date("2026-07-04"), "Jul 4, 2026");
+        assert_eq!(format_short_date(""), "—");
+        assert_eq!(format_short_date("custom-text"), "custom-text");
+
+        assert_eq!(display_column_label("Potential"), "Climb Score");
+        assert_eq!(display_column_label("Trend Mult"), "Pop Trend");
+        assert_eq!(display_column_label("My Rank"), "My Rank");
     }
 }

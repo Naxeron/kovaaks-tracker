@@ -63,22 +63,43 @@ pub const ALL_COLUMNS: &[&str] = &[
     "Pctile Diff",
 ];
 
+pub const DEFAULT_VISIBLE_COLUMNS: &[&str] = &[
+    "Scenario",
+    "Entry Count",
+    "New Entries (24h)",
+    "Potential",
+    "My Rank",
+    "My Score",
+    "Score Date",
+    "Top Friend",
+    "Rank Diff",
+];
+
+/// User-facing column header text while keeping `ALL_COLUMNS` config keys backward-compatible.
+pub fn display_column_label(col_name: &str) -> &str {
+    match col_name {
+        "Potential" => "Climb Score",
+        "Trend Mult" => "Pop Trend",
+        _ => col_name,
+    }
+}
+
 pub const DEFAULT_COLUMN_WIDTHS: &[(&str, f32)] = &[
-    ("Scenario", 260.0),
-    ("Entry Count", 118.0),
-    ("New Entries (24h)", 135.0),
-    ("Trend Mult", 96.0),
-    ("Local Runs", 96.0),
-    ("Potential", 98.0),
-    ("My Rank", 90.0),
-    ("My Score", 96.0),
-    ("Score Date", 102.0),
-    ("Top Friend", 135.0),
-    ("Friend Rank", 102.0),
-    ("Friend Score", 105.0),
-    ("Friend Score Date", 130.0),
-    ("Percentile", 102.0),
-    ("Friend Percentile", 130.0),
-    ("Rank Diff", 90.0),
-    ("Pctile Diff", 96.0),
+    ("Scenario", 250.0),
+    ("Entry Count", 108.0),
+    ("New Entries (24h)", 126.0),
+    ("Trend Mult", 94.0),
+    ("Local Runs", 92.0),
+    ("Potential", 104.0),
+    ("My Rank", 88.0),
+    ("My Score", 90.0),
+    ("Score Date", 94.0),
+    ("Top Friend", 125.0),
+    ("Friend Rank", 98.0),
+    ("Friend Score", 102.0),
+    ("Friend Score Date", 118.0),
+    ("Percentile", 98.0),
+    ("Friend Percentile", 126.0),
+    ("Rank Diff", 84.0),
+    ("Pctile Diff", 92.0),
 ];

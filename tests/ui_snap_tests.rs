@@ -16,7 +16,7 @@ use kovaaks_tracker::ui::ui_probe::{
     audit_clickable_surfaces, click_pos, collect_nodes, find_node, hover_pos, press_key,
     probe_rect_cursors, right_click_pos, type_text_at,
 };
-use kovaaks_tracker::ui::{ActiveTab, KovaaksApp};
+use kovaaks_tracker::ui::{ActiveTab, AutoplayScope, KovaaksApp};
 use tempfile::TempDir;
 
 fn build_cpu_harness(scratch: &TempDir, size: Vec2) -> Harness<'static, KovaaksApp> {
@@ -267,8 +267,8 @@ fn wgpu_supports_hidpi_scaling_and_interactive_tab_clicks() {
         "Inspector toggle must not appear on the Analytics tab"
     );
     assert!(
-        find_node(&harness, "Potential Inspector").is_none(),
-        "Potential Inspector side panel must stay hidden on Analytics"
+        find_node(&harness, "Scenario Inspector").is_none(),
+        "Scenario Inspector side panel must stay hidden on Analytics"
     );
 
     harness.state_mut().shutdown_background();
@@ -422,20 +422,19 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
         if label == "benchmarks-sheet" {
             let elite = find_node(&wide, "Elite (Unofficial)")
                 .expect("Benchmarks Elite difficulty chip should exist");
-            let easy_win =
-                find_node(&wide, "Easy Win").expect("Benchmarks Easy Win button should exist");
             let sync = find_node(&wide, "Sync").expect("Benchmarks Sync button should exist");
+            let packs = find_node(&wide, "Packs").expect("Benchmarks Packs menu should exist");
             assert!(
-                elite.rect.right() <= easy_win.rect.left() + 1.0,
-                "Benchmarks Row 1 difficulty pills overlapped Easy Win button ({:.1} > {:.1})",
+                elite.rect.right() <= sync.rect.left() + 1.0,
+                "Benchmarks Row 1 difficulty control overlapped Sync button ({:.1} > {:.1})",
                 elite.rect.right(),
-                easy_win.rect.left()
+                sync.rect.left()
             );
             assert!(
-                easy_win.rect.right() <= sync.rect.left() + 1.0,
-                "Benchmarks Row 1 Easy Win button overlapped Sync button ({:.1} > {:.1})",
-                easy_win.rect.right(),
-                sync.rect.left()
+                sync.rect.right() <= packs.rect.left() + 1.0,
+                "Benchmarks Row 1 Sync button overlapped Packs button ({:.1} > {:.1})",
+                sync.rect.right(),
+                packs.rect.left()
             );
             let radar = find_node(&wide, "Radar & Balance")
                 .expect("Benchmarks Radar sub-tab should exist");
@@ -448,8 +447,40 @@ fn header_and_twin_views_have_no_overlap_or_right_edge_clipping() {
                 playlist.rect.left()
             );
         }
+        if label == "benchmarks-easy-wins" {
+            assert!(
+                find_node(&wide, "Elite (Unofficial)").is_none(),
+                "Cross-pack Easy Wins view must hide single-pack difficulty selector"
+            );
+            assert!(
+                find_node(&wide, "Playlist").is_none(),
+                "Cross-pack Easy Wins view must hide single-pack Playlist button"
+            );
+        }
     }
     wide.state_mut().shutdown_background();
+
+    // 3. Benchmarks Hero at 1024x720 wraps cleanly to 2 rows so Play never clips friend label.
+    let mut medium = build_cpu_harness(&scratch, Vec2::new(1024.0, 720.0));
+    medium.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Sheet,
+        ..Default::default()
+    });
+    medium.run_steps(3);
+    let play_btn = collect_nodes(&medium)
+        .into_iter()
+        .find(|n| n.role == Role::Button && n.label.as_deref() == Some("Play") && n.rect.width() > 40.0)
+        .expect("Benchmarks Hero Play button should exist at 1024px");
+    let vs_friend = find_node(&medium, "vs RiddBTW")
+        .expect("Benchmarks Hero friend comparison label should exist at 1024px");
+    assert!(
+        !play_btn.rect.intersects(vs_friend.rect),
+        "Benchmarks Hero Play button ({:?}) overlapped friend label ({:?}) at 1024px",
+        play_btn.rect,
+        vs_friend.rect
+    );
+    medium.state_mut().shutdown_background();
 }
 
 #[test]
@@ -730,8 +761,8 @@ fn interactive_tracker_workflows_search_sort_right_click_and_modals() {
     click_pos(&mut harness, entries_hdr.rect.center());
     assert_ne!(harness.state().sort_state(), initial_sort);
 
-    let potential_hdr = find_node(&harness, "Potential").expect("Potential header should exist");
-    right_click_pos(&mut harness, potential_hdr.rect.center());
+    let climb_hdr = find_node(&harness, "Climb Score").expect("Climb Score header should exist");
+    right_click_pos(&mut harness, climb_hdr.rect.center());
     assert!(harness.state().is_column_menu_open());
     press_key(&mut harness, Key::Escape);
     assert!(!harness.state().is_column_menu_open());
@@ -781,19 +812,19 @@ fn interactive_tracker_workflows_search_sort_right_click_and_modals() {
     assert!(!harness.state().is_inspector_open());
     press_key(&mut harness, Key::I);
     assert!(harness.state().is_inspector_open());
-    assert!(find_node(&harness, "Potential Inspector").is_some());
+    assert!(find_node(&harness, "Scenario Inspector").is_some());
 
     // Tab 2 (Analytics) hides the Inspector panel and shows the inline "Inspect in Tracker" action.
     press_key(&mut harness, Key::Num2);
     assert_eq!(harness.state().active_tab(), ActiveTab::Analytics);
-    assert!(find_node(&harness, "Potential Inspector").is_none());
+    assert!(find_node(&harness, "Scenario Inspector").is_none());
 
     let inspect_btn = find_node(&harness, "Inspect in Tracker")
         .expect("Analytics inline Selected Scenario bar should show Inspect in Tracker");
     click_pos(&mut harness, inspect_btn.rect.center());
     assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
     assert!(harness.state().is_inspector_open());
-    assert!(find_node(&harness, "Potential Inspector").is_some());
+    assert!(find_node(&harness, "Scenario Inspector").is_some());
 
     // ArrowDown navigates selection to the next filtered row.
     let sel_before = harness.state().selected_scenario_name().map(str::to_owned);
@@ -806,9 +837,47 @@ fn interactive_tracker_workflows_search_sort_right_click_and_modals() {
     // Tab 4 switches to Benchmarks and hides Inspector.
     press_key(&mut harness, Key::Num4);
     assert_eq!(harness.state().active_tab(), ActiveTab::Benchmarks);
-    assert!(find_node(&harness, "Potential Inspector").is_none());
+    assert!(find_node(&harness, "Scenario Inspector").is_none());
+    assert!(
+        find_node(&harness, "Bench Autoplay").is_none(),
+        "Duplicate Bench Autoplay button should be unified into header Autoplay"
+    );
     press_key(&mut harness, Key::Num1);
     assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
+
+    harness.state_mut().shutdown_background();
+}
+
+#[test]
+fn unified_header_autoplay_respects_benchmark_context_and_shows_global_banner() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Sheet,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+
+    // Header Autoplay adapts to the active synced benchmark without needing a second button.
+    let auto_btn = find_node(&harness, "Autoplay Bench")
+        .expect("Header should label Autoplay Bench when viewing a synced benchmark");
+    click_pos(&mut harness, auto_btn.rect.center());
+    assert!(harness.state().is_autoplay_active());
+    assert_eq!(
+        harness.state().autoplay_scope(),
+        AutoplayScope::ActiveBenchmark
+    );
+
+    // Global active Autoplay banner renders on Benchmarks with Skip and Stop controls.
+    assert!(
+        find_node(&harness, "Autoplay · Benchmark").is_some(),
+        "Active Autoplay banner should appear on Benchmarks tab"
+    );
+    let stop_btn = find_node(&harness, "Stop")
+        .expect("Active Autoplay banner should provide Stop button");
+    click_pos(&mut harness, stop_btn.rect.center());
+    assert!(!harness.state().is_autoplay_active());
 
     harness.state_mut().shutdown_background();
 }

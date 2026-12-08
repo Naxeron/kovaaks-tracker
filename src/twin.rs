@@ -647,8 +647,8 @@ impl GlobalHuntMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Exact => "Exact Twin",
-            Self::Mentor => "Pro Mentor (+1.2)",
-            Self::Padawan => "Padawan (-1.2)",
+            Self::Mentor => "Pro Mentor",
+            Self::Padawan => "Padawan",
         }
     }
 }

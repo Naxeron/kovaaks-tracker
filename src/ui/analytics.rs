@@ -334,14 +334,14 @@ fn render_kpi_strip(ui: &mut egui::Ui, content_w: f32, m: &CalibrationMetrics) {
     };
 
     let cal_str = match (m.unplayed_realization_pct, m.positive_realization_pct) {
-        (Some(u), _) => format!("{u:.0}% of pred"),
-        (None, Some(p)) => format!("{p:.0}% of pred"),
+        (Some(u), _) => format!("{u:.0}% realized"),
+        (None, Some(p)) => format!("{p:.0}% realized"),
         (None, None) => "Collecting...".to_string(),
     };
     let cal_sub = if m.unplayed_events > 0 {
-        format!("Unplayed realization ({} runs)", m.unplayed_events)
+        format!("First-run realization ({} runs)", m.unplayed_events)
     } else if m.played_gains > 0 {
-        format!("Played gain ratio ({} PBs)", m.played_gains)
+        format!("Actual vs. predicted ({} PBs)", m.played_gains)
     } else {
         "Needs synced local runs".to_string()
     };
@@ -357,22 +357,22 @@ fn render_kpi_strip(ui: &mut egui::Ui, content_w: f32, m: &CalibrationMetrics) {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             kpi_card(ui, card_w, "24H CLIMB POINTS", &climb_24h_str, &climb_24h_sub, climb_color);
-            kpi_card(ui, card_w, "24H VELOCITY", &vel_str, &vel_sub, theme::YELLOW);
+            kpi_card(ui, card_w, "24H VELOCITY", &vel_str, &vel_sub, theme::TEXT_PRIMARY);
             kpi_card(ui, card_w, "LOGGED CLIMB (ALL)", &all_climb_str, &hit_sub, theme::TEXT_PRIMARY);
-            kpi_card(ui, card_w, "MODEL REALIZATION", &cal_str, &cal_sub, theme::LOG_TEXT);
+            kpi_card(ui, card_w, "PREDICTION ACCURACY", &cal_str, &cal_sub, theme::TEXT_PRIMARY);
         });
     } else {
         let card_w = ((content_w - gap) * 0.5).max(110.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             kpi_card(ui, card_w, "24H CLIMB POINTS", &climb_24h_str, &climb_24h_sub, climb_color);
-            kpi_card(ui, card_w, "24H VELOCITY", &vel_str, &vel_sub, theme::YELLOW);
+            kpi_card(ui, card_w, "24H VELOCITY", &vel_str, &vel_sub, theme::TEXT_PRIMARY);
         });
         ui.add_space(6.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             kpi_card(ui, card_w, "LOGGED CLIMB (ALL)", &all_climb_str, &hit_sub, theme::TEXT_PRIMARY);
-            kpi_card(ui, card_w, "MODEL REALIZATION", &cal_str, &cal_sub, theme::LOG_TEXT);
+            kpi_card(ui, card_w, "PREDICTION ACCURACY", &cal_str, &cal_sub, theme::TEXT_PRIMARY);
         });
     }
 }
@@ -444,9 +444,9 @@ fn render_opportunity_map_card(
             ui.set_max_width(inner_w);
 
             let opp_seg_opts: &[(OpportunityFilter, &str, Color32)] = &[
-                (OpportunityFilter::All, "All", theme::AUTOPLAY_GREEN),
-                (OpportunityFilter::Played, "Played", theme::YELLOW),
-                (OpportunityFilter::Unplayed, "Unplayed", theme::PRIMARY_RED),
+                (OpportunityFilter::All, "All", theme::NEUTRAL_ACCENT),
+                (OpportunityFilter::Played, "Played", theme::NEUTRAL_ACCENT),
+                (OpportunityFilter::Unplayed, "Unplayed", theme::NEUTRAL_ACCENT),
             ];
 
             if inner_w >= 760.0 {
@@ -459,7 +459,7 @@ fn render_opportunity_map_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Entries (log) vs. Percentile · Left of green curve = underperformed quick wins",
+                                "Entries (log) vs. Percentile · Left of green curve = quick wins",
                             )
                             .color(theme::TEXT_SECONDARY)
                             .size(11.0),
@@ -469,7 +469,13 @@ fn render_opportunity_map_card(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         theme::segmented_control(ui, opp_seg_opts, opp_filter, true);
                         ui.add_space(6.0);
-                        theme::filter_chip(ui, "Logit X", opp_logit_x, theme::LOG_TEXT);
+                        ui.scope(|ui| {
+                            theme::filter_chip(ui, "Tail Scale", opp_logit_x, theme::LOG_TEXT);
+                        })
+                        .response
+                        .on_hover_text(
+                            "Log-odds X-axis: expands the 90%–99.9% top percentiles so high-rank gaps stay easy to inspect",
+                        );
                     });
                 });
             } else {
@@ -479,7 +485,13 @@ fn render_opportunity_map_card(
                         13.0,
                         theme::TEXT_PRIMARY,
                     ));
-                    theme::filter_chip(ui, "Logit X", opp_logit_x, theme::LOG_TEXT);
+                    ui.scope(|ui| {
+                        theme::filter_chip(ui, "Tail Scale", opp_logit_x, theme::LOG_TEXT);
+                    })
+                    .response
+                    .on_hover_text(
+                        "Log-odds X-axis: expands the 90%–99.9% top percentiles so high-rank gaps stay easy to inspect",
+                    );
                     theme::segmented_control(ui, opp_seg_opts, opp_filter, true);
                 });
             }
@@ -905,7 +917,7 @@ fn render_opportunity_map_card(
                                 .size(11.0),
                             );
                             ui.label(theme::bold_text(
-                                format!("· Pot {}", format_with_commas(bd.final_potential)),
+                                format!("· Climb Score {}", format_with_commas(bd.final_potential)),
                                 11.2,
                                 pot_col,
                             ));
@@ -913,13 +925,13 @@ fn render_opportunity_map_card(
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if theme::compact_secondary_button(ui, "Inspect in Tracker", true)
                                     .on_hover_text(
-                                        "Jump to this scenario in the Tracker tab and open the Potential Inspector",
+                                        "Jump to this scenario in the Tracker tab and open the Scenario Inspector",
                                     )
                                     .clicked()
                                 {
                                     actions.inspect_in_tracker = Some(sel_row.scenario_name.clone());
                                 }
-                                if theme::compact_action_button(ui, "Play", theme::PRIMARY_RED, true)
+                                if theme::compact_action_button(ui, "Play", theme::AUTOPLAY_GREEN, true)
                                     .on_hover_text("Launch this scenario in KovaaK's")
                                     .clicked()
                                 {
@@ -975,7 +987,7 @@ fn render_calibration_card(
                         actions.calibrate_profile = true;
                     }
                     let note = match metrics.positive_realization_pct {
-                        Some(r) => format!("Positive runs = {r:.0}% of pred"),
+                        Some(r) => format!("Positive runs = {r:.0}% realized"),
                         None => "Diagonal = 100%".to_string(),
                     };
                     ui.label(RichText::new(note).color(theme::TEXT_SECONDARY).size(10.5));
@@ -1153,11 +1165,11 @@ fn render_calibration_card(
                         );
                         let rank_txt = match ev.rank_before {
                             Some(old) => format!(
-                                "#{} -> #{}",
+                                "#{} → #{}",
                                 format_with_commas(old),
                                 format_with_commas(ev.rank_after)
                             ),
-                            None => format!("UNPL -> #{}", format_with_commas(ev.rank_after)),
+                            None => format!("UNPL → #{}", format_with_commas(ev.rank_after)),
                         };
                         let dur_txt = match ev.recent_duration_secs {
                             Some(d) => format!(" · {d:.0}s"),
@@ -1269,8 +1281,8 @@ fn render_recent_gains_card(
                             ui.painter().rect(
                                 row_rect,
                                 CornerRadius::same(3),
-                                Color32::from_rgba_unmultiplied(96, 165, 250, 26),
-                                Stroke::new(1.0_f32, theme::LOG_TEXT.gamma_multiply(0.8)),
+                                theme::ROW_SELECT_BG,
+                                Stroke::new(1.0_f32, theme::ROW_SELECT_BORDER),
                                 egui::StrokeKind::Inside,
                             );
                         } else if row_resp.hovered() {
@@ -1332,16 +1344,16 @@ fn render_recent_gains_card(
                             });
                             let rank_txt = match ev.rank_before {
                                 Some(old) => format!(
-                                    "#{} -> #{}",
+                                    "#{} → #{}",
                                     format_with_commas(old),
                                     format_with_commas(ev.rank_after)
                                 ),
                                 None => {
-                                    format!("UNPL -> #{}", format_with_commas(ev.rank_after))
+                                    format!("UNPL → #{}", format_with_commas(ev.rank_after))
                                 }
                             };
                             let pred_txt = match ev.potential_before {
-                                Some(p) => format!(" · pred {}", format_with_commas(p)),
+                                Some(p) => format!(" · est {}", format_with_commas(p)),
                                 None => String::new(),
                             };
                             let dur_txt = match ev.recent_duration_secs {
