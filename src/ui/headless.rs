@@ -76,8 +76,11 @@ impl KovaaksApp {
     /// `egui`'s interactive-widget & resize layout debug overlays.
     pub fn apply_headless_theme(ctx: &egui::Context, debug_boxes: bool) {
         theme::apply_theme(ctx);
+        #[cfg(not(debug_assertions))]
+        let _ = debug_boxes;
         ctx.all_styles_mut(|style| {
             style.visuals.text_cursor.blink = false;
+            #[cfg(debug_assertions)]
             if debug_boxes {
                 style.debug.show_interactive_widgets = true;
                 style.debug.show_expand_width = true;

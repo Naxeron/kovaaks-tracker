@@ -1,6 +1,7 @@
 //! Main `eframe::App` implementation for KovaaK's Scenario Tracker.
 
 pub mod analytics;
+#[cfg(any(test, feature = "ui-snap"))]
 pub mod headless;
 pub mod theme;
 pub mod twin;
