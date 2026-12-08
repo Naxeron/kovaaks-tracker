@@ -61,7 +61,7 @@ cargo build --release
 ```
 
 See [development and releases](docs/DEVELOPMENT.md) for build dependencies,
-running both the Rust and Python dataset-publisher test suites, and maintaining
+running the desktop and headless publisher test suites, and maintaining
 the shared scenario dataset release.
 
 ## Credits

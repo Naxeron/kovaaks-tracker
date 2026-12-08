@@ -20,28 +20,39 @@ concurrency:
 
 jobs:
   discover:
-    name: Discover scenarios
+    name: Build publisher & discover scenarios
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.10'
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dependencies
-        run: pip install requests
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: scenario-publisher
+
+      - name: Build headless scenario-publisher binary
+        run: cargo build --release --locked --no-default-features --bin scenario-publisher
 
       - name: Discover popular scenarios
         env:
           MIN_ENTRIES: ${{ inputs.min_entries || '10' }}
         run: >-
-          python scripts/fetch_scenarios.py discover
+          ./target/release/scenario-publisher discover
           --min-entries "$MIN_ENTRIES"
           --output "$RUNNER_TEMP/discovered.json.gz"
+
+      - name: Upload scenario-publisher binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: scenario-publisher-bin
+          path: target/release/scenario-publisher
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Upload discovered scenario list
         uses: actions/upload-artifact@v7
@@ -61,16 +72,11 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Download scenario-publisher binary
+        uses: actions/download-artifact@v8
         with:
-          python-version: '3.10'
-
-      - name: Install dependencies
-        run: pip install requests
+          name: scenario-publisher-bin
+          path: ${{ runner.temp }}/bin
 
       - name: Download discovered scenario list
         uses: actions/download-artifact@v8
@@ -81,12 +87,13 @@ jobs:
       - name: Fetch accurate entry counts for shard
         env:
           SHARD_INDEX: ${{ matrix.shard }}
-        run: >-
-          python scripts/fetch_scenarios.py count-shard
-          --discovered "$RUNNER_TEMP/discovered/discovered.json.gz"
-          --shard-index "$SHARD_INDEX"
-          --shard-count 8
-          --output "$RUNNER_TEMP/shard-${SHARD_INDEX}.json.gz"
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/scenario-publisher"
+          "$RUNNER_TEMP/bin/scenario-publisher" count-shard \
+            --discovered "$RUNNER_TEMP/discovered/discovered.json.gz" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count 8 \
+            --output "$RUNNER_TEMP/shard-${SHARD_INDEX}.json.gz"
 
       - name: Upload shard counts
         uses: actions/upload-artifact@v7
@@ -106,19 +113,14 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
       - name: Set dataset output directory
         run: echo "DATA_OUTPUT_DIR=$RUNNER_TEMP/scenario-data" >> "$GITHUB_ENV"
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - name: Download scenario-publisher binary
+        uses: actions/download-artifact@v8
         with:
-          python-version: '3.10'
-
-      - name: Install dependencies
-        run: pip install requests
+          name: scenario-publisher-bin
+          path: ${{ runner.temp }}/bin
 
       - name: Download discovered scenario list
         uses: actions/download-artifact@v8
@@ -134,16 +136,17 @@ jobs:
           merge-multiple: true
 
       - name: Restore the previous published data
-        run: >-
-          python scripts/publish_scenarios.py bootstrap
-          --repo "$GITHUB_REPOSITORY"
-          --output-dir "$DATA_OUTPUT_DIR"
-          --seed-ref bea7dcdcd815850d0441753bdfb184cd5cb63f7e
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/scenario-publisher"
+          "$RUNNER_TEMP/bin/scenario-publisher" bootstrap \
+            --repo "$GITHUB_REPOSITORY" \
+            --output-dir "$DATA_OUTPUT_DIR" \
+            --seed-ref bea7dcdcd815850d0441753bdfb184cd5cb63f7e
 
       - name: Merge sharded counts into datasets
         id: merge
         run: >-
-          python scripts/fetch_scenarios.py merge
+          "$RUNNER_TEMP/bin/scenario-publisher" merge
           --discovered "$RUNNER_TEMP/discovered/discovered.json.gz"
           --shards-dir "$RUNNER_TEMP/shards"
           --shard-count 8
@@ -151,7 +154,7 @@ jobs:
 
       - name: Publish rolling release assets
         run: >-
-          python scripts/publish_scenarios.py publish
+          "$RUNNER_TEMP/bin/scenario-publisher" publish
           --repo "$GITHUB_REPOSITORY"
           --output-dir "$DATA_OUTPUT_DIR"
 

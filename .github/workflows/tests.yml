@@ -38,18 +38,14 @@ jobs:
       - name: Run Rust unit and integration tests
         run: cargo test --locked
 
-  python-scripts:
-    name: Dataset scripts (${{ matrix.python-version }})
+  rust-publisher:
+    name: Headless scenario publisher (no GUI deps)
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ['3.10', '3.14']
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install script test dependencies
-        run: python -m pip install -r requirements/dev.txt
-      - name: Run dataset publisher tests
-        run: python -m pytest -q
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run headless publisher and HTTP tests
+        run: cargo test --locked --no-default-features
+      - name: Build release publisher binary
+        run: cargo build --release --locked --no-default-features --bin scenario-publisher

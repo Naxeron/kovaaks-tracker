@@ -4278,3 +4278,76 @@ fn test_grind_calibration_and_next_rank_breakdown_with_pace_and_zombies() {
             .is_some_and(|p| p.contains("(avg:") && p.contains("/hr)"))
     );
 }
+
+#[test]
+fn test_publisher_datasets_stream_into_desktop_sqlite_cache() {
+    use kovaaks_tracker::publisher::{
+        HISTORY_ASSET, SCENARIOS_ASSET, merge_sharded_datasets, write_gzip_json,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let out_dir = dir.path().join("published");
+    let shards_dir = dir.path().join("shards");
+    let discovered_path = dir.path().join("discovered.json.gz");
+
+    write_gzip_json(
+        &discovered_path,
+        &json!([
+            {
+                "leaderboardId": 1001,
+                "scenarioName": "1wall6targets TE",
+                "counts": {"entries": 999999, "plays": 250000},
+                "scenario": {"aimType": "Clicking", "counts": {"entries": 999999}}
+            },
+            {
+                "leaderboardId": 1002,
+                "scenarioName": "Smoothbot",
+                "counts": {"entries": 888888, "plays": 120000},
+                "scenario": {"aimType": "Tracking", "counts": {"entries": 888888}}
+            }
+        ]),
+    )
+    .unwrap();
+    write_gzip_json(
+        &shards_dir.join("shard-0.json.gz"),
+        &json!({"shard_index": 0, "shard_count": 1, "counts": {"1001": 54321, "1002": 12345}}),
+    )
+    .unwrap();
+
+    let now = chrono::NaiveDate::from_ymd_opt(2026, 9, 30)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    assert!(merge_sharded_datasets(&discovered_path, &shards_dir, 1, &out_dir, Some(now)).unwrap());
+
+    let db = CacheDb::open_at(dir.path().join("cache.sqlite")).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let sc_bytes = std::fs::read(out_dir.join(SCENARIOS_ASSET)).unwrap();
+    let streamed = stream_scenarios_reader_to_db(
+        flate2::read::GzDecoder::new(&sc_bytes[..]),
+        &db,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(streamed, 2);
+
+    let hist_bytes = std::fs::read(out_dir.join(HISTORY_ASSET)).unwrap();
+    let merged_pts = stream_history_reader_to_db(
+        flate2::read::GzDecoder::new(&hist_bytes[..]),
+        &db,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(merged_pts, 2);
+
+    let (scenarios, _) = db.load_filtered_scenarios_and_scores_readonly(1000).unwrap();
+    assert_eq!(scenarios.len(), 2);
+    assert_eq!(scenarios[0].lid, "1001");
+    assert_eq!(scenarios[0].entries, 54_321);
+    assert_eq!(scenarios[0].plays, 250_000);
+    assert_eq!(scenarios[0].aim_type.as_deref(), Some("Clicking"));
+    assert_eq!(scenarios[1].lid, "1002");
+    assert_eq!(scenarios[1].entries, 12_345);
+    assert_eq!(scenarios[1].aim_type.as_deref(), Some("Tracking"));
+}

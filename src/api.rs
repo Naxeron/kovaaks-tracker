@@ -6,14 +6,14 @@ use std::fs;
 use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use chrono::{Local, TimeZone};
 use flate2::read::GzDecoder;
 use reqwest::StatusCode;
-use reqwest::blocking::{Client, Response};
+use reqwest::blocking::Client;
 use rusqlite::{OptionalExtension, params};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
@@ -22,269 +22,15 @@ use crate::constants::{
     API_FETCH_WORKERS, GITHUB_DATA_BASE, MAX_HISTORY_POINTS,
 };
 use crate::db::{CacheDb, FriendScore, UserScore, pack_u32_counts, unpack_u32_counts};
-use crate::rate_limit::{RequestPacer, parse_rate_limit_reset, parse_retry_after};
+pub use crate::http::{
+    ApiError, api_request_with_retry, api_request_with_retry_priority, build_http_client,
+    get_accurate_entry_count, is_cancelled, json_value_to_display_string, json_value_to_i64,
+    retry_wait, shared_http_client, shared_pacer,
+};
 use crate::scoring::{
     estimate_fetch_count, estimate_matching_count, normalize_scenario_name, parse_iso_dt,
 };
 use crate::twin::GlobalLeaderboardRow;
-
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-static KOVAAKS_PACER: OnceLock<RequestPacer> = OnceLock::new();
-static SHARED_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
-
-pub fn shared_pacer() -> &'static RequestPacer {
-    KOVAAKS_PACER.get_or_init(RequestPacer::default)
-}
-
-/// Process-wide HTTP/2-capable client that keeps TLS sessions and keep-alive pools warm.
-pub fn shared_http_client() -> Result<&'static Client, ApiError> {
-    if let Some(c) = SHARED_HTTP_CLIENT.get() {
-        return Ok(c);
-    }
-    let client = build_http_client()?;
-    Ok(SHARED_HTTP_CLIENT.get_or_init(|| client))
-}
-
-#[derive(Debug)]
-pub enum ApiError {
-    Cancelled,
-    HttpStatus { status: u16, message: String },
-    Transport(String),
-    Parse(String),
-    Database(String),
-}
-
-impl fmt::Display for ApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("Fetch cancelled"),
-            Self::HttpStatus { status, message } => write!(f, "HTTP {status}: {message}"),
-            Self::Transport(msg) => f.write_str(msg),
-            Self::Parse(msg) => f.write_str(msg),
-            Self::Database(msg) => f.write_str(msg),
-        }
-    }
-}
-
-impl std::error::Error for ApiError {}
-
-impl From<rusqlite::Error> for ApiError {
-    fn from(err: rusqlite::Error) -> Self {
-        Self::Database(err.to_string())
-    }
-}
-
-pub fn build_http_client() -> Result<Client, ApiError> {
-    Client::builder()
-        .pool_max_idle_per_host(API_FETCH_WORKERS.max(8))
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_keepalive(Duration::from_secs(30))
-        .http2_adaptive_window(true)
-        .timeout(Duration::from_secs(30))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| ApiError::Transport(e.to_string()))
-}
-
-pub fn is_cancelled(cancel: &AtomicBool) -> bool {
-    cancel.load(Ordering::Relaxed)
-}
-
-pub fn retry_wait(seconds: f64, cancel: &AtomicBool) -> Result<(), ApiError> {
-    let mut remaining = seconds.max(0.0);
-    while remaining > 0.0 {
-        if is_cancelled(cancel) {
-            return Err(ApiError::Cancelled);
-        }
-        let step = remaining.min(0.1);
-        std::thread::sleep(Duration::from_secs_f64(step));
-        remaining -= step;
-    }
-    if is_cancelled(cancel) {
-        return Err(ApiError::Cancelled);
-    }
-    Ok(())
-}
-
-fn is_kovaaks_host(url: &str) -> bool {
-    url.strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .and_then(|rest| rest.split('/').next())
-        .map(|host| host.split(':').next().unwrap_or(host).to_ascii_lowercase())
-        .is_some_and(|h| h == "kovaaks.com" || h == "www.kovaaks.com")
-}
-
-fn extract_rate_limit_delay(headers: &reqwest::header::HeaderMap) -> Option<f64> {
-    let retry_after = headers
-        .get("Retry-After")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_retry_after(Some(s), None));
-    let reset = headers
-        .get("X-RateLimit-Reset")
-        .or_else(|| headers.get("RateLimit-Reset"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| parse_rate_limit_reset(Some(s), None));
-    match (retry_after, reset) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn extract_rate_limit_remaining(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    headers
-        .get("X-RateLimit-Remaining")
-        .or_else(|| headers.get("RateLimit-Remaining"))
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-}
-
-/// Perform an HTTP GET or POST with shared 429 cooldowns, 5xx/network backoff, and cancellation.
-#[allow(clippy::too_many_arguments)]
-pub fn api_request_with_retry(
-    client: &Client,
-    method: reqwest::Method,
-    url: &str,
-    query: &[(&str, String)],
-    headers: &[(&str, String)],
-    timeout: Duration,
-    max_retries: usize,
-    cancel: &AtomicBool,
-) -> Result<Response, ApiError> {
-    api_request_with_retry_priority(
-        client,
-        method,
-        url,
-        query,
-        headers,
-        timeout,
-        max_retries,
-        cancel,
-        false,
-    )
-}
-
-/// Perform an HTTP GET or POST with optional priority admission ahead of bulk background workers.
-#[allow(clippy::too_many_arguments)]
-pub fn api_request_with_retry_priority(
-    client: &Client,
-    method: reqwest::Method,
-    url: &str,
-    query: &[(&str, String)],
-    headers: &[(&str, String)],
-    timeout: Duration,
-    max_retries: usize,
-    cancel: &AtomicBool,
-    high_priority: bool,
-) -> Result<Response, ApiError> {
-    let pacer = is_kovaaks_host(url).then(shared_pacer);
-    let cancel_fn = || is_cancelled(cancel);
-
-    for attempt in 0..=max_retries {
-        if cancel_fn() {
-            return Err(ApiError::Cancelled);
-        }
-        if let Some(p) = pacer
-            && !p.wait_with_priority(Some(&cancel_fn), high_priority)
-        {
-            return Err(ApiError::Cancelled);
-        }
-        if cancel_fn() {
-            return Err(ApiError::Cancelled);
-        }
-
-        let mut req = client.request(method.clone(), url).timeout(timeout);
-        if !query.is_empty() {
-            req = req.query(query);
-        }
-        for (k, v) in headers {
-            req = req.header(*k, v.as_str());
-        }
-        if method == reqwest::Method::POST {
-            req = req.body("");
-        }
-
-        let resp = match req.send() {
-            Ok(r) => r,
-            Err(err) => {
-                if attempt == max_retries {
-                    return Err(ApiError::Transport(err.to_string()));
-                }
-                let wait = (1u64 << (attempt + 1)).min(60) as f64;
-                log::warn!(
-                    "Connection error {err}; retrying {}/{max_retries} in {wait:.0}s",
-                    attempt + 1
-                );
-                retry_wait(wait, cancel)?;
-                continue;
-            }
-        };
-
-        let status = resp.status();
-        if status == StatusCode::TOO_MANY_REQUESTS {
-            let hint_secs = extract_rate_limit_delay(resp.headers());
-            let wait = if let Some(p) = pacer {
-                p.record_rate_limit_hint(hint_secs)
-            } else {
-                hint_secs
-                    .unwrap_or(0.0)
-                    .max((1u64 << (attempt + 1)).min(60) as f64)
-            };
-            if attempt == max_retries {
-                log::warn!("Rate limit (429) from {url}; cooldown {wait:.1}s; retries exhausted");
-                return Err(ApiError::HttpStatus {
-                    status: 429,
-                    message: "Rate limited (429)".to_string(),
-                });
-            }
-            log::warn!(
-                "Rate limit (429); {}cooldown {wait:.1}s, retrying {}/{max_retries}",
-                if pacer.is_some() { "shared " } else { "" },
-                attempt + 1
-            );
-            drop(resp);
-            if pacer.is_none() {
-                retry_wait(wait, cancel)?;
-            }
-            continue;
-        }
-
-        if status.is_server_error() && attempt < max_retries {
-            let wait = (1u64 << (attempt + 1)).min(60) as f64;
-            log::warn!(
-                "Server error {}; retrying {}/{max_retries} in {wait:.0}s",
-                status.as_u16(),
-                attempt + 1
-            );
-            drop(resp);
-            retry_wait(wait, cancel)?;
-            continue;
-        }
-
-        if status == StatusCode::NOT_MODIFIED || status.is_success() {
-            if let Some(p) = pacer {
-                p.record_success();
-                if let Some(rem) = extract_rate_limit_remaining(resp.headers()) {
-                    let reset = extract_rate_limit_delay(resp.headers());
-                    p.record_quota_hint(Some(rem), reset);
-                }
-            }
-            if attempt > 0 {
-                log::info!("Recovered {} {url} after {attempt} retries", method.as_str());
-            }
-            return Ok(resp);
-        }
-
-        return Err(ApiError::HttpStatus {
-            status: status.as_u16(),
-            message: status.canonical_reason().unwrap_or("HTTP error").to_string(),
-        });
-    }
-
-    Err(ApiError::Transport("Request exhausted retries".to_string()))
-}
 
 fn kovaaks_base_headers() -> Vec<(&'static str, String)> {
     vec![
@@ -700,39 +446,6 @@ where
     Ok(Some((effective_total, combined.into_iter().collect())))
 }
 
-fn json_value_to_display_string(val: Option<&Value>) -> String {
-    match val {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => {
-            if let Some(i) = n.as_i64() {
-                i.to_string()
-            } else if let Some(u) = n.as_u64() {
-                u.to_string()
-            } else if let Some(f) = n.as_f64() {
-                if f.fract() == 0.0 && f.abs() < 1e15 {
-                    format!("{:.0}", f)
-                } else {
-                    f.to_string()
-                }
-            } else {
-                n.to_string()
-            }
-        }
-        _ => String::new(),
-    }
-}
-
-fn json_value_to_i64(val: Option<&Value>) -> Option<i64> {
-    match val {
-        Some(Value::Number(n)) => n
-            .as_i64()
-            .or_else(|| n.as_u64().and_then(|u| i64::try_from(u).ok()))
-            .or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
-        _ => None,
-    }
-}
-
 /// Parse a friends-leaderboard API array into `(user_entry, friend_entries)`.
 pub fn parse_leaderboard_entries(
     entries: &[Value],
@@ -779,45 +492,6 @@ pub fn parse_leaderboard_entries(
     }
 
     (user_entry, friend_entries)
-}
-
-/// Fetch the accurate unique-player entry count from `/leaderboard/scores/global`.
-pub fn get_accurate_entry_count(
-    client: &Client,
-    leaderboard_id: &str,
-    cancel: &AtomicBool,
-) -> Result<Option<i64>, ApiError> {
-    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/global";
-    let query = [
-        ("leaderboardId", leaderboard_id.to_string()),
-        ("page", "0".to_string()),
-        ("max", "1".to_string()),
-    ];
-    let resp = match api_request_with_retry(
-        client,
-        reqwest::Method::GET,
-        url,
-        &query,
-        &[],
-        Duration::from_secs(15),
-        2,
-        cancel,
-    ) {
-        Ok(r) => r,
-        Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
-        Err(err) => {
-            log::debug!("Failed to fetch accurate count for lid={leaderboard_id}: {err}");
-            return Ok(None);
-        }
-    };
-    let data: Value = match resp.json() {
-        Ok(v) => v,
-        Err(err) => {
-            log::debug!("Invalid global count JSON for lid={leaderboard_id}: {err}");
-            return Ok(None);
-        }
-    };
-    Ok(json_value_to_i64(data.get("total")))
 }
 
 /// Candidate row extracted from `/webapp-backend/user/scenario/total-play`.

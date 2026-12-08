@@ -7,13 +7,6 @@ config.json
 # Rust
 /target/
 
-# Python
-__pycache__/
-*.pyc
-*.pyo
-.venv/
-.pytest_cache/
-
 # Application ZIPs and temporary build output
 dist/
 

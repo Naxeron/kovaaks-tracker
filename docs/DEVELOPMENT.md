@@ -17,28 +17,33 @@ Pass `--debug` (or set `KOVAAKS_DEBUG=1`) for verbose debug logging. Set `KOVAAK
 ## Layout
 
 ```text
-Cargo.toml                Rust desktop application manifest
+Cargo.toml                Rust desktop application & headless scenario-publisher manifest
 src/
-  main.rs                 Binary entry point and native window launch
-  lib.rs                  Library root
-  api.rs                  KovaaKs HTTP API, streaming gzip-JSON decoders, zombie checks
+  main.rs                 Desktop binary entry point and native window launch
+  bin/scenario_publisher.rs Headless CI dataset publisher CLI (builds with --no-default-features)
+  lib.rs                  Library root (feature-gated `app` desktop modules + headless core)
+  http.rs                 Shared HTTP/2 client, retry/429 handling, accurate entry count helper
+  publisher.rs            Sharded scenario discovery, counting, history merging, and GitHub release publisher
+  api.rs                  Desktop KovaaKs HTTP API, streaming gzip-JSON decoders, zombie checks
   config.rs               data/config.json loading, legacy migration, atomic saves
   constants.rs            Shared constants, URLs, column metadata, estimation curves
   credentials.rs          Native OS keyring integration (KovaaKsTracker)
   db.rs                   Bundled SQLite WAL cache (data/cache.sqlite)
+  eval.rs                 Headless offline Potential formula evaluator and optimizer CLI
+  formula_expr.rs         Sandboxed custom Potential formula expression compiler
   logging.rs              File + ring-buffer logger and RSS/peak memory diagnostics
   paths.rs                Runtime data/ resolution and platform Steam stats defaults
-  rate_limit.rs           Shared 429 cooldown and request pacing across workers
-  scoring.rs              Potential priority, rank percentiles, popularity trends, sorting
+  potential.rs            Potential score model, capture odds, and calibration
+  rate_limit.rs           Shared 429 cooldown and rolling-window request pacing across workers
+  scoring.rs              Rank percentiles, popularity trends, sorting, global points
   stats.rs                Incremental KovaaK's CSV stats parser
   table.rs                Headless table view model, filtering, sorting, global stats
+  twin.rs                 Aimer Twin & Aiming DNA similarity engine
   worker.rs               Background refresh, native OS file watcher, auto-sync, rank lookup
-  ui/                     egui dark theme, virtualized table, modals, log drawer
+  ui/                     egui dark theme, virtualized table, analytics, twin tab, modals, log drawer
 tests/
-  core_tests.rs           Rust unit & integration tests (isolated temp dirs)
-  test_*.py               Python tests for the CI scenario-dataset publisher scripts
-scripts/                  GitHub Actions dataset publisher (fetch_scenarios.py, publish_scenarios.py)
-kovaaks/                  Minimal Python API/rate-limit helpers imported by scripts/fetch_scenarios.py
+  core_tests.rs           Desktop app unit & integration tests (isolated temp dirs)
+  publisher_tests.rs      Headless scenario-publisher integration tests (no GUI/SQLite deps)
 .github/workflows/        CI tests, Linux/Windows release binary builds, scenario publishing
 data/                     Local settings, logs, SQLite cache (not committed)
 target/                   Cargo build output (not committed)
@@ -46,17 +51,16 @@ target/                   Cargo build output (not committed)
 
 ## Testing
 
-Run the Rust test suite (all tests use `tempfile::TempDir` and never touch `data/` or the OS keychain):
+Run the full Rust test suite (all tests use `tempfile::TempDir` and never touch `data/` or the OS keychain):
 
 ```bash
 cargo test
 ```
 
-Run the Python test suite for the GitHub Actions scenario dataset publisher scripts:
+Verify the headless CI dataset publisher compiles and passes tests without desktop GUI/SQLite dependencies:
 
 ```bash
-python -m pip install -r requirements/dev.txt
-python -m pytest -q
+cargo test --no-default-features
 ```
 
 ## Releases
@@ -79,6 +83,6 @@ For empirically verified details on KovaaK's cross-endpoint entry-count discrepa
 To generate datasets locally while preserving prior published history:
 
 ```bash
-python scripts/publish_scenarios.py bootstrap --repo Naxeron/kovaaks-tracker --output-dir data
-python scripts/fetch_scenarios.py --min-entries 10 --output-dir data
+cargo run --release --no-default-features --bin scenario-publisher -- bootstrap --repo Naxeron/kovaaks-tracker --output-dir data
+cargo run --release --no-default-features --bin scenario-publisher -- fetch --min-entries 10 --output-dir data
 ```
