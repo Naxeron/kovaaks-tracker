@@ -5107,24 +5107,85 @@ impl KovaaksApp {
         }
     }
 
-    fn render_status_and_logs(&mut self, ui: &mut egui::Ui) {
-        if self.cred_storage.should_show_notice(self.cred_warning) && !self.cred_message.is_empty()
-        {
-            ui.label(
-                RichText::new(&self.cred_message)
-                    .color(theme::ORANGE)
-                    .size(11.5),
-            );
-            ui.add_space(4.0);
+    fn render_footer_panels(&mut self, ctx: &egui::Context) {
+        // 1. Fixed-height status bar pinned at the very bottom edge.
+        // Keeping this panel strictly constant height (40px) guarantees [Log] and [Help]
+        // never shift vertically or clip below the window when toggling the log drawer.
+        egui::TopBottomPanel::bottom("status_bar_panel")
+            .resizable(false)
+            .exact_height(40.0)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                left: 14,
+                right: 14,
+                top: 6,
+                bottom: 8,
+            }))
+            .show(ctx, |ui| {
+                self.render_status_bar(ui);
+            });
+
+        // 2. Collapsible Activity Log drawer stacked cleanly *above* the fixed status bar
+        // with a deterministic height so it opens/closes on the click frame with zero 1-frame jump.
+        if self.log_open {
+            egui::TopBottomPanel::bottom("log_drawer_panel")
+                .resizable(false)
+                .exact_height(184.0)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                    left: 14,
+                    right: 14,
+                    top: 6,
+                    bottom: 0,
+                }))
+                .show(ctx, |ui| {
+                    self.render_log_drawer(ui);
+                });
         }
 
-        // Only display the 6px red progress bar during active work (never a full-width crimson
-        // strip while idle).
+        // 3. Optional active-work progress bar & credential warning notice stacked above the log drawer.
+        let show_cred_notice =
+            self.cred_storage.should_show_notice(self.cred_warning) && !self.cred_message.is_empty();
         let show_progress = self.fetch_in_progress
             || self.progress_indeterminate
             || (self.progress_total > 0.0
                 && self.progress_current > 0.0
                 && self.progress_current < self.progress_total);
+        if show_cred_notice || show_progress {
+            egui::TopBottomPanel::bottom("footer_progress_panel")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
+                    left: 14,
+                    right: 14,
+                    top: 6,
+                    bottom: 0,
+                }))
+                .show(ctx, |ui| {
+                    self.render_footer_progress_and_notice(ui, show_cred_notice, show_progress);
+                });
+        }
+    }
+
+    fn render_footer_progress_and_notice(
+        &mut self,
+        ui: &mut egui::Ui,
+        show_cred_notice: bool,
+        show_progress: bool,
+    ) {
+        if show_cred_notice {
+            ui.label(
+                RichText::new(&self.cred_message)
+                    .color(theme::ORANGE)
+                    .size(11.5),
+            );
+            if show_progress {
+                ui.add_space(4.0);
+            }
+        }
+
+        // Only display the 5px red progress bar during active work (never a full-width crimson
+        // strip while idle).
         if show_progress {
             let desired = Vec2::new(ui.available_width(), 5.0);
             let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
@@ -5152,72 +5213,73 @@ impl KovaaksApp {
                 );
                 painter.rect_filled(bar_rect, CornerRadius::same(3), theme::PRIMARY_RED);
             }
-            ui.add_space(5.0);
         }
+    }
 
-        // Expandable log drawer with contextual Copy/Clear actions inside its own header.
-        if self.log_open {
-            let rev = log_revision();
-            if rev != self.log_cached_rev {
-                let (new_rev, text) = get_logs_snapshot();
-                self.log_cached_rev = new_rev;
-                self.log_cached_text = text;
-            }
-            let has_logs = !self.log_cached_text.trim().is_empty();
+    fn render_log_drawer(&mut self, ui: &mut egui::Ui) {
+        let rev = log_revision();
+        if rev != self.log_cached_rev {
+            let (new_rev, text) = get_logs_snapshot();
+            self.log_cached_rev = new_rev;
+            self.log_cached_text = text;
+        }
+        let has_logs = !self.log_cached_text.trim().is_empty();
 
-            Frame::new()
-                .fill(theme::LOG_BG)
-                .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::bold_text("ACTIVITY LOG", 10.5, theme::TEXT_MUTED));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::compact_secondary_button(ui, "Clear", has_logs).clicked() {
-                                clear_logs();
-                                self.log_cached_text.clear();
-                                self.log_cached_rev = log_revision();
-                            }
-                            if theme::compact_secondary_button(ui, "Copy", has_logs).clicked() {
-                                ui.ctx().copy_text(self.log_cached_text.clone());
-                            }
-                        });
+        Frame::new()
+            .fill(theme::LOG_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text("ACTIVITY LOG", 10.5, theme::TEXT_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::compact_secondary_button(ui, "Clear", has_logs).clicked() {
+                            clear_logs();
+                            self.log_cached_text.clear();
+                            self.log_cached_rev = log_revision();
+                        }
+                        if theme::compact_secondary_button(ui, "Copy", has_logs).clicked() {
+                            ui.ctx().copy_text(self.log_cached_text.clone());
+                        }
                     });
-                    ui.add_space(4.0);
-                    ui.visuals_mut().clip_rect_margin = 0.0;
-                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                    egui::ScrollArea::vertical()
-                        .id_salt("log_drawer_scroll")
-                        .max_height(145.0)
-                        .min_scrolled_height(110.0)
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            if has_logs {
-                                let mut text_view = self.log_cached_text.as_str();
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut text_view)
-                                        .font(egui::TextStyle::Monospace)
-                                        .text_color(theme::LOG_TEXT)
-                                        .desired_rows(1)
-                                        .frame(false)
-                                        .margin(Margin::ZERO)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            } else {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("No log entries recorded in this session yet.")
-                                        .color(theme::TEXT_MUTED)
-                                        .size(11.5),
-                                );
-                            }
-                        });
                 });
-            ui.add_space(6.0);
-        }
+                ui.add_space(4.0);
+                let scroll_h = ui.available_height().max(60.0);
+                ui.visuals_mut().clip_rect_margin = 0.0;
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                egui::ScrollArea::vertical()
+                    .id_salt("log_drawer_scroll")
+                    .max_height(scroll_h)
+                    .min_scrolled_height(scroll_h)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if has_logs {
+                            let mut text_view = self.log_cached_text.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut text_view)
+                                    .font(egui::TextStyle::Monospace)
+                                    .text_color(theme::LOG_TEXT)
+                                    .desired_rows(1)
+                                    .frame(false)
+                                    .margin(Margin::ZERO)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        } else {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("No log entries recorded in this session yet.")
+                                    .color(theme::TEXT_MUTED)
+                                    .size(11.5),
+                            );
+                        }
+                    });
+            });
+    }
 
+    fn render_status_bar(&mut self, ui: &mut egui::Ui) {
         // Single sleek bottom status bar: [Log] [Help]  status text ...  [Clickable Last Run Chip]
         let avail_w = ui.available_width();
         let mut jump_last_run: Option<String> = None;
@@ -5245,6 +5307,7 @@ impl KovaaksApp {
                 .clicked()
                 {
                     self.log_open = !self.log_open;
+                    ui.ctx().request_repaint();
                 }
                 ui.add_space(4.0);
                 if theme::toolbar_toggle_button(
@@ -5258,6 +5321,7 @@ impl KovaaksApp {
                 .clicked()
                 {
                     self.help_modal_open = !self.help_modal_open;
+                    ui.ctx().request_repaint();
                 }
                 ui.add_space(6.0);
 
@@ -5467,6 +5531,7 @@ impl KovaaksApp {
         if cancel_now {
             self.login_modal.open = false;
             self.login_modal.password.clear();
+            ctx.request_repaint();
             return;
         }
 
@@ -6149,6 +6214,7 @@ impl KovaaksApp {
             self.settings_modal.open = false;
             self.settings_modal.confirm_forget = false;
             self.settings_modal.password.clear();
+            ctx.request_repaint();
             return;
         }
 
@@ -6330,6 +6396,7 @@ impl KovaaksApp {
 
         egui::Window::new("Shortcuts & Glossary")
             .id(egui::Id::new("help_modal_window"))
+            .order(egui::Order::Foreground)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -6494,6 +6561,7 @@ impl KovaaksApp {
 
         if close_now {
             self.help_modal_open = false;
+            ctx.request_repaint();
         }
     }
 
@@ -7963,6 +8031,7 @@ impl KovaaksApp {
             });
             if toggle_close {
                 self.help_modal_open = false;
+                ctx.request_repaint();
             }
             return;
         }
@@ -8027,6 +8096,7 @@ impl KovaaksApp {
         });
         if open_help {
             self.help_modal_open = true;
+            ctx.request_repaint();
             return;
         }
 
@@ -8059,6 +8129,7 @@ impl KovaaksApp {
             }
         } else if key_l {
             self.log_open = !self.log_open;
+            ctx.request_repaint();
         } else if self.active_tab == ActiveTab::Tracker {
             if key_i {
                 self.inspector_open = !self.inspector_open;
@@ -8106,18 +8177,8 @@ impl KovaaksApp {
                 self.render_header(ui);
             });
 
-        // Bottom status bar, active-only progress bar, and collapsible log drawer
-        egui::TopBottomPanel::bottom("footer_panel")
-            .show_separator_line(false)
-            .frame(Frame::new().fill(theme::BG_COLOR).inner_margin(Margin {
-                left: 14,
-                right: 14,
-                top: 6,
-                bottom: 8,
-            }))
-            .show(ctx, |ui| {
-                self.render_status_and_logs(ui);
-            });
+        // Bottom fixed status bar, collapsible log drawer, and active-only progress/notices
+        self.render_footer_panels(ctx);
 
         // Right-hand Potential Inspector panel is scoped strictly to the Tracker tab.
         let show_inspector = self.active_tab == ActiveTab::Tracker && self.inspector_open;
@@ -8147,8 +8208,11 @@ impl KovaaksApp {
                         bottom: 6,
                     })
                     .show(ui, |ui| {
-                        // Fill full CentralPanel height even when 0 rows or a few filtered rows show.
-                        ui.set_min_size(ui.available_size());
+                        // Fill full CentralPanel height and lock outer card width so narrow
+                        // sub-view tables can never push the card border past the window edge.
+                        let card_inner = ui.available_size();
+                        ui.set_min_size(card_inner);
+                        ui.set_max_width(card_inner.x);
                         self.render_global_autoplay_banner(ui);
                         match self.active_tab {
                             ActiveTab::Tracker => {

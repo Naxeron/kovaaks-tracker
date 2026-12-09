@@ -1584,13 +1584,16 @@ pub fn toolbar_toggle_button(
         egui::StrokeKind::Inside,
     );
     let icon_center = Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y);
-    draw_vector_icon(
-        painter,
-        icon_center,
-        icon_size,
-        icon,
-        if active { accent } else { fg },
-    );
+    let icon_color = if active {
+        if accent == SEGMENT_ACTIVE_BORDER {
+            Color32::WHITE
+        } else {
+            accent
+        }
+    } else {
+        fg
+    };
+    draw_vector_icon(painter, icon_center, icon_size, icon, icon_color);
     let text_pos = Pos2::new(
         rect.left() + pad_x + icon_size + gap,
         rect.center().y - galley.size().y * 0.5,

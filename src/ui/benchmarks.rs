@@ -495,20 +495,172 @@ pub fn render_benchmarks_view(
     };
 
     // -----------------------------------------------------------------------
-    // 1. Top Control Strip (hidden on cross-pack Easy Wins view to avoid chrome bloat)
+    // 1. Sub-tab switcher (pinned at the top so switching tabs never shifts Y)
+    // -----------------------------------------------------------------------
+    let top_avail_w = ui.available_width();
+    let tabs: &[(BenchmarkSubTab, &str, Color32)] = &[
+        (BenchmarkSubTab::Sheet, "Sheet", theme::NEUTRAL_ACCENT),
+        (BenchmarkSubTab::Potential, "Push Queue", theme::NEUTRAL_ACCENT),
+        (BenchmarkSubTab::EasyWins, "Easy Wins", theme::NEUTRAL_ACCENT),
+        (BenchmarkSubTab::History, "Rank History", theme::NEUTRAL_ACCENT),
+        (BenchmarkSubTab::Radar, "Radar & Balance", theme::NEUTRAL_ACCENT),
+    ];
+    let render_subtab_utilities =
+        |ui: &mut egui::Ui, state: &mut BenchmarksViewState, actions: &mut BenchmarksActions| {
+            if is_easy_wins {
+                render_packs_menu(ui, state, actions, false);
+            } else if let Some(ev) = eval {
+                let more_lbl = if sens_prefetch_in_progress {
+                    "More (Sens...)"
+                } else {
+                    "More"
+                };
+                theme::dropdown_menu_button(
+                    ui,
+                    "benchmarks_more_menu",
+                    more_lbl,
+                    "Sensitivity prefetch, spreadsheet copy, and external links",
+                    205.0,
+                    |ui| {
+                        let sens_item = if sens_prefetch_in_progress {
+                            "Prefetching Top-100 Sens..."
+                        } else {
+                            "Prefetch Top-100 Sens"
+                        };
+                        if theme::popup_menu_item(ui, sens_item, !sens_prefetch_in_progress)
+                            .on_hover_text(
+                                "Fetch Top-100 cm/360, FOV, FPS & score curves for every scenario in this benchmark (~5–7s once, cached locally)",
+                            )
+                            .clicked()
+                        {
+                            actions.prefetch_top_meta = true;
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        if theme::popup_menu_item(ui, "Copy Scores for Sheets", true)
+                            .on_hover_text("Copy all scenario scores (one per line) for spreadsheets")
+                            .clicked()
+                        {
+                            actions.copy_scores = true;
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        ui.separator();
+                        let evxl_tip = if steam_id.is_some() {
+                            "Open this benchmark for your Steam ID on evxl.app"
+                        } else {
+                            "Open KovaaK's benchmarks on evxl.app (set Steam ID in Settings for direct profile links)"
+                        };
+                        if theme::popup_menu_item(ui, "Open on evxl.app ↗", true)
+                            .on_hover_text(evxl_tip)
+                            .clicked()
+                        {
+                            actions.open_evxl_url = true;
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        if let Some(ref url) = ev.spreadsheet_url
+                            && !url.trim().is_empty()
+                            && theme::popup_menu_item(ui, "Open Original Sheet ↗", true)
+                                .on_hover_text("Open original community benchmark spreadsheet")
+                                .clicked()
+                        {
+                            actions.open_spreadsheet_url = Some(url.clone());
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                    },
+                );
+
+                // Direct Playlist launch button (daily play action stays 1 click)
+                if let Some(ref sc) = ev.sharecode
+                    && !sc.trim().is_empty()
+                    && theme::compact_secondary_icon_button(
+                        ui,
+                        theme::ButtonIcon::Play,
+                        "Playlist",
+                        true,
+                    )
+                    .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
+                    .clicked()
+                {
+                    actions.launch_playlist = Some(sc.clone());
+                }
+
+                if ev.has_what_if_edits {
+                    if theme::compact_action_button(ui, "Reset What-If", theme::ORANGE, true)
+                        .on_hover_text("Clear simulated score edits and return to live scores")
+                        .clicked()
+                    {
+                        state.what_if_overrides.clear();
+                        state.editing_scenario = None;
+                    }
+                } else if let Some(err) = sync_error {
+                    ui.label(
+                        RichText::new(format!("Sync warning: {err}"))
+                            .color(theme::ORANGE)
+                            .size(10.8),
+                    );
+                }
+            }
+        };
+
+    let subtab_single_row = top_avail_w >= if eval.is_some_and(|e| e.has_what_if_edits) {
+        760.0
+    } else {
+        660.0
+    };
+    if subtab_single_row {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            theme::segmented_control(ui, tabs, &mut state.sub_tab, true);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                render_subtab_utilities(ui, state, &mut actions);
+            });
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            theme::segmented_control(ui, tabs, &mut state.sub_tab, true);
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            render_subtab_utilities(ui, state, &mut actions);
+        });
+    }
+
+    ui.add_space(6.0);
+
+    // Refresh flag after sub-tab click so switching to/from Easy Wins reflects on this frame.
+    let is_easy_wins = state.sub_tab == BenchmarkSubTab::EasyWins;
+
+    // -----------------------------------------------------------------------
+    // 2. Pack & Difficulty Strip (hidden on cross-pack Easy Wins view)
     // -----------------------------------------------------------------------
     if !is_easy_wins {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+        let cur_name = if profiles.len() > 12 {
+            format!("{} ({})", active_profile.benchmark_name, profiles.len())
+        } else {
+            active_profile.benchmark_name.clone()
+        };
+        let diff_opts: Vec<(usize, &str, Color32)> = active_profile
+            .difficulties
+            .iter()
+            .enumerate()
+            .map(|(didx, diff)| (didx, diff.difficulty_name.as_str(), theme::NEUTRAL_ACCENT))
+            .collect();
+        let est_diffs_w: f32 = diff_opts
+            .iter()
+            .map(|(_, lbl, _)| (lbl.len() as f32 * 6.8 + 18.0).max(46.0))
+            .sum::<f32>()
+            + 8.0;
+        let combo_w = if top_avail_w < 860.0 { 172.0 } else { 205.0 };
+        let pack_single_row = top_avail_w >= (combo_w + est_diffs_w + 160.0);
 
-            let cur_name = if profiles.len() > 12 {
-                format!("{} ({})", active_profile.benchmark_name, profiles.len())
-            } else {
-                active_profile.benchmark_name.clone()
-            };
+        let render_pack_left = |ui: &mut egui::Ui,
+                                state: &mut BenchmarksViewState,
+                                actions: &mut BenchmarksActions| {
             egui::ComboBox::from_id_salt("benchmark_selector_combo")
                 .selected_text(theme::bold_text(&cur_name, 12.2, theme::TEXT_PRIMARY))
-                .width(205.0)
+                .width(combo_w)
                 .show_ui(ui, |ui| {
                     ui.set_min_width(290.0);
                     if profiles.len() > 5 {
@@ -655,12 +807,6 @@ pub fn render_benchmarks_view(
                 });
 
             // Difficulty selector as a restrained segmented control (no neon pills)
-            let diff_opts: Vec<(usize, &str, Color32)> = active_profile
-                .difficulties
-                .iter()
-                .enumerate()
-                .map(|(didx, diff)| (didx, diff.difficulty_name.as_str(), theme::NEUTRAL_ACCENT))
-                .collect();
             let mut selected_diff = state.selected_difficulty_idx;
             if theme::segmented_control(ui, &diff_opts, &mut selected_diff, true)
                 && selected_diff != state.selected_difficulty_idx
@@ -670,39 +816,61 @@ pub fn render_benchmarks_view(
                 state.editing_scenario = None;
                 actions.selection_changed = true;
             }
+        };
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                render_packs_menu(
-                    ui,
-                    state,
-                    &mut actions,
-                    active_profile.difficulties.len() > 1,
-                );
+        let render_pack_right = |ui: &mut egui::Ui,
+                                 state: &mut BenchmarksViewState,
+                                 actions: &mut BenchmarksActions| {
+            render_packs_menu(
+                ui,
+                state,
+                actions,
+                active_profile.difficulties.len() > 1,
+            );
 
-                // Quiet Sync button (does not compete with header Refresh CTA)
-                let sync_label = if sync_in_progress { "Syncing..." } else { "Sync" };
-                let sync_resp = theme::icon_button(
-                    ui,
-                    theme::ButtonIcon::Refresh,
-                    Some(sync_label),
-                    theme::ButtonStyle {
-                        enabled: !sync_in_progress,
-                        ..theme::ButtonStyle::subtle()
-                    },
-                )
-                .on_hover_text(
-                    "Fetch thresholds & live scores from KovaaK's API (Shift+click to sync all difficulties)",
-                );
-                if sync_resp.clicked() && !sync_in_progress {
-                    if ui.input(|i| i.modifiers.shift) {
-                        actions.sync_all_difficulties = true;
-                    } else {
-                        actions.sync_active_difficulty = true;
-                    }
+            // Quiet Sync button (does not compete with header Refresh CTA)
+            let sync_label = if sync_in_progress { "Syncing..." } else { "Sync" };
+            let sync_resp = theme::icon_button(
+                ui,
+                theme::ButtonIcon::Refresh,
+                Some(sync_label),
+                theme::ButtonStyle {
+                    enabled: !sync_in_progress,
+                    ..theme::ButtonStyle::subtle()
+                },
+            )
+            .on_hover_text(
+                "Fetch thresholds & live scores from KovaaK's API (Shift+click to sync all difficulties)",
+            );
+            if sync_resp.clicked() && !sync_in_progress {
+                if ui.input(|i| i.modifiers.shift) {
+                    actions.sync_all_difficulties = true;
+                } else {
+                    actions.sync_active_difficulty = true;
                 }
+            }
+        };
+
+        if pack_single_row {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                render_pack_left(ui, state, &mut actions);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    render_pack_right(ui, state, &mut actions);
+                });
             });
-        });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                render_pack_left(ui, state, &mut actions);
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                render_pack_right(ui, state, &mut actions);
+            });
+        }
 
         ui.add_space(6.0);
     }
@@ -722,7 +890,7 @@ pub fn render_benchmarks_view(
     }
 
     // -----------------------------------------------------------------------
-    // 2. Hero Rank & Energy Summary (Full Hero Card on Sheet; slim 1-line bar on secondary sub-tabs)
+    // 3. Hero Rank & Energy Summary (Full Hero Card on Sheet; slim 1-line bar on secondary sub-tabs)
     // -----------------------------------------------------------------------
     if !is_easy_wins
         && let Some(ev) = eval
@@ -734,119 +902,6 @@ pub fn render_benchmarks_view(
         }
         ui.add_space(6.0);
     }
-
-    // -----------------------------------------------------------------------
-    // 3. Sub-tab switcher & compact benchmark utilities
-    // -----------------------------------------------------------------------
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-        let tabs: &[(BenchmarkSubTab, &str, Color32)] = &[
-            (BenchmarkSubTab::Sheet, "Sheet", theme::NEUTRAL_ACCENT),
-            (BenchmarkSubTab::Potential, "Push Queue", theme::NEUTRAL_ACCENT),
-            (BenchmarkSubTab::EasyWins, "Easy Wins", theme::NEUTRAL_ACCENT),
-            (BenchmarkSubTab::History, "Rank History", theme::NEUTRAL_ACCENT),
-            (BenchmarkSubTab::Radar, "Radar & Balance", theme::NEUTRAL_ACCENT),
-        ];
-        theme::segmented_control(ui, tabs, &mut state.sub_tab, true);
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if is_easy_wins {
-                render_packs_menu(ui, state, &mut actions, false);
-            } else if let Some(ev) = eval {
-                let more_lbl = if sens_prefetch_in_progress {
-                    "More (Sens...)"
-                } else {
-                    "More"
-                };
-                theme::dropdown_menu_button(
-                    ui,
-                    "benchmarks_more_menu",
-                    more_lbl,
-                    "Sensitivity prefetch, spreadsheet copy, and external links",
-                    205.0,
-                    |ui| {
-                        let sens_item = if sens_prefetch_in_progress {
-                            "Prefetching Top-100 Sens..."
-                        } else {
-                            "Prefetch Top-100 Sens"
-                        };
-                        if theme::popup_menu_item(ui, sens_item, !sens_prefetch_in_progress)
-                            .on_hover_text(
-                                "Fetch Top-100 cm/360, FOV, FPS & score curves for every scenario in this benchmark (~5–7s once, cached locally)",
-                            )
-                            .clicked()
-                        {
-                            actions.prefetch_top_meta = true;
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        if theme::popup_menu_item(ui, "Copy Scores for Sheets", true)
-                            .on_hover_text("Copy all scenario scores (one per line) for spreadsheets")
-                            .clicked()
-                        {
-                            actions.copy_scores = true;
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        ui.separator();
-                        let evxl_tip = if steam_id.is_some() {
-                            "Open this benchmark for your Steam ID on evxl.app"
-                        } else {
-                            "Open KovaaK's benchmarks on evxl.app (set Steam ID in Settings for direct profile links)"
-                        };
-                        if theme::popup_menu_item(ui, "Open on evxl.app ↗", true)
-                            .on_hover_text(evxl_tip)
-                            .clicked()
-                        {
-                            actions.open_evxl_url = true;
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                        if let Some(ref url) = ev.spreadsheet_url
-                            && !url.trim().is_empty()
-                            && theme::popup_menu_item(ui, "Open Original Sheet ↗", true)
-                                .on_hover_text("Open original community benchmark spreadsheet")
-                                .clicked()
-                        {
-                            actions.open_spreadsheet_url = Some(url.clone());
-                            ui.memory_mut(|m| m.close_popup());
-                        }
-                    },
-                );
-
-                // Direct Playlist launch button (daily play action stays 1 click)
-                if let Some(ref sc) = ev.sharecode
-                    && !sc.trim().is_empty()
-                    && theme::compact_secondary_icon_button(
-                        ui,
-                        theme::ButtonIcon::Play,
-                        "Playlist",
-                        true,
-                    )
-                    .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
-                    .clicked()
-                {
-                    actions.launch_playlist = Some(sc.clone());
-                }
-
-                if ev.has_what_if_edits {
-                    if theme::compact_action_button(ui, "Reset What-If", theme::ORANGE, true)
-                        .on_hover_text("Clear simulated score edits and return to live scores")
-                        .clicked()
-                    {
-                        state.what_if_overrides.clear();
-                        state.editing_scenario = None;
-                    }
-                } else if let Some(err) = sync_error {
-                    ui.label(
-                        RichText::new(format!("Sync warning: {err}"))
-                            .color(theme::ORANGE)
-                            .size(10.8),
-                    );
-                }
-            }
-        });
-    });
-
-    ui.add_space(6.0);
 
     // -----------------------------------------------------------------------
     // 4. Active Sub-View Content
@@ -1378,8 +1433,10 @@ fn render_hero_summary(
         });
     };
 
+    let inner_w = (avail_w - 22.0).max(200.0);
     card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_width(inner_w);
+        ui.set_max_width(inner_w);
         if single_row {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(12.0, 4.0);
@@ -1414,13 +1471,18 @@ fn render_slim_hero_strip(
 ) {
     let rank_col = hex_to_color32(&ev.overall_rank_color, theme::TEXT_PRIMARY);
     let rank_text_col = readable_on_dark(rank_col);
+    let avail_w = ui.available_width();
+    let inner_w = (avail_w - 22.0).max(200.0);
+    let show_friend_delta_inline = inner_w >= 900.0;
+    let name_max_w = (inner_w - if show_friend_delta_inline { 560.0 } else { 440.0 }).clamp(70.0, 260.0);
     Frame::new()
         .fill(theme::INPUT_BG)
         .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
@@ -1470,10 +1532,18 @@ fn render_slim_hero_strip(
                             .color(theme::TEXT_MUTED)
                             .size(10.8),
                     );
-                    ui.add(
-                        egui::Label::new(theme::bold_text(&top_sc.name, 11.4, theme::TEXT_PRIMARY))
+                    ui.scope(|ui| {
+                        ui.set_max_width(name_max_w);
+                        ui.add(
+                            egui::Label::new(theme::bold_text(
+                                &top_sc.name,
+                                11.4,
+                                theme::TEXT_PRIMARY,
+                            ))
                             .truncate(),
-                    );
+                        )
+                        .on_hover_text(&top_sc.name);
+                    });
                     if theme::compact_play_button(ui, "Play", true)
                         .on_hover_text(format!("Launch '{}' in KovaaK's", top_sc.name))
                         .clicked()
@@ -1489,9 +1559,15 @@ fn render_slim_hero_strip(
                         .compare_friend
                         .as_deref()
                         .unwrap_or("Compare Friend...");
+                    let friend_tip = match (&ev.friend_name, ev.friend_overall_energy) {
+                        (Some(fname), Some(fe)) => {
+                            format!("vs {fname} ({:+.1}E)", ev.overall_energy - fe)
+                        }
+                        _ => "Compare against a friend on this benchmark".to_string(),
+                    };
                     egui::ComboBox::from_id_salt("bench_slim_compare_friend_combo")
                         .selected_text(RichText::new(cmp_text).size(11.0).color(theme::TEXT_PRIMARY))
-                        .width(126.0)
+                        .width(122.0)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(state.compare_friend.is_none(), "None")
@@ -1505,8 +1581,12 @@ fn render_slim_hero_strip(
                                     state.compare_friend = Some(f.clone());
                                 }
                             }
-                        });
-                    if let (Some(fname), Some(fe)) = (&ev.friend_name, ev.friend_overall_energy) {
+                        })
+                        .response
+                        .on_hover_text(friend_tip);
+                    if show_friend_delta_inline
+                        && let (Some(fname), Some(fe)) = (&ev.friend_name, ev.friend_overall_energy)
+                    {
                         let delta = ev.overall_energy - fe;
                         let col = if delta >= 0.0 {
                             theme::AUTOPLAY_GREEN
@@ -1530,21 +1610,46 @@ fn render_sheet_table(
     state: &mut BenchmarksViewState,
     actions: &mut BenchmarksActions,
 ) {
-    let avail_w = ui.available_width().max(520.0);
+    let container_w = ui.available_width().max(320.0);
     let num_ranks = ev.ranks.len().max(1);
     let has_friend = ev.friend_name.is_some();
 
-    // Responsive column widths
-    let w_cat = 78.0_f32;
-    let w_act = 44.0_f32;
-    let w_score = 72.0_f32;
-    let w_pot = 56.0_f32;
-    let w_energy = 58.0_f32;
-    let w_friend = if has_friend { 76.0_f32 } else { 0.0_f32 };
-    let fixed = w_cat + w_act + w_score + w_pot + w_energy + w_friend + 28.0;
-    let flex_pool = (avail_w - fixed).max(220.0);
-    let w_name = (flex_pool * 0.40).clamp(135.0, 250.0);
-    let w_rank_col = ((flex_pool - w_name) / num_ranks as f32).clamp(46.0, 118.0);
+    // Responsive column widths strictly accounting for inner frame margins (12px), borders (2px),
+    // and every 4px inter-column gap so narrow windows never push the outer card border off-screen.
+    const FRAME_CHROME: f32 = 14.0;
+    const COL_GAP: f32 = 4.0;
+    let compact = container_w < 920.0;
+    let w_cat = if compact { 64.0_f32 } else { 78.0_f32 };
+    let w_act = if compact { 42.0_f32 } else { 44.0_f32 };
+    let w_score = if compact { 62.0_f32 } else { 72.0_f32 };
+    let w_pot = if compact { 42.0_f32 } else { 56.0_f32 };
+    let w_energy = if compact { 46.0_f32 } else { 58.0_f32 };
+    let w_friend = if has_friend {
+        if compact { 58.0_f32 } else { 76.0_f32 }
+    } else {
+        0.0_f32
+    };
+    let num_cols = 6 + num_ranks + usize::from(has_friend);
+    let total_gaps = (num_cols.saturating_sub(1)) as f32 * COL_GAP;
+    let fixed_sum = w_cat + w_act + w_score + w_pot + w_energy + w_friend;
+    let flex_avail = (container_w - FRAME_CHROME - total_gaps - fixed_sum).max(0.0);
+
+    let min_name = if compact { 112.0_f32 } else { 135.0_f32 };
+    let min_rank = if compact { 42.0_f32 } else { 46.0_f32 };
+    let min_flex = min_name + min_rank * num_ranks as f32;
+
+    let (w_name, w_rank_col) = if flex_avail >= min_flex {
+        let ideal_name = (flex_avail * 0.40).clamp(min_name, 250.0);
+        let max_name_for_ranks = (flex_avail - min_rank * num_ranks as f32).max(min_name);
+        let name_w = ideal_name.min(max_name_for_ranks);
+        let rank_w = ((flex_avail - name_w) / num_ranks as f32).clamp(min_rank, 118.0);
+        (name_w, rank_w)
+    } else {
+        (min_name, min_rank)
+    };
+    let row_inner_w = (fixed_sum + w_name + w_rank_col * num_ranks as f32 + total_gaps)
+        .max(container_w - FRAME_CHROME);
+    let needs_hscroll = row_inner_w + FRAME_CHROME > container_w + 0.5;
 
     // Above-the-fold micro-hint so inline What-If score editing is immediately discoverable.
     ui.horizontal(|ui| {
@@ -1558,116 +1663,120 @@ fn render_sheet_table(
     });
     ui.add_space(3.0);
 
-    // Table header bar
-    Frame::new()
-        .fill(theme::HEADER_ROW_BG)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
-        .corner_radius(CornerRadius {
-            nw: 4,
-            ne: 4,
-            sw: 0,
-            se: 0,
-        })
-        .inner_margin(Margin::symmetric(6, 5))
-        .show(ui, |ui| {
-            ui.set_width(avail_w - 14.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let (h_sub, _) = ui.allocate_exact_size(Vec2::new(w_cat, 16.0), Sense::hover());
-                ui.painter().text(
-                    Pos2::new(h_sub.left() + 7.0, h_sub.center().y),
-                    Align2::LEFT_CENTER,
-                    "Subcat",
-                    FontId::new(10.5, theme::bold_family()),
-                    theme::TEXT_MUTED,
-                );
-                let (h_act, _) = ui.allocate_exact_size(Vec2::new(w_act, 16.0), Sense::hover());
-                ui.painter().text(
-                    h_act.center(),
-                    Align2::CENTER_CENTER,
-                    "Actions",
-                    FontId::new(10.0, theme::bold_family()),
-                    theme::TEXT_MUTED,
-                );
-                let (h_name, _) = ui.allocate_exact_size(Vec2::new(w_name, 16.0), Sense::hover());
-                ui.painter().text(
-                    Pos2::new(h_name.left() + 2.0, h_name.center().y),
-                    Align2::LEFT_CENTER,
-                    "Scenario",
-                    FontId::new(10.5, theme::bold_family()),
-                    theme::TEXT_MUTED,
-                );
-                ui.add_sized([w_score, 16.0], egui::Label::new(theme::bold_text("Score", 10.5, theme::TEXT_MUTED)))
-                    .on_hover_text("Click any score cell to simulate a What-If score");
-                ui.add_sized([w_pot, 16.0], egui::Label::new(theme::bold_text("Push", 10.5, theme::TEXT_MUTED)))
-                    .on_hover_text("Benchmark push priority: expected Energy gain & rank-up impact per minute");
-                for r in &ev.ranks {
-                    let rcol = readable_on_dark(hex_to_color32(&r.color, theme::TEXT_PRIMARY));
-                    ui.add_sized(
-                        [w_rank_col, 16.0],
-                        egui::Label::new(theme::bold_text(&r.name, 10.5, rcol)).truncate(),
+    let mut render_table_content = |ui: &mut egui::Ui| {
+        ui.set_width(row_inner_w + FRAME_CHROME);
+        // Table header bar
+        Frame::new()
+            .fill(theme::HEADER_ROW_BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+            .corner_radius(CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(6, 5))
+            .show(ui, |ui| {
+                ui.set_width(row_inner_w);
+                ui.set_max_width(row_inner_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = COL_GAP;
+                    let (h_sub, _) = ui.allocate_exact_size(Vec2::new(w_cat, 16.0), Sense::hover());
+                    ui.painter().with_clip_rect(h_sub).text(
+                        Pos2::new(h_sub.left() + 7.0, h_sub.center().y),
+                        Align2::LEFT_CENTER,
+                        "Subcat",
+                        FontId::new(10.5, theme::bold_family()),
+                        theme::TEXT_MUTED,
                     );
-                }
-                ui.add_sized([w_energy, 16.0], egui::Label::new(theme::bold_text("Energy", 10.5, theme::TEXT_MUTED)))
-                    .on_hover_text("Subcategory energy score");
-                if has_friend {
-                    ui.add_sized(
-                        [w_friend, 16.0],
-                        egui::Label::new(theme::bold_text("Friend", 10.5, theme::YELLOW)),
+                    let (h_act, _) = ui.allocate_exact_size(Vec2::new(w_act, 16.0), Sense::hover());
+                    ui.painter().text(
+                        h_act.center(),
+                        Align2::CENTER_CENTER,
+                        "Actions",
+                        FontId::new(10.0, theme::bold_family()),
+                        theme::TEXT_MUTED,
                     );
-                }
+                    let (h_name, _) = ui.allocate_exact_size(Vec2::new(w_name, 16.0), Sense::hover());
+                    ui.painter().with_clip_rect(h_name).text(
+                        Pos2::new(h_name.left() + 2.0, h_name.center().y),
+                        Align2::LEFT_CENTER,
+                        "Scenario",
+                        FontId::new(10.5, theme::bold_family()),
+                        theme::TEXT_MUTED,
+                    );
+                    ui.add_sized([w_score, 16.0], egui::Label::new(theme::bold_text("Score", 10.5, theme::TEXT_MUTED)))
+                        .on_hover_text("Click any score cell to simulate a What-If score");
+                    ui.add_sized([w_pot, 16.0], egui::Label::new(theme::bold_text("Push", 10.5, theme::TEXT_MUTED)))
+                        .on_hover_text("Benchmark push priority: expected Energy gain & rank-up impact per minute");
+                    for r in &ev.ranks {
+                        let rcol = readable_on_dark(hex_to_color32(&r.color, theme::TEXT_PRIMARY));
+                        ui.add_sized(
+                            [w_rank_col, 16.0],
+                            egui::Label::new(theme::bold_text(&r.name, 10.5, rcol)).truncate(),
+                        );
+                    }
+                    ui.add_sized([w_energy, 16.0], egui::Label::new(theme::bold_text("Energy", 10.5, theme::TEXT_MUTED)))
+                        .on_hover_text("Subcategory energy score");
+                    if has_friend {
+                        ui.add_sized(
+                            [w_friend, 16.0],
+                            egui::Label::new(theme::bold_text("Friend", 10.5, theme::YELLOW)),
+                        );
+                    }
+                });
             });
-        });
 
-    // Subcategory index lookup for displaying subcategory energy once per group + linking continuation rows
-    let mut sub_energy_info: HashMap<usize, (bool, f64, usize)> = HashMap::new();
-    for (si, sub) in ev.subcategories.iter().enumerate() {
-        for (pos, &sc_idx) in sub.scenario_indices.iter().enumerate() {
-            sub_energy_info.insert(sc_idx, (pos == 0, sub.energy, si));
-        }
-    }
-
-    let mut prev_cat = "";
-    let mut prev_sub = "";
-    for (row_i, sc) in ev.scenarios.iter().enumerate() {
-        if !prev_cat.is_empty() {
-            if prev_cat != sc.category_name {
-                ui.add_space(6.0);
-            } else if prev_sub != sc.subcategory_name {
-                ui.add_space(3.0);
+        // Subcategory index lookup for displaying subcategory energy once per group + linking continuation rows
+        let mut sub_energy_info: HashMap<usize, (bool, f64, usize)> = HashMap::new();
+        for (si, sub) in ev.subcategories.iter().enumerate() {
+            for (pos, &sc_idx) in sub.scenario_indices.iter().enumerate() {
+                sub_energy_info.insert(sc_idx, (pos == 0, sub.energy, si));
             }
         }
-        prev_cat = &sc.category_name;
-        prev_sub = &sc.subcategory_name;
 
-        let row_bg = if row_i % 2 == 0 {
-            theme::SURFACE_COLOR
-        } else {
-            theme::ROW_ALT_BG
-        };
-        let sub_col = hex_to_color32(&sc.subcategory_color, theme::LOG_TEXT);
-        let cat_col = hex_to_color32(&sc.category_color, theme::BORDER_COLOR);
+        let mut prev_cat = "";
+        let mut prev_sub = "";
+        for (row_i, sc) in ev.scenarios.iter().enumerate() {
+            if !prev_cat.is_empty() {
+                if prev_cat != sc.category_name {
+                    ui.add_space(6.0);
+                } else if prev_sub != sc.subcategory_name {
+                    ui.add_space(3.0);
+                }
+            }
+            prev_cat = &sc.category_name;
+            prev_sub = &sc.subcategory_name;
 
-        Frame::new()
-            .fill(row_bg)
-            .stroke(Stroke::new(0.5_f32, theme::GRID_LINE))
-            .inner_margin(Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                ui.set_width(avail_w - 14.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+            let row_bg = if row_i % 2 == 0 {
+                theme::SURFACE_COLOR
+            } else {
+                theme::ROW_ALT_BG
+            };
+            let sub_col = hex_to_color32(&sc.subcategory_color, theme::LOG_TEXT);
+            let cat_col = hex_to_color32(&sc.category_color, theme::BORDER_COLOR);
 
-                    // Category/Subcategory pill cell
-                    let (sub_rect, _) = ui.allocate_exact_size(Vec2::new(w_cat, 22.0), Sense::hover());
-                    let bar = Rect::from_min_size(sub_rect.min, Vec2::new(3.5, sub_rect.height()));
-                    ui.painter().rect_filled(bar, CornerRadius::same(1), cat_col);
-                    ui.painter().text(
-                        Pos2::new(sub_rect.left() + 7.0, sub_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        &sc.subcategory_name,
-                        FontId::proportional(10.8),
-                        sub_col,
-                    );
+            Frame::new()
+                .fill(row_bg)
+                .stroke(Stroke::new(0.5_f32, theme::GRID_LINE))
+                .inner_margin(Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.set_width(row_inner_w);
+                    ui.set_max_width(row_inner_w);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = COL_GAP;
+
+                        // Category/Subcategory pill cell
+                        let (sub_rect, _) = ui.allocate_exact_size(Vec2::new(w_cat, 22.0), Sense::hover());
+                        let bar = Rect::from_min_size(sub_rect.min, Vec2::new(3.5, sub_rect.height()));
+                        ui.painter().rect_filled(bar, CornerRadius::same(1), cat_col);
+                        ui.painter().with_clip_rect(sub_rect).text(
+                            Pos2::new(sub_rect.left() + 7.0, sub_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &sc.subcategory_name,
+                            FontId::proportional(10.8),
+                            sub_col,
+                        );
 
                     // Play + Inspect buttons
                     ui.allocate_ui_with_layout(
@@ -2043,6 +2152,16 @@ fn render_sheet_table(
                     }
                 });
             });
+        }
+    };
+
+    if needs_hscroll {
+        egui::ScrollArea::horizontal()
+            .id_salt("bench_sheet_hscroll")
+            .max_width(container_w)
+            .show(ui, render_table_content);
+    } else {
+        render_table_content(ui);
     }
     ui.add_space(6.0);
 }
@@ -2297,10 +2416,12 @@ fn render_easy_wins_view(
         .collect();
 
     // Header / Controls Card
+    let ew_avail_w = ui.available_width();
+    let ew_inner_w = (ew_avail_w - 22.0).max(200.0);
     card_frame().show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        ui.set_width(ew_inner_w);
+        ui.set_max_width(ew_inner_w);
+        let render_ew_title = |ui: &mut egui::Ui| {
             ui.label(theme::bold_text(
                 "Easy Wins & Pack Gain",
                 13.0,
@@ -2313,8 +2434,9 @@ fn render_easy_wins_view(
                 .color(theme::TEXT_MUTED)
                 .size(10.8),
             );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        };
+        let render_ew_controls_rtl =
+            |ui: &mut egui::Ui, state: &mut BenchmarksViewState, actions: &mut BenchmarksActions| {
                 if !top_unsynced_ids.is_empty() {
                     let sync_lbl = if sync_in_progress {
                         "Syncing..."
@@ -2375,8 +2497,86 @@ fn render_easy_wins_view(
                 if mode_sel != active_mode {
                     state.benchmark_sort = mode_sel;
                 }
+            };
+
+        if ew_inner_w >= 860.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                render_ew_title(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    render_ew_controls_rtl(ui, state, actions);
+                });
             });
-        });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                render_ew_title(ui);
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                let mut mode_sel = active_mode;
+                let modes: &[(BenchmarkSortMode, &str, Color32)] = &[
+                    (BenchmarkSortMode::EasyWins, "Easy Wins", theme::NEUTRAL_ACCENT),
+                    (BenchmarkSortMode::TotalPotential, "Pack Gain", theme::NEUTRAL_ACCENT),
+                ];
+                theme::segmented_control(ui, modes, &mut mode_sel, true);
+                if mode_sel != active_mode {
+                    state.benchmark_sort = mode_sel;
+                }
+                theme::filter_chip(
+                    ui,
+                    "Synced Only",
+                    &mut state.easy_wins_only_synced,
+                    theme::NEUTRAL_ACCENT,
+                );
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_r.center().x, sep_r.top()),
+                        Pos2::new(sep_r.center().x, sep_r.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, theme::BORDER_COLOR),
+                );
+                if theme::compact_secondary_button(
+                    ui,
+                    "Jump #1",
+                    !opportunities.difficulties.is_empty(),
+                )
+                .on_hover_text(
+                    "Jump straight to your #1 Easy Win benchmark (click again to cycle top 5)",
+                )
+                .clicked()
+                {
+                    actions.jump_easy_win = true;
+                }
+                if !has_catalog && !catalog_loading
+                    && theme::compact_secondary_button(ui, "Load Catalog Est.", true)
+                        .on_hover_text(
+                            "Fetch KovaaK's 772-pack catalog once (cached offline) to estimate Pack Gain across all unsynced benchmarks",
+                        )
+                        .clicked()
+                {
+                    actions.fetch_catalog = true;
+                }
+                if !top_unsynced_ids.is_empty() {
+                    let sync_lbl = if sync_in_progress {
+                        "Syncing..."
+                    } else {
+                        "Sync Top 5 Unsynced"
+                    };
+                    if theme::compact_secondary_button(ui, sync_lbl, !sync_in_progress)
+                        .on_hover_text(
+                            "Fetch exact rank thresholds from KovaaK's API for the top 5 unsynced benchmarks in the current ranking",
+                        )
+                        .clicked()
+                    {
+                        actions.sync_benchmark_ids = top_unsynced_ids.clone();
+                    }
+                }
+            });
+        }
         ui.add_space(3.0);
         let subtitle = match active_mode {
             BenchmarkSortMode::EasyWins => {

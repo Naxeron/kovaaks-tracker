@@ -1296,3 +1296,161 @@ fn critique_pass_two_edge_cases_settings_empty_state_compact_and_what_if() {
 
     wide.state_mut().shutdown_background();
 }
+
+#[test]
+fn benchmarks_narrow_bounds_stable_subtabs_and_instant_footer_toggles() {
+    let scratch = TempDir::new().unwrap();
+
+    // 1. Benchmarks sub-tab picker stays vertically locked (0px jump) across all 5 sub-tabs
+    //    at both 1200x800 and 800x600, and no widget overflows the 800px outer card border.
+    for (w, h) in [(1200.0_f32, 800.0_f32), (800.0_f32, 600.0_f32)] {
+        let mut harness = build_cpu_harness(&scratch, Vec2::new(w, h));
+        harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: BenchmarkSubTab::Sheet,
+            ..Default::default()
+        });
+        harness.run_steps(3);
+        let baseline_y = find_node(&harness, "Sheet")
+            .expect("Sheet sub-tab should exist")
+            .rect
+            .top();
+
+        for sub in [
+            BenchmarkSubTab::Sheet,
+            BenchmarkSubTab::Potential,
+            BenchmarkSubTab::EasyWins,
+            BenchmarkSubTab::History,
+            BenchmarkSubTab::Radar,
+            BenchmarkSubTab::Sheet,
+        ] {
+            harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: sub,
+                ..Default::default()
+            });
+            harness.run_steps(3);
+            let sheet_y = find_node(&harness, "Sheet")
+                .expect("Sheet sub-tab should exist")
+                .rect
+                .top();
+            assert!(
+                (sheet_y - baseline_y).abs() < 0.5,
+                "Benchmarks sub-tab bar jumped on {sub:?} at {w}x{h}: baseline={baseline_y:.1}, got={sheet_y:.1}"
+            );
+
+            // Ensure no visible button/control overflows past the right edge of the viewport.
+            for node in collect_nodes(&harness) {
+                if node.rect.width() > 0.0 && node.rect.height() > 0.0 {
+                    assert!(
+                        node.rect.right() <= w + 1.0,
+                        "Benchmarks {sub:?} widget {:?} overflowed {w}x{h} right edge (right={:.1})",
+                        node.label.as_deref().or(node.value.as_deref()),
+                        node.rect.right()
+                    );
+                }
+            }
+        }
+        harness.state_mut().shutdown_background();
+    }
+
+    // 2. Clicking footer [Log] and [Help] buttons never shifts them off-screen even on the
+    //    very first click frame (single step) and immediately schedules repaint so eframe
+    //    never waits for a mouse move or key press.
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    harness.run_steps(3);
+
+    let log_before = find_node(&harness, "Log").expect("Log button should exist").rect;
+    let help_before = find_node(&harness, "Help").expect("Help button should exist").rect;
+    assert!(log_before.bottom() <= 796.0 && help_before.bottom() <= 796.0);
+
+    // Simulate an exact single click (move, press, release — single step per event, no extra settling).
+    let click_single_frame = |h: &mut Harness<'_, KovaaksApp>, pos: Pos2| {
+        h.input_mut().events.push(egui::Event::PointerMoved(pos));
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    };
+
+    // Open Log drawer — check IMMEDIATELY on the click frame (before any mouse move/keypress).
+    click_single_frame(&mut harness, log_before.center());
+    assert!(harness.state().is_log_open(), "Log should open on click");
+    let log_after_open = find_node(&harness, "Log")
+        .expect("Log button must stay visible immediately after opening drawer")
+        .rect;
+    let help_after_open = find_node(&harness, "Help")
+        .expect("Help button must stay visible immediately after opening drawer")
+        .rect;
+    assert!(
+        (log_after_open.top() - log_before.top()).abs() < 0.5
+            && log_after_open.bottom() <= 796.0,
+        "Log button shifted/clipped on open frame: before={log_before:?}, after={log_after_open:?}"
+    );
+    assert!(
+        (help_after_open.top() - help_before.top()).abs() < 0.5
+            && help_after_open.bottom() <= 796.0,
+        "Help button shifted/clipped on open frame: before={help_before:?}, after={help_after_open:?}"
+    );
+    assert!(
+        find_node(&harness, "ACTIVITY LOG").is_some(),
+        "Activity Log drawer should render immediately on the click frame"
+    );
+
+    // Close Log drawer — check IMMEDIATELY on the click frame.
+    click_single_frame(&mut harness, log_after_open.center());
+    assert!(!harness.state().is_log_open(), "Log should close on click");
+    let log_after_close = find_node(&harness, "Log")
+        .expect("Log button must stay visible immediately after closing drawer")
+        .rect;
+    let help_after_close = find_node(&harness, "Help")
+        .expect("Help button must stay visible immediately after closing drawer")
+        .rect;
+    assert!(
+        (log_after_close.top() - log_before.top()).abs() < 0.5
+            && (help_after_close.top() - help_before.top()).abs() < 0.5,
+        "Footer buttons shifted when closing log drawer"
+    );
+
+    // Open Help modal, verify immediate repaint is scheduled so eframe settles the centered
+    // window without waiting for mouse movement, then click Close and verify instant dismissal.
+    click_single_frame(&mut harness, help_after_close.center());
+    assert!(harness.state().is_help_modal_open(), "Help modal should open on click");
+    assert!(
+        harness.ctx.has_requested_repaint(),
+        "Opening Help should request an immediate repaint"
+    );
+    harness.step();
+    assert!(find_node(&harness, "Shortcuts & Metric Glossary").is_some());
+    let close_btn = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Button && n.label.as_deref() == Some("Close") && n.rect.top() > 300.0)
+        .expect("Help footer Close button should exist");
+    click_single_frame(&mut harness, close_btn.rect.center());
+    assert!(!harness.state().is_help_modal_open(), "Help modal should close on click");
+    assert!(
+        harness.ctx.has_requested_repaint(),
+        "Closing Help should request an immediate repaint"
+    );
+    harness.step();
+    assert!(find_node(&harness, "Shortcuts & Metric Glossary").is_none());
+    let log_final = find_node(&harness, "Log").expect("Log button should stay visible").rect;
+    let help_final = find_node(&harness, "Help").expect("Help button should stay visible").rect;
+    assert!(
+        (log_final.top() - log_before.top()).abs() < 0.5
+            && (help_final.top() - help_before.top()).abs() < 0.5
+    );
+
+    harness.state_mut().shutdown_background();
+}
