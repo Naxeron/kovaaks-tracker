@@ -453,7 +453,7 @@ fn render_opportunity_map_card(
             ];
 
             if inner_w >= 760.0 {
-                ui.horizontal(|ui| {
+                theme::centered_row(ui, inner_w, theme::TOOLBAR_CONTROL_H, |ui| {
                     ui.label(theme::bold_text(
                         "Opportunity Map",
                         13.0,
@@ -940,39 +940,20 @@ fn render_opportunity_map_card(
                     _ => "Unplayed".to_string(),
                 };
                 ui.add_space(5.0);
+                let sel_bar_w = (inner_w - 22.0).max(160.0);
                 Frame::new()
                     .fill(theme::SURFACE_COLOR)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
                     .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(8, 4))
+                    .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
-                        ui.set_min_width((inner_w - 18.0).max(160.0));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Selected:").color(theme::TEXT_MUTED).size(11.0));
-                            ui.add(
-                                egui::Label::new(theme::bold_text(
-                                    &sel_row.scenario_name,
-                                    11.5,
-                                    theme::TEXT_PRIMARY,
-                                ))
-                                .truncate(),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "· {} entries · {rank_txt}",
-                                    format_with_commas(sel_row.entries),
-                                ))
-                                .color(theme::TEXT_SECONDARY)
-                                .size(11.0),
-                            );
-                            ui.label(theme::bold_text(
-                                format!("· Climb Score {}", format_with_commas(bd.final_potential)),
-                                11.2,
-                                pot_col,
-                            ));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.set_min_width(sel_bar_w);
+                        ui.set_max_width(sel_bar_w);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(sel_bar_w, theme::TOOLBAR_CONTROL_H),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
                                 if theme::compact_secondary_button(ui, "Inspect in Tracker", true)
                                     .on_hover_text(
                                         "Jump to this scenario in the Tracker tab and open the Scenario Inspector",
@@ -987,8 +968,42 @@ fn render_opportunity_map_card(
                                 {
                                     actions.play_scenario = Some(sel_row.scenario_name.clone());
                                 }
-                            });
-                        });
+                                let left_w = ui.available_width().max(80.0);
+                                theme::centered_row(ui, left_w, theme::TOOLBAR_CONTROL_H, |ui| {
+                                    ui.set_max_width(left_w);
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new("Selected:")
+                                            .color(theme::TEXT_MUTED)
+                                            .size(11.0),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(theme::bold_text(
+                                            &sel_row.scenario_name,
+                                            11.5,
+                                            theme::TEXT_PRIMARY,
+                                        ))
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "· {} entries · {rank_txt}",
+                                            format_with_commas(sel_row.entries),
+                                        ))
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(11.0),
+                                    );
+                                    ui.label(theme::bold_text(
+                                        format!(
+                                            "· Climb Score {}",
+                                            format_with_commas(bd.final_potential)
+                                        ),
+                                        11.2,
+                                        pot_col,
+                                    ));
+                                });
+                            },
+                        );
                     });
             }
         });

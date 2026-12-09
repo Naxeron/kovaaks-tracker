@@ -219,7 +219,9 @@ fn render_user_dna_card(
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
 
-        ui.horizontal_wrapped(|ui| {
+        let render_dna_hdr = |ui: &mut egui::Ui,
+                              show_modifiers: &mut bool,
+                              collapsed: &mut bool| {
             let toggle_resp = theme::disclosure_chevron_button(
                 ui,
                 !*collapsed,
@@ -259,7 +261,16 @@ fn render_user_dna_card(
                     theme::styled_checkbox(ui, show_modifiers, "Show modifiers");
                 });
             }
-        });
+        };
+        if inner_w >= 680.0 {
+            theme::centered_row(ui, inner_w, 22.0, |ui| {
+                render_dna_hdr(ui, show_modifiers, collapsed);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                render_dna_hdr(ui, show_modifiers, collapsed);
+            });
+        }
         if *collapsed {
             let core: Vec<_> = dna.subtags.iter().filter(|s| s.is_core).collect();
             if let (Some(best), Some(worst)) = (core.first(), core.last())
@@ -467,6 +478,7 @@ fn render_friends_section(
                 render_friend_rankings_card(
                     ui,
                     left_w,
+                    true,
                     list,
                     state.friend_archetype,
                     selected_idx,
@@ -490,6 +502,7 @@ fn render_friends_section(
         render_friend_rankings_card(
             ui,
             content_w,
+            false,
             list,
             state.friend_archetype,
             selected_idx,
@@ -525,7 +538,7 @@ struct FriendRankingsCols {
 impl FriendRankingsCols {
     fn compute(row_w: f32) -> Self {
         let usable = (row_w - 2.0 * RANKINGS_ROW_PAD_X - 6.0 * RANKINGS_COL_GAP).max(120.0);
-        let base = [22.0_f32, 48.0, 48.0, 50.0, 42.0, 52.0];
+        let base = [22.0_f32, 54.0, 48.0, 50.0, 42.0, 52.0];
         let fixed_sum: f32 = base.iter().sum();
         let min_name = 64.0_f32;
         let scale = if usable >= fixed_sum + min_name {
@@ -696,9 +709,11 @@ fn add_aligned_header_cell(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_friend_rankings_card(
     ui: &mut egui::Ui,
     outer_w: f32,
+    side_by_side: bool,
     list: &[FriendTwinRow],
     archetype: FriendArchetype,
     selected_idx: usize,
@@ -738,7 +753,9 @@ fn render_friend_rankings_card(
             .filter(|(_, r)| needle.is_empty() || r.friend.to_lowercase().contains(&needle))
             .collect();
 
-        ui.horizontal(|ui| {
+        // Consistent 26px header with Find friend filter across ALL friend archetypes
+        // (Exact, Aim-DNA, Evil Twins) so headers and table rows never shift vertically.
+        theme::centered_row(ui, inner_w, theme::TOOLBAR_CONTROL_H, |ui| {
             ui.label(theme::bold_text(title, 12.5, theme::TEXT_PRIMARY));
             let count_txt = if needle.is_empty() {
                 format!("({})", list.len())
@@ -746,22 +763,20 @@ fn render_friend_rankings_card(
                 format!("({}/{})", filtered_rows.len(), list.len())
             };
             ui.label(RichText::new(count_txt).color(theme::TEXT_MUTED).size(11.0));
-            if list.len() > 10 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    if !friend_filter.is_empty()
-                        && theme::compact_clear_button(ui, "Clear friend filter").clicked()
-                    {
-                        friend_filter.clear();
-                    }
-                    ui.add(
-                        egui::TextEdit::singleline(friend_filter)
-                            .desired_width(120.0)
-                            .margin(Margin::symmetric(6, 2))
-                            .hint_text("Find friend..."),
-                    );
-                });
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if !friend_filter.is_empty()
+                    && theme::compact_clear_button(ui, "Clear friend filter").clicked()
+                {
+                    friend_filter.clear();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(friend_filter)
+                        .desired_width(124.0)
+                        .margin(Margin::symmetric(6, 4))
+                        .hint_text("Find friend..."),
+                );
+            });
         });
         ui.add_space(5.0);
 
@@ -847,11 +862,19 @@ fn render_friend_rankings_card(
             return;
         }
 
-        egui::ScrollArea::vertical()
+        // Keep left rankings card silhouette balanced beside the Spotlight card across all
+        // archetypes (including shorter Evil Twins lists) when laid out side-by-side.
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("friend_twin_list", archetype as u8))
-            .max_height(460.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+            .max_height(460.0);
+        if side_by_side {
+            scroll = scroll
+                .min_scrolled_height(460.0)
+                .auto_shrink([false, false]);
+        } else {
+            scroll = scroll.auto_shrink([false, true]);
+        }
+        scroll.show(ui, |ui| {
                 for (vis_idx, &(orig_idx, row)) in filtered_rows.iter().enumerate() {
                     let is_sel = orig_idx == selected_idx;
                     let (rect, resp) =
@@ -982,40 +1005,51 @@ fn render_friend_spotlight_card(
     archetype: FriendArchetype,
     actions: &mut TwinActions,
 ) {
-    let other_color = match archetype {
-        FriendArchetype::Nemesis => theme::PRIMARY_RED,
-        _ => theme::ORANGE,
-    };
+    // Keep opponent comparison accent consistent (Blue = You, Orange = Other Player)
+    // across Exact Twins, Aim-DNA, Evil Twins, and Global Search.
+    let other_color = theme::ORANGE;
 
     card_frame().show(ui, |ui| {
         let inner_w = (outer_w - 22.0).max(200.0);
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::bold_text(&row.friend, 14.5, other_color));
-            ui.add_space(6.0);
-            let dna_txt = row
-                .dna_cos
-                .map(|c| format!("{c:+.2}"))
-                .unwrap_or_else(|| "n/a".to_string());
-            ui.label(
-                RichText::new(format!(
-                    "{} shared · {} · Style {} · Spread {:.2}",
-                    format_with_commas(row.overlap as i64),
-                    format_gap(row.mean_logit_diff),
-                    dna_txt,
-                    row.rmse_logit,
-                ))
-                .color(theme::TEXT_SECONDARY)
-                .size(11.2),
+        let dna_txt = row
+            .dna_cos
+            .map(|c| format!("{c:+.2}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let render_spot_hdr = |ui: &mut egui::Ui| {
+            ui.label(theme::bold_text(&row.friend, 14.0, other_color));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} shared · {} · Style {} · Spread {:.2}",
+                        format_with_commas(row.overlap as i64),
+                        format_gap(row.mean_logit_diff),
+                        dna_txt,
+                        row.rmse_logit,
+                    ))
+                    .color(theme::TEXT_SECONDARY)
+                    .size(11.2),
+                )
+                .truncate(),
             )
             .on_hover_text(format!(
                 "Model details — RMSE: {:.2} · Residual r: {:+.2} · Aim-DNA cosine: {}",
                 row.rmse_logit, row.resid_corr, dna_txt,
             ));
-        });
-        ui.add_space(6.0);
+        };
+        if inner_w >= 420.0 {
+            theme::centered_row(ui, inner_w, theme::TOOLBAR_CONTROL_H, |ui| {
+                render_spot_hdr(ui);
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                render_spot_hdr(ui);
+            });
+        }
+        ui.add_space(5.0);
 
         paint_subtag_comparison_chart(
             ui,
@@ -1065,47 +1099,62 @@ fn render_global_section(
         ui.set_width(inner_w);
         ui.set_max_width(inner_w);
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(theme::bold_text("Mode:", 11.5, theme::TEXT_SECONDARY));
-            let mode_opts: &[(GlobalHuntMode, &str, Color32)] = &[
-                (GlobalHuntMode::Exact, GlobalHuntMode::Exact.label(), theme::NEUTRAL_ACCENT),
-                (
-                    GlobalHuntMode::Mentor,
-                    GlobalHuntMode::Mentor.label(),
-                    theme::NEUTRAL_ACCENT,
-                ),
-                (
-                    GlobalHuntMode::Padawan,
-                    GlobalHuntMode::Padawan.label(),
-                    theme::NEUTRAL_ACCENT,
-                ),
-            ];
-            theme::segmented_control(ui, mode_opts, &mut state.global_mode, !status.running);
-            ui.add_space(6.0);
-            theme::styled_checkbox(ui, &mut state.strangers_only, "Strangers only");
+        let render_global_controls =
+            |ui: &mut egui::Ui, state: &mut TwinViewState, actions: &mut TwinActions| {
+                ui.label(theme::bold_text("Mode:", 11.5, theme::TEXT_SECONDARY));
+                let mode_opts: &[(GlobalHuntMode, &str, Color32)] = &[
+                    (GlobalHuntMode::Exact, GlobalHuntMode::Exact.label(), theme::NEUTRAL_ACCENT),
+                    (
+                        GlobalHuntMode::Mentor,
+                        GlobalHuntMode::Mentor.label(),
+                        theme::NEUTRAL_ACCENT,
+                    ),
+                    (
+                        GlobalHuntMode::Padawan,
+                        GlobalHuntMode::Padawan.label(),
+                        theme::NEUTRAL_ACCENT,
+                    ),
+                ];
+                theme::segmented_control(ui, mode_opts, &mut state.global_mode, !status.running);
+                ui.add_space(6.0);
+                theme::styled_checkbox(ui, &mut state.strangers_only, "Strangers only");
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if status.running {
-                    if theme::icon_button(
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if status.running {
+                        if theme::icon_button(
+                            ui,
+                            theme::ButtonIcon::Stop,
+                            Some("Stop Scan"),
+                            theme::ButtonStyle::danger_outline(),
+                        )
+                        .clicked()
+                        {
+                            actions.cancel_global_hunt = true;
+                        }
+                    } else if theme::action_button(
                         ui,
-                        theme::ButtonIcon::Stop,
-                        Some("Stop Scan"),
-                        theme::ButtonStyle::danger_outline(),
+                        "Scan Global Leaderboards",
+                        theme::PRIMARY_RED,
+                        true,
                     )
-                    .clicked()
-                    {
-                        actions.cancel_global_hunt = true;
-                    }
-                } else if theme::action_button(ui, "Scan Global Leaderboards", theme::PRIMARY_RED, true)
                     .on_hover_text(
                         "Scans ~26 diverse anchors around your rank (or shifted rank), screens top global players, and verifies live ranks via public KovaaK's API (no login needed).",
                     )
                     .clicked()
-                {
-                    actions.start_global_hunt = Some((state.global_mode, state.strangers_only));
-                }
+                    {
+                        actions.start_global_hunt = Some((state.global_mode, state.strangers_only));
+                    }
+                });
+            };
+        if inner_w >= 640.0 {
+            theme::centered_row(ui, inner_w, 28.0, |ui| {
+                render_global_controls(ui, state, actions);
             });
-        });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                render_global_controls(ui, state, actions);
+            });
+        }
 
         if status.running {
             ui.add_space(6.0);
@@ -1754,11 +1803,15 @@ fn render_global_empty_guide(ui: &mut egui::Ui, content_w: f32, active_mode: Glo
                     ui.set_width(card_w);
                     ui.set_max_width(card_w);
                     Frame::new()
-                        .fill(theme::INPUT_BG)
+                        .fill(if is_active {
+                            theme::ROW_SELECT_BG
+                        } else {
+                            theme::INPUT_BG
+                        })
                         .stroke(Stroke::new(
                             1.0_f32,
                             if is_active {
-                                accent.gamma_multiply(0.85)
+                                theme::ROW_SELECT_BORDER
                             } else {
                                 theme::BORDER_COLOR
                             },
@@ -1776,8 +1829,8 @@ fn render_global_empty_guide(ui: &mut egui::Ui, content_w: f32, active_mode: Glo
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
                                             RichText::new("Selected")
-                                                .color(accent)
-                                                .size(10.0),
+                                                .color(theme::TEXT_SECONDARY)
+                                                .size(10.5),
                                         );
                                     });
                                 }
@@ -1792,11 +1845,15 @@ fn render_global_empty_guide(ui: &mut egui::Ui, content_w: f32, active_mode: Glo
         for &(mode, title, desc, accent) in cards {
             let is_active = mode == active_mode;
             Frame::new()
-                .fill(theme::INPUT_BG)
+                .fill(if is_active {
+                    theme::ROW_SELECT_BG
+                } else {
+                    theme::INPUT_BG
+                })
                 .stroke(Stroke::new(
                     1.0_f32,
                     if is_active {
-                        accent.gamma_multiply(0.85)
+                        theme::ROW_SELECT_BORDER
                     } else {
                         theme::BORDER_COLOR
                     },

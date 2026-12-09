@@ -36,6 +36,60 @@ pub const NEUTRAL_ACCENT: Color32 = Color32::from_rgb(120, 124, 148);
 pub const SEGMENT_ACTIVE_BG: Color32 = Color32::from_rgb(52, 55, 70);
 pub const SEGMENT_ACTIVE_BORDER: Color32 = Color32::from_rgb(90, 94, 118);
 
+/// Unified height for in-page toolbar buttons, segmented controls, filter chips, dropdowns,
+/// and status bar controls so sibling widgets on any bar align pixel-for-pixel.
+pub const TOOLBAR_CONTROL_H: f32 = 26.0;
+
+/// Allocate a full-width horizontal row of fixed `height` with `Align::Center` so labels placed
+/// before taller controls (buttons, segmented controls, dropdowns) share the exact same vertical
+/// centerline instead of anchoring to egui's 18px default row height.
+pub fn centered_row<R>(
+    ui: &mut egui::Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width.max(1.0), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    )
+}
+
+/// Crisp custom-painted inline status/rank badge with optically centered text (22px tall).
+pub fn inline_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    fill: Color32,
+    border: Color32,
+    fg: Color32,
+) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(11.5, bold_family()),
+        Color32::PLACEHOLDER,
+    );
+    let pad_x = 8.0;
+    let total_w = (galley.size().x + pad_x * 2.0).ceil();
+    let total_h = 22.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    resp
+}
+
 const BOLD_FAMILY_NAME: &str = "Bold";
 
 pub fn bold_family() -> FontFamily {
@@ -1159,12 +1213,12 @@ pub fn dropdown_menu_button(
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let pad_l = 9.0;
-    let pad_r = 7.0;
-    let gap = 4.0;
+    let pad_l = 10.0;
+    let pad_r = 8.0;
+    let gap = 5.0;
     let icon_size = 11.0;
     let total_w = (pad_l + galley.size().x + gap + icon_size + pad_r).ceil();
-    let total_h = 23.0;
+    let total_h = TOOLBAR_CONTROL_H;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
@@ -1173,7 +1227,7 @@ pub fn dropdown_menu_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let (fill, border_col, fg) = if is_open {
+    let (fill, border_col, fg) = if is_open || resp.is_pointer_button_down_on() {
         (SEGMENT_ACTIVE_BG, SEGMENT_ACTIVE_BORDER, Color32::WHITE)
     } else if hovered {
         (SURFACE_HOVER, ROW_SELECT_BORDER, Color32::WHITE)
@@ -1208,6 +1262,118 @@ pub fn dropdown_menu_button(
         egui::PopupCloseBehavior::CloseOnClickOutside,
         |ui| {
             ui.set_min_width(min_popup_w);
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+            add_contents(ui);
+        },
+    );
+    resp
+}
+
+/// Fixed-width select dropdown (`26px` tall, recessed dark fill, crisp vector chevron, truncated
+/// label) that matches `segmented_control` and `dropdown_menu_button` pixel-for-pixel.
+#[allow(clippy::too_many_arguments)]
+pub fn select_dropdown(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    selected_label: &str,
+    bold: bool,
+    is_placeholder: bool,
+    width: f32,
+    tooltip: &str,
+    min_popup_w: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let total_w = width.max(80.0);
+    let total_h = TOOLBAR_CONTROL_H;
+    let pad_l = 10.0;
+    let pad_r = 8.0;
+    let gap = 6.0;
+    let icon_size = 11.0;
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, selected_label)
+    });
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let (fill, border_col, fg, chevron_fg) = if is_open || resp.is_pointer_button_down_on() {
+        (
+            SEGMENT_ACTIVE_BG,
+            SEGMENT_ACTIVE_BORDER,
+            Color32::WHITE,
+            Color32::WHITE,
+        )
+    } else if hovered {
+        (
+            SURFACE_HOVER,
+            ROW_SELECT_BORDER,
+            Color32::WHITE,
+            Color32::WHITE,
+        )
+    } else {
+        (
+            INPUT_BG,
+            BORDER_COLOR,
+            if is_placeholder { TEXT_SECONDARY } else { TEXT_PRIMARY },
+            TEXT_SECONDARY,
+        )
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+
+    let label_max_w = (total_w - pad_l - pad_r - gap - icon_size).max(20.0);
+    let font = if bold {
+        FontId::new(11.8, bold_family())
+    } else {
+        FontId::proportional(11.5)
+    };
+    let mut job = egui::text::LayoutJob::single_section(
+        selected_label.to_string(),
+        egui::TextFormat::simple(font, fg),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: label_max_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = painter.layout_job(job);
+    let text_pos = Pos2::new(
+        rect.left() + pad_l,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+
+    let icon_center = Pos2::new(rect.right() - pad_r - icon_size * 0.5, rect.center().y);
+    draw_vector_icon(painter, icon_center, icon_size, ButtonIcon::ChevronDown, chevron_fg);
+
+    let resp = if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    };
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_min_width(min_popup_w.max(total_w));
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
             add_contents(ui);
         },
@@ -1279,42 +1445,67 @@ pub fn popup_menu_check_item(
     resp
 }
 
-/// Compact secondary button (22px tall) for dense toolbars, inspector actions, and chart footers.
+/// Compact secondary button (`26px` tall, matching `segmented_control` & `dropdown_menu_button`)
+/// for dense toolbars, banners, inspector actions, and chart footers.
 pub fn compact_secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .color(if enabled { TEXT_PRIMARY } else { TEXT_MUTED })
-            .size(11.5),
-    )
-    .fill(Color32::TRANSPARENT)
-    .stroke(Stroke::new(1.0_f32, BORDER_COLOR))
-    .min_size(Vec2::new(0.0, 23.0))
-    .corner_radius(CornerRadius::same(4));
-    let resp = ui.add_enabled(enabled, btn);
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
+    let pad_x = 10.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.5),
+        Color32::PLACEHOLDER,
+    );
+    let total_w = (pad_x * 2.0 + galley.size().x).ceil();
+    let total_h = TOOLBAR_CONTROL_H;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hovered = enabled && resp.hovered();
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    let (fill, border_col, fg) = if !enabled {
+        (Color32::TRANSPARENT, BORDER_COLOR.gamma_multiply(0.6), TEXT_MUTED)
+    } else if pressed {
+        (SEGMENT_ACTIVE_BG, SEGMENT_ACTIVE_BORDER, Color32::WHITE)
+    } else if hovered {
+        (SURFACE_HOVER, ROW_SELECT_BORDER, Color32::WHITE)
+    } else {
+        (Color32::TRANSPARENT, BORDER_COLOR, TEXT_PRIMARY)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border_col),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    resp
 }
 
-/// Compact outlined secondary button (23px tall) with a crisp vector icon on the left.
+/// Compact outlined secondary button (`26px` tall) with a crisp vector icon on the left.
 pub fn compact_secondary_icon_button(
     ui: &mut egui::Ui,
     icon: ButtonIcon,
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    let icon_size = 10.5;
-    let pad_x = 8.0;
-    let gap = 5.0;
+    let icon_size = 11.5;
+    let pad_x = 9.0;
+    let gap = 5.5;
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::proportional(11.5),
         Color32::PLACEHOLDER,
     );
     let total_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).ceil();
-    let total_h = 23.0;
+    let total_h = TOOLBAR_CONTROL_H;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -1322,17 +1513,15 @@ pub fn compact_secondary_icon_button(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let hovered = enabled && resp.hovered();
-    let fill = if hovered {
-        SURFACE_HOVER
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if !enabled {
-        TEXT_MUTED
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let (fill, border_col, fg) = if !enabled {
+        (Color32::TRANSPARENT, BORDER_COLOR.gamma_multiply(0.6), TEXT_MUTED)
+    } else if pressed {
+        (SEGMENT_ACTIVE_BG, SEGMENT_ACTIVE_BORDER, Color32::WHITE)
     } else if hovered {
-        Color32::WHITE
+        (SURFACE_HOVER, ROW_SELECT_BORDER, Color32::WHITE)
     } else {
-        TEXT_PRIMARY
+        (Color32::TRANSPARENT, BORDER_COLOR, TEXT_PRIMARY)
     };
     let icon_fg = if !enabled {
         TEXT_MUTED
@@ -1348,7 +1537,7 @@ pub fn compact_secondary_icon_button(
         rect,
         CornerRadius::same(4),
         fill,
-        Stroke::new(1.0_f32, BORDER_COLOR),
+        Stroke::new(1.0_f32, border_col),
         egui::StrokeKind::Inside,
     );
     let icon_c = Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y);
@@ -1361,44 +1550,64 @@ pub fn compact_secondary_icon_button(
     resp
 }
 
-/// Compact solid accent button (22-24px tall) for inline Play/CTA triggers inside cards.
+/// Compact solid accent button (`26px` tall) for inline CTAs inside toolbars and cards.
 pub fn compact_action_button(
     ui: &mut egui::Ui,
     label: &str,
     fill: Color32,
     enabled: bool,
 ) -> egui::Response {
+    let pad_x = 10.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(11.5, bold_family()),
+        Color32::PLACEHOLDER,
+    );
+    let total_w = (pad_x * 2.0 + galley.size().x).ceil();
+    let total_h = TOOLBAR_CONTROL_H;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let bg = if !enabled {
+        SURFACE_COLOR
+    } else if resp.is_pointer_button_down_on() {
+        fill.gamma_multiply(0.85)
+    } else if resp.hovered() {
+        fill.linear_multiply(1.06)
+    } else {
+        fill
+    };
     let fg = if enabled {
         ink_on_accent(fill)
     } else {
         TEXT_MUTED
     };
-    let btn = egui::Button::new(bold_text(label, 11.5, fg))
-        .fill(if enabled { fill } else { SURFACE_COLOR })
-        .stroke(Stroke::NONE)
-        .min_size(Vec2::new(0.0, 23.0))
-        .corner_radius(CornerRadius::same(4));
-    let resp = ui.add_enabled(enabled, btn);
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), bg);
+    let text_pos = Pos2::new(
+        rect.center().x - galley.size().x * 0.5,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    resp
 }
 
-/// Compact solid green Play button (23px tall) with crisp vector play icon,
-/// matching the Inspector and Benchmarks Hero Play buttons.
+/// Compact solid green Play button (`26px` tall) with crisp vector play icon,
+/// matching `compact_secondary_button`, `segmented_control`, and `select_dropdown`.
 pub fn compact_play_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let icon_size = 11.0;
-    let pad_x = 9.0;
-    let gap = 5.0;
+    let icon_size = 11.5;
+    let pad_x = 10.0;
+    let gap = 5.5;
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         FontId::new(11.5, bold_family()),
         Color32::PLACEHOLDER,
     );
     let total_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).ceil();
-    let total_h = 23.0;
+    let total_h = TOOLBAR_CONTROL_H;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -1919,39 +2128,46 @@ pub fn accent_pill_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> eg
     resp
 }
 
-/// Quiet interactive status-bar chip with a small semantic dot, primary text, and muted age suffix.
+/// Quiet interactive status-bar chip (`26px` tall, matching `Log`/`Help`) with a small semantic
+/// dot, baseline-aligned primary text + muted age suffix, and graceful truncation at `max_width`.
 pub fn status_chip_button(
     ui: &mut egui::Ui,
     dot_color: Color32,
     label: &str,
     suffix: Option<&str>,
     clickable: bool,
+    max_width: f32,
 ) -> egui::Response {
-    let main_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::proportional(11.0),
-        Color32::PLACEHOLDER,
-    );
+    let font = FontId::proportional(11.0);
     let suffix_galley = suffix.map(|s| {
-        ui.painter().layout_no_wrap(
-            s.to_string(),
-            FontId::proportional(10.5),
-            Color32::PLACEHOLDER,
-        )
+        ui.painter()
+            .layout_no_wrap(s.to_string(), font.clone(), TEXT_MUTED)
     });
-    let pad_x = 8.0;
+    let pad_x = 9.0;
     let dot_d = 6.0;
     let dot_gap = 6.0;
-    let suffix_gap = 6.0;
-    let total_w = pad_x * 2.0
-        + dot_d
-        + dot_gap
-        + main_galley.size().x
-        + suffix_galley
-            .as_ref()
-            .map(|g| suffix_gap + g.size().x)
-            .unwrap_or(0.0);
-    let size = Vec2::new(total_w.ceil(), 22.0);
+    let suffix_gap = 8.0;
+    let suffix_reserve = suffix_galley
+        .as_ref()
+        .map(|g| suffix_gap + g.size().x)
+        .unwrap_or(0.0);
+    let chrome_w = pad_x * 2.0 + dot_d + dot_gap + suffix_reserve;
+    let avail_label_w = (max_width - chrome_w).max(60.0);
+
+    let mut main_job = egui::text::LayoutJob::single_section(
+        label.to_string(),
+        egui::TextFormat::simple(font, TEXT_PRIMARY),
+    );
+    main_job.wrap = egui::text::TextWrapping {
+        max_width: avail_label_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let main_galley = ui.painter().layout_job(main_job);
+
+    let total_w = (chrome_w + main_galley.size().x).min(max_width.max(chrome_w + 60.0));
+    let size = Vec2::new(total_w.ceil(), TOOLBAR_CONTROL_H);
     let sense = if clickable { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, clickable, label));
@@ -1967,7 +2183,7 @@ pub fn status_chip_button(
         INPUT_BG
     };
     let border = if hovered {
-        TEXT_SECONDARY
+        ROW_SELECT_BORDER
     } else {
         BORDER_COLOR
     };
@@ -1984,14 +2200,12 @@ pub fn status_chip_button(
     let text_x = rect.left() + pad_x + dot_d + dot_gap;
     let main_w = main_galley.size().x;
     let main_h = main_galley.size().y;
-    painter.galley(
-        Pos2::new(text_x, rect.center().y - main_h * 0.5),
-        main_galley,
-        TEXT_PRIMARY,
-    );
+    let text_y = rect.center().y - main_h * 0.5;
+    painter.galley(Pos2::new(text_x, text_y), main_galley, TEXT_PRIMARY);
     if let Some(sg) = suffix_galley {
+        // Same font size & Y coordinate guarantees exact glyph baseline alignment.
         painter.galley(
-            Pos2::new(text_x + main_w + suffix_gap, rect.center().y - sg.size().y * 0.5),
+            Pos2::new(text_x + main_w + suffix_gap, text_y),
             sg,
             TEXT_MUTED,
         );
@@ -2355,5 +2569,127 @@ mod tests {
             outer_right - box_center_x > 40.0,
             "checkbox box should anchor on the left side of its label even in RTL containers"
         );
+    }
+
+    #[test]
+    fn toolbar_controls_share_exact_uniform_height_and_centered_row_alignment() {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
+            };
+
+            let mut heights: Vec<(&str, f32)> = Vec::new();
+            let mut label_cy = 0.0_f32;
+            let mut btn_cy = 0.0_f32;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut seg_val = 0usize;
+                    let mut chip_on = false;
+                    let seg_r = ui
+                        .scope(|ui| {
+                            segmented_control(
+                                ui,
+                                &[(0, "One", NEUTRAL_ACCENT), (1, "Two", NEUTRAL_ACCENT)],
+                                &mut seg_val,
+                                true,
+                            );
+                        })
+                        .response
+                        .rect;
+                    heights.push(("segmented_control", seg_r.height()));
+
+                    let chip_r = ui
+                        .scope(|ui| {
+                            filter_chip(ui, "Chip", &mut chip_on, NEUTRAL_ACCENT);
+                        })
+                        .response
+                        .rect;
+                    heights.push(("filter_chip", chip_r.height()));
+
+                    let tog_r = toolbar_toggle_button(
+                        ui,
+                        ButtonIcon::Help,
+                        "Help",
+                        false,
+                        SEGMENT_ACTIVE_BORDER,
+                    )
+                    .rect;
+                    heights.push(("toolbar_toggle_button", tog_r.height()));
+
+                    let dd_r = dropdown_menu_button(ui, "test_dd", "Packs", "", 140.0, |_| {}).rect;
+                    heights.push(("dropdown_menu_button", dd_r.height()));
+
+                    let sel_r = select_dropdown(
+                        ui,
+                        "test_sel",
+                        "Voltaic S5",
+                        true,
+                        false,
+                        180.0,
+                        "",
+                        180.0,
+                        |_| {},
+                    )
+                    .rect;
+                    heights.push(("select_dropdown", sel_r.height()));
+
+                    heights.push((
+                        "compact_secondary_button",
+                        compact_secondary_button(ui, "Skip", true).rect.height(),
+                    ));
+                    heights.push((
+                        "compact_secondary_icon_button",
+                        compact_secondary_icon_button(ui, ButtonIcon::Refresh, "Sync", true)
+                            .rect
+                            .height(),
+                    ));
+                    heights.push((
+                        "compact_action_button",
+                        compact_action_button(ui, "Reset", ORANGE, true).rect.height(),
+                    ));
+                    heights.push((
+                        "compact_play_button",
+                        compact_play_button(ui, "Play", true).rect.height(),
+                    ));
+                    heights.push((
+                        "status_chip_button",
+                        status_chip_button(
+                            ui,
+                            AUTOPLAY_GREEN,
+                            "Scenario: #100 (+500 pts)",
+                            Some("2m ago"),
+                            true,
+                            400.0,
+                        )
+                        .rect
+                        .height(),
+                    ));
+
+                    centered_row(ui, 420.0, TOOLBAR_CONTROL_H, |ui| {
+                        let lbl = ui.label(RichText::new("Selected: Scenario").size(11.5));
+                        label_cy = lbl.rect.center().y;
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let btn = compact_secondary_button(ui, "Inspect", true);
+                            btn_cy = btn.rect.center().y;
+                        });
+                    });
+                });
+            });
+
+            for (name, h) in heights {
+                assert!(
+                    (h - TOOLBAR_CONTROL_H).abs() < 0.5,
+                    "ppp={ppp}: {name} height {h:.2} != TOOLBAR_CONTROL_H ({TOOLBAR_CONTROL_H})"
+                );
+            }
+            assert!(
+                (label_cy - btn_cy).abs() < 1.0,
+                "ppp={ppp}: centered_row misaligned label ({label_cy:.2}) vs button ({btn_cy:.2})"
+            );
+        }
     }
 }

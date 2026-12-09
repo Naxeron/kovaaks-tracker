@@ -4454,7 +4454,7 @@ impl KovaaksApp {
                     ui.set_min_width(banner_w);
                     ui.set_max_width(banner_w);
                     ui.allocate_ui_with_layout(
-                        Vec2::new(banner_w, 22.0),
+                        Vec2::new(banner_w, theme::TOOLBAR_CONTROL_H),
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -4469,27 +4469,23 @@ impl KovaaksApp {
                                 revert_clicked = true;
                             }
                             let text_w = ui.available_width().max(40.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(text_w, 22.0),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    ui.set_max_width(text_w);
-                                    ui.label(theme::bold_text(
-                                        "Live Reload:",
-                                        11.0,
-                                        theme::LOG_TEXT,
-                                    ));
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&banner_msg)
-                                                .color(theme::TEXT_PRIMARY)
-                                                .size(11.0),
-                                        )
-                                        .truncate(),
+                            theme::centered_row(ui, text_w, theme::TOOLBAR_CONTROL_H, |ui| {
+                                ui.set_max_width(text_w);
+                                ui.label(theme::bold_text(
+                                    "Live Reload:",
+                                    11.0,
+                                    theme::LOG_TEXT,
+                                ));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&banner_msg)
+                                            .color(theme::TEXT_PRIMARY)
+                                            .size(11.0),
                                     )
-                                    .on_hover_text(&banner_msg);
-                                },
-                            );
+                                    .truncate(),
+                                )
+                                .on_hover_text(&banner_msg);
+                            });
                         },
                     );
                 });
@@ -4584,7 +4580,7 @@ impl KovaaksApp {
                     + if bench_boost_pct.is_some() { 115.0 } else { 0.0 }
                     + if autoplay_active { 140.0 } else { 0.0 };
                 if avail_w >= wide_bar_threshold {
-                    ui.horizontal(|ui| {
+                    theme::centered_row(ui, session_w, theme::TOOLBAR_CONTROL_H, |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         render_left(
                             ui,
@@ -4689,42 +4685,19 @@ impl KovaaksApp {
         let mut skip_clicked = false;
         let mut stop_clicked = false;
 
+        let banner_inner_w = (avail_w - 22.0).max(160.0);
         Frame::new()
             .fill(theme::INPUT_BG)
             .stroke(Stroke::new(1.0_f32, theme::AUTOPLAY_GREEN.gamma_multiply(0.6)))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(10, 5))
             .show(ui, |ui| {
-                ui.set_min_width((avail_w - 22.0).max(160.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_r.center(), 3.5, theme::AUTOPLAY_GREEN);
-                    ui.label(theme::bold_text(
-                        format!("Autoplay · {scope_label}"),
-                        11.5,
-                        theme::AUTOPLAY_GREEN,
-                    ));
-                    ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(cur_sc)
-                                .color(theme::TEXT_PRIMARY)
-                                .size(11.5),
-                        )
-                        .truncate(),
-                    );
-                    ui.label(
-                        RichText::new(format!("· {mode_str}"))
-                            .color(theme::TEXT_SECONDARY)
-                            .size(11.0),
-                    );
-                    if let Some((ref badge_text, badge_col, _)) = sync_badge {
-                        ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
-                        ui.label(theme::bold_text(badge_text, 11.0, badge_col));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.set_min_width(banner_inner_w);
+                ui.set_max_width(banner_inner_w);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(banner_inner_w, theme::TOOLBAR_CONTROL_H),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if theme::compact_secondary_button(ui, "Stop", true)
                             .on_hover_text("Turn off Autoplay")
@@ -4738,8 +4711,40 @@ impl KovaaksApp {
                         {
                             skip_clicked = true;
                         }
-                    });
-                });
+                        let left_w = ui.available_width().max(80.0);
+                        theme::centered_row(ui, left_w, theme::TOOLBAR_CONTROL_H, |ui| {
+                            ui.set_max_width(left_w);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_r.center(), 3.5, theme::AUTOPLAY_GREEN);
+                            ui.label(theme::bold_text(
+                                format!("Autoplay · {scope_label}"),
+                                11.5,
+                                theme::AUTOPLAY_GREEN,
+                            ));
+                            ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(cur_sc)
+                                        .color(theme::TEXT_PRIMARY)
+                                        .size(11.5),
+                                )
+                                .truncate(),
+                            );
+                            ui.label(
+                                RichText::new(format!("· {mode_str}"))
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(11.0),
+                            );
+                            if let Some((ref badge_text, badge_col, _)) = sync_badge {
+                                ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
+                                ui.label(theme::bold_text(badge_text, 11.0, badge_col));
+                            }
+                        });
+                    },
+                );
             });
         ui.add_space(6.0);
 
@@ -5704,7 +5709,8 @@ impl KovaaksApp {
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.horizontal(|ui| {
+                let header_w = ui.available_width();
+                theme::centered_row(ui, header_w, theme::TOOLBAR_CONTROL_H, |ui| {
                     ui.label(theme::bold_text("ACTIVITY LOG", 10.5, theme::TEXT_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::compact_secondary_button(ui, "Clear", has_logs).clicked() {
@@ -5803,20 +5809,24 @@ impl KovaaksApp {
                         .map(|ts| format_relative_age(ts, now_unix));
                     let target_sc = self.last_run_feedback_scenario.clone();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let max_chip_w = (avail_w * 0.52).clamp(200.0, 560.0);
                         let mut chip_resp = theme::status_chip_button(
                             ui,
                             fb_color,
                             fb_msg,
                             age_str.as_deref(),
                             target_sc.is_some(),
+                            max_chip_w,
                         );
                         if let Some(ref target) = target_sc {
                             chip_resp = chip_resp.on_hover_text(format!(
-                                "Last synced run: {target}. Click to jump to it in Tracker."
+                                "{fb_msg}\nLast synced run: {target}. Click to jump to it in Tracker."
                             ));
                             if chip_resp.clicked() {
                                 jump_last_run = Some(target.clone());
                             }
+                        } else {
+                            chip_resp.on_hover_text(fb_msg);
                         }
                         ui.add_space(6.0);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -6420,7 +6430,8 @@ impl KovaaksApp {
                             ui.label(theme::bold_text("AUTOPLAY", 11.0, theme::TEXT_SECONDARY));
                             ui.add_space(6.0);
                             let has_synced_bench = self.evaluated_benchmark.is_some();
-                            ui.horizontal(|ui| {
+                            let settings_row_w = ui.available_width();
+                            theme::centered_row(ui, settings_row_w, theme::TOOLBAR_CONTROL_H, |ui| {
                                 ui.label(
                                     RichText::new("Queue Scope:")
                                         .color(theme::TEXT_SECONDARY)
@@ -6451,7 +6462,7 @@ impl KovaaksApp {
                                 });
                             });
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+                            theme::centered_row(ui, settings_row_w, theme::TOOLBAR_CONTROL_H, |ui| {
                                 ui.label(
                                     RichText::new("Rotation Mode:")
                                         .color(theme::TEXT_SECONDARY)
@@ -6481,7 +6492,7 @@ impl KovaaksApp {
                             ui.add_space(6.0);
                             let smart_enabled =
                                 self.settings_modal.autoplay_mode == AutoplayMode::SmartRotate;
-                            ui.horizontal(|ui| {
+                            theme::centered_row(ui, settings_row_w, theme::TOOLBAR_CONTROL_H, |ui| {
                                 ui.label(
                                     RichText::new("Rotate after dry runs:")
                                         .color(if smart_enabled {
@@ -6506,7 +6517,7 @@ impl KovaaksApp {
                                 });
                             });
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+                            theme::centered_row(ui, settings_row_w, theme::TOOLBAR_CONTROL_H, |ui| {
                                 ui.label(
                                     RichText::new("Audio cues (minimized):")
                                         .color(theme::TEXT_SECONDARY)
@@ -6543,7 +6554,7 @@ impl KovaaksApp {
                             });
                             if self.settings_modal.autoplay_audio_cues {
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
+                                theme::centered_row(ui, settings_row_w, 22.0, |ui| {
                                     ui.label(
                                         RichText::new("Cue volume:")
                                             .color(theme::TEXT_SECONDARY)
@@ -6571,7 +6582,7 @@ impl KovaaksApp {
                                 });
                             }
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
+                            theme::centered_row(ui, settings_row_w, theme::TOOLBAR_CONTROL_H, |ui| {
                                 ui.label(
                                     RichText::new("Late-rotate cutoff:")
                                         .color(if smart_enabled {
@@ -7180,7 +7191,8 @@ impl KovaaksApp {
                         ui.set_min_size(ui.available_size());
 
                         // Header
-                        ui.horizontal(|ui| {
+                        let insp_hdr_w = ui.available_width();
+                        theme::centered_row(ui, insp_hdr_w, 28.0, |ui| {
                             ui.label(theme::bold_text(
                                 "Scenario Inspector",
                                 13.5,
@@ -7255,44 +7267,48 @@ impl KovaaksApp {
                                 ));
                                 ui.add_space(4.0);
 
-                                ui.horizontal(|ui| {
-                                    let pot_color = if bd.is_unsynced_played {
-                                        theme::ORANGE
-                                    } else if bd.final_potential >= 2_500 {
-                                        theme::AUTOPLAY_GREEN
-                                    } else if bd.final_potential >= 800 {
-                                        theme::YELLOW
-                                    } else if bd.final_potential >= 250 {
-                                        theme::LOG_TEXT
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    };
-                                    let pot_label = if bd.is_unsynced_played {
-                                        "Unsynced".to_string()
-                                    } else {
-                                        format!("Climb Score: {}", format_with_commas(bd.final_potential))
-                                    };
-                                    ui.label(theme::bold_text(pot_label, 13.0, pot_color));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if theme::icon_button(
-                                            ui,
-                                            theme::ButtonIcon::Play,
-                                            Some("Play"),
-                                            theme::ButtonStyle::solid(theme::AUTOPLAY_GREEN),
-                                        )
-                                        .on_hover_text("Launch in KovaaK's (Enter)")
-                                        .clicked()
-                                        {
-                                            play_requested = Some(row.scenario_name.clone());
-                                        }
-                                        if theme::compact_secondary_button(ui, "Copy", true)
-                                            .on_hover_text("Copy scenario name")
-                                            .clicked()
-                                        {
-                                            copy_requested = Some(row.scenario_name.clone());
-                                        }
-                                    });
-                                });
+                                theme::centered_row(
+                                    ui,
+                                    scroll_inner_w,
+                                    theme::TOOLBAR_CONTROL_H,
+                                    |ui| {
+                                        let pot_color = if bd.is_unsynced_played {
+                                            theme::ORANGE
+                                        } else if bd.final_potential >= 2_500 {
+                                            theme::AUTOPLAY_GREEN
+                                        } else if bd.final_potential >= 800 {
+                                            theme::YELLOW
+                                        } else if bd.final_potential >= 250 {
+                                            theme::LOG_TEXT
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        };
+                                        let pot_label = if bd.is_unsynced_played {
+                                            "Unsynced".to_string()
+                                        } else {
+                                            format!(
+                                                "Climb Score: {}",
+                                                format_with_commas(bd.final_potential)
+                                            )
+                                        };
+                                        ui.label(theme::bold_text(pot_label, 13.0, pot_color));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if theme::compact_play_button(ui, "Play", true)
+                                                .on_hover_text("Launch in KovaaK's (Enter)")
+                                                .clicked()
+                                            {
+                                                play_requested = Some(row.scenario_name.clone());
+                                            }
+                                            if theme::compact_secondary_button(ui, "Copy", true)
+                                                .on_hover_text("Copy scenario name")
+                                                .clicked()
+                                            {
+                                                copy_requested = Some(row.scenario_name.clone());
+                                            }
+                                        });
+                                    },
+                                );
 
                                 ui.add_space(2.0);
                                 let status_line = if bd.is_unsynced_played {
@@ -7811,7 +7827,8 @@ impl KovaaksApp {
                                 .flatten();
                                 let has_any_sens = live_meta.is_some()
                                     || published_meta.is_some_and(|pm| pm.cm.is_some());
-                                ui.horizontal(|ui| {
+                                let sens_hdr_w = ui.available_width();
+                                theme::centered_row(ui, sens_hdr_w, theme::TOOLBAR_CONTROL_H, |ui| {
                                     ui.label(theme::bold_text(
                                         "TOP-100 SENSITIVITY",
                                         10.5,

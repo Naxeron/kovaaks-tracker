@@ -1454,3 +1454,207 @@ fn benchmarks_narrow_bounds_stable_subtabs_and_instant_footer_toggles() {
 
     harness.state_mut().shutdown_background();
 }
+
+#[test]
+fn ui_consistency_centering_sizing_easy_wins_and_evil_twins() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+
+    // 1. Benchmarks Sheet with Autoplay active:
+    //    - Autoplay banner text aligns vertically with Skip & Stop (exact 26px height)
+    //    - Row 2 pack selector, Sync, and Packs all share exact 26px height & same centerline
+    //    - Hero Summary Play button and friend dropdown align cleanly on the Hero centerline
+    //    - Footer Log, Help, and status chip share exact 26px height & same centerline
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Sheet,
+        autoplay_active: true,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+
+    let auto_lbl = find_node(&harness, "Autoplay · Tracker").expect("Autoplay label should exist");
+    let skip_btn = find_node(&harness, "Skip").expect("Autoplay Skip button should exist");
+    let stop_btn = find_node(&harness, "Stop").expect("Autoplay Stop button should exist");
+    assert!((skip_btn.rect.height() - 26.0).abs() < 0.5);
+    assert!((stop_btn.rect.height() - 26.0).abs() < 0.5);
+    assert!(
+        (auto_lbl.rect.center().y - skip_btn.rect.center().y).abs() <= 1.5
+            && (skip_btn.rect.center().y - stop_btn.rect.center().y).abs() <= 0.5,
+        "Autoplay banner text/buttons misaligned: lbl={:.1}, skip={:.1}, stop={:.1}",
+        auto_lbl.rect.center().y,
+        skip_btn.rect.center().y,
+        stop_btn.rect.center().y
+    );
+
+    let pack_combo = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::ComboBox && n.label.as_deref().is_some_and(|l| l.contains("Voltaic")))
+        .expect("Benchmark pack select dropdown should exist");
+    let sync_btn = find_node(&harness, "Sync").expect("Sync button should exist");
+    let packs_sheet = find_node(&harness, "Packs").expect("Packs menu button should exist");
+    assert!(
+        (pack_combo.rect.height() - 26.0).abs() < 0.5
+            && (sync_btn.rect.height() - 26.0).abs() < 0.5
+            && (packs_sheet.rect.height() - 26.0).abs() < 0.5,
+        "Benchmarks Row 2 heights mismatched: combo={:.1}, sync={:.1}, packs={:.1}",
+        pack_combo.rect.height(),
+        sync_btn.rect.height(),
+        packs_sheet.rect.height()
+    );
+    assert!(
+        (pack_combo.rect.center().y - sync_btn.rect.center().y).abs() <= 0.5
+            && (sync_btn.rect.center().y - packs_sheet.rect.center().y).abs() <= 0.5,
+        "Benchmarks Row 2 vertical centers misaligned: combo={:.1}, sync={:.1}, packs={:.1}",
+        pack_combo.rect.center().y,
+        sync_btn.rect.center().y,
+        packs_sheet.rect.center().y
+    );
+
+    let hero_pill = find_node(&harness, "OVERALL RANK").expect("Hero rank pill should exist");
+    let hero_play = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Button && n.label.as_deref() == Some("Play") && n.rect.width() > 40.0)
+        .expect("Hero Play button should exist");
+    assert!(
+        (hero_pill.rect.center().y - hero_play.rect.center().y).abs() <= 2.5,
+        "Hero OVERALL RANK pill ({:.1}) and Play button ({:.1}) should share centerline",
+        hero_pill.rect.center().y,
+        hero_play.rect.center().y
+    );
+
+    let log_btn = find_node(&harness, "Log").expect("Footer Log button should exist");
+    let help_btn = find_node(&harness, "Help").expect("Footer Help button should exist");
+    let run_chip =
+        find_node(&harness, "1w4ts reload: #312 (+418 pts)").expect("Footer run chip should exist");
+    assert!(
+        (log_btn.rect.height() - 26.0).abs() < 0.5
+            && (help_btn.rect.height() - 26.0).abs() < 0.5
+            && (run_chip.rect.height() - 26.0).abs() < 0.5,
+        "Footer controls should share exact 26px height: log={:.1}, help={:.1}, chip={:.1}",
+        log_btn.rect.height(),
+        help_btn.rect.height(),
+        run_chip.rect.height()
+    );
+    assert!(
+        (log_btn.rect.center().y - run_chip.rect.center().y).abs() <= 0.5,
+        "Footer status chip center ({:.1}) misaligned with Log ({:.1})",
+        run_chip.rect.center().y,
+        log_btn.rect.center().y
+    );
+
+    // 2. Benchmarks Push Queue slim hero strip: Play and friend dropdown share height & centerline.
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Potential,
+        autoplay_active: true,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    let slim_play = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Button && n.label.as_deref() == Some("Play") && n.rect.width() > 40.0)
+        .expect("Slim hero Play button should exist");
+    let slim_friend = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::ComboBox && n.rect.top() > 170.0 && n.rect.top() < 230.0)
+        .expect("Slim hero Compare Friend dropdown should exist");
+    assert!(
+        (slim_play.rect.height() - 26.0).abs() < 0.5
+            && (slim_friend.rect.height() - 26.0).abs() < 0.5
+            && (slim_play.rect.center().y - slim_friend.rect.center().y).abs() <= 0.5,
+        "Slim hero Play ({:?}) and Compare Friend ({:?}) must match height & vertical center",
+        slim_play.rect,
+        slim_friend.rect
+    );
+    let slim_strip_y = slim_play.rect.center().y;
+
+    // 3. Benchmarks Easy Wins keeps Packs pinned in the exact same Row 2 slot and renders a
+    //    matching slim All Packs summary strip at the same Y cadence as Push Queue.
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::EasyWins,
+        autoplay_active: true,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    let packs_ew = find_node(&harness, "Packs").expect("Easy Wins Packs button should exist");
+    assert!(
+        (packs_ew.rect.top() - packs_sheet.rect.top()).abs() <= 0.5
+            && (packs_ew.rect.right() - packs_sheet.rect.right()).abs() <= 1.0,
+        "Easy Wins Packs button should stay anchored in Row 2: sheet={:?}, easy_wins={:?}",
+        packs_sheet.rect,
+        packs_ew.rect
+    );
+    let all_packs_badge =
+        find_node(&harness, "All Packs").expect("Easy Wins slim summary badge should exist");
+    assert!(
+        (all_packs_badge.rect.center().y - slim_strip_y).abs() <= 1.5,
+        "Easy Wins summary strip ({:.1}) should align with Push Queue slim strip ({:.1})",
+        all_packs_badge.rect.center().y,
+        slim_strip_y
+    );
+
+    // 4. Analytics Opportunity Map Selected bar: text, Play, and Inspect in Tracker share height & center.
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Analytics,
+        autoplay_active: true,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    let sel_lbl = find_node(&harness, "Selected:").expect("Analytics Selected label should exist");
+    let ana_play = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| {
+            n.role == Role::Button
+                && n.label.as_deref() == Some("Play")
+                && n.rect.top() > 350.0
+                && n.rect.width() > 40.0
+        })
+        .expect("Analytics Selected Play button should exist");
+    let ana_inspect =
+        find_node(&harness, "Inspect in Tracker").expect("Inspect in Tracker button should exist");
+    assert!(
+        (ana_play.rect.height() - 26.0).abs() < 0.5
+            && (ana_inspect.rect.height() - 26.0).abs() < 0.5
+            && (sel_lbl.rect.center().y - ana_play.rect.center().y).abs() <= 1.5
+            && (ana_play.rect.center().y - ana_inspect.rect.center().y).abs() <= 0.5,
+        "Analytics Selected bar misaligned: lbl={:?}, play={:?}, inspect={:?}",
+        sel_lbl.rect,
+        ana_play.rect,
+        ana_inspect.rect
+    );
+
+    // 5. Aimer Twin Evil Twins keeps identical header geometry (Find friend input + table/spotlight
+    //    header Y alignment) compared to Exact Twins and Aim-DNA.
+    let mut header_positions: Vec<(FriendArchetype, f32, f32)> = Vec::new();
+    for arch in [
+        FriendArchetype::Exact,
+        FriendArchetype::AimDna,
+        FriendArchetype::Nemesis,
+    ] {
+        harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+            tab: ActiveTab::AimerTwin,
+            twin_source: TwinSourceTab::Friends,
+            twin_archetype: arch,
+            ..Default::default()
+        });
+        harness.run_steps(3);
+        let find_input = collect_nodes(&harness)
+            .into_iter()
+            .find(|n| n.role == Role::TextInput)
+            .unwrap_or_else(|| panic!("Find friend input must stay visible on {arch:?}"));
+        let rel_dna = find_node(&harness, "Relative DNA")
+            .unwrap_or_else(|| panic!("Relative DNA header should exist on {arch:?}"));
+        header_positions.push((arch, find_input.rect.center().y, rel_dna.rect.top()));
+    }
+    let (_, ref_input_y, ref_dna_y) = header_positions[0];
+    for (arch, input_y, dna_y) in &header_positions[1..] {
+        assert!(
+            (input_y - ref_input_y).abs() <= 1.0 && (dna_y - ref_dna_y).abs() <= 1.0,
+            "Aimer Twin {arch:?} shifted vertically vs Exact: input {ref_input_y:.1}->{input_y:.1}, dna {ref_dna_y:.1}->{dna_y:.1}"
+        );
+    }
+
+    harness.state_mut().shutdown_background();
+}
