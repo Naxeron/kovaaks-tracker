@@ -1133,3 +1133,166 @@ fn critique_pass_visual_craft_settings_stability_shortcuts_and_slim_hero() {
 
     harness.state_mut().shutdown_background();
 }
+
+#[test]
+fn critique_pass_two_edge_cases_settings_empty_state_compact_and_what_if() {
+    let scratch = TempDir::new().unwrap();
+
+    // 1. Settings modal at 800x600 fits strictly inside the viewport (no top/bottom clipping)
+    //    and keeps Cancel/Save vertically locked across all 3 tabs.
+    let mut small = build_cpu_harness(&scratch, Vec2::new(800.0, 600.0));
+    small.state_mut().apply_headless_view(&HeadlessViewOptions {
+        modal: Some(HeadlessModal::Settings),
+        ..Default::default()
+    });
+    small.run_steps(4);
+    let title_node = find_node(&small, "Settings").expect("Settings title should exist");
+    let save_node = find_node(&small, "Save").expect("Settings Save button should exist");
+    let cancel_node = find_node(&small, "Cancel").expect("Settings Cancel button should exist");
+    assert!(
+        title_node.rect.top() >= 4.0,
+        "Settings modal clipped top at 800x600 (title top={:.1})",
+        title_node.rect.top()
+    );
+    assert!(
+        save_node.rect.bottom() <= 596.0 && cancel_node.rect.bottom() <= 596.0,
+        "Settings modal clipped footer at 800x600 (save bottom={:.1}, cancel bottom={:.1})",
+        save_node.rect.bottom(),
+        cancel_node.rect.bottom()
+    );
+    let save_y_800 = save_node.rect.top();
+    let autoplay_tab = collect_nodes(&small)
+        .into_iter()
+        .find(|n| n.label.as_deref() == Some("Autoplay") && n.rect.top() > 45.0)
+        .expect("Settings Autoplay tab should exist at 800x600");
+    click_pos(&mut small, autoplay_tab.rect.center());
+    let save_y_800_auto = find_node(&small, "Save").unwrap().rect.top();
+    assert!(
+        (save_y_800 - save_y_800_auto).abs() < 1.5,
+        "Settings Save jumped at 800x600 ({save_y_800:.1} -> {save_y_800_auto:.1})"
+    );
+    press_key(&mut small, Key::Escape);
+
+    // 2. Compact 800x600 Tracker keeps the Autoplay options chevron visible without overlapping
+    //    header tabs, and keeps Session + Climb Mode on a single horizontal row.
+    small.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Tracker,
+        autoplay_active: true,
+        ..Default::default()
+    });
+    small.run_steps(4);
+    let bench_tab = find_node(&small, "Benchmarks").expect("Benchmarks tab should exist");
+    let header_chevron = collect_nodes(&small)
+        .into_iter()
+        .find(|n| {
+            n.role == Role::Button
+                && n.label.as_deref() == Some("Toggle")
+                && n.rect.top() < 45.0
+                && n.rect.left() > bench_tab.rect.right()
+        })
+        .expect("Autoplay options chevron should remain visible at 800x600");
+    assert!(
+        bench_tab.rect.right() < header_chevron.rect.left(),
+        "Header chevron overlapped Benchmarks tab at 800x600"
+    );
+    let climb_mode_lbl = find_node(&small, "Climb Mode:").expect("Climb Mode label should exist");
+    let balanced_btn = find_node(&small, "Balanced").expect("Balanced preset should exist");
+    let session_lbl = collect_nodes(&small)
+        .into_iter()
+        .find(|n| {
+            n.role == Role::Label
+                && n.value.as_deref().is_some_and(|v| {
+                    v.starts_with("Session:") || v.starts_with("24h Climb:") || v.starts_with("Assistant:")
+                })
+        })
+        .expect("Session/Assistant label should exist");
+    assert!(
+        (session_lbl.rect.center().y - balanced_btn.rect.center().y).abs() < 8.0
+            && (climb_mode_lbl.rect.center().y - balanced_btn.rect.center().y).abs() < 8.0,
+        "Session and Climb Mode should stay on one horizontal row at 800x600 (session y={:.1}, balanced y={:.1})",
+        session_lbl.rect.center().y,
+        balanced_btn.rect.center().y
+    );
+    small.state_mut().shutdown_background();
+
+    // 3. Tracker empty search shows filtered Point Ceiling = 0 alongside 0 rows + centered empty
+    //    state with 1-click Reset Filters button that restores all rows.
+    let mut wide = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    wide.run_steps(3);
+    let initial_rows = wide.state().filtered_row_count();
+    assert!(initial_rows > 0, "demo fixture should have rows");
+    let search_input = collect_nodes(&wide)
+        .into_iter()
+        .find(|n| n.role == Role::TextInput)
+        .expect("Tracker search input should exist");
+    type_text_at(&mut wide, search_input.rect.center(), "zzzz-no-match");
+    assert_eq!(wide.state().filtered_row_count(), 0);
+    assert!(
+        find_node(&wide, "0 rows").is_some(),
+        "KPI strip should report 0 rows"
+    );
+    let ceiling_lbl = find_node(&wide, "Point Ceiling:").expect("Point Ceiling label should exist");
+    let zero_val = collect_nodes(&wide)
+        .into_iter()
+        .find(|n| {
+            n.role == Role::Label
+                && n.value.as_deref() == Some("0")
+                && (n.rect.center().y - ceiling_lbl.rect.center().y).abs() < 6.0
+                && n.rect.left() >= ceiling_lbl.rect.right() - 2.0
+        });
+    assert!(
+        zero_val.is_some(),
+        "Filtered Point Ceiling should read 0 when 0 rows match"
+    );
+    assert!(
+        find_node(&wide, "No scenarios match \"zzzz-no-match\"").is_some(),
+        "Empty table should display clear no-match heading"
+    );
+    let reset_btn = find_node(&wide, "Reset Filters")
+        .expect("Empty state should expose Reset Filters action");
+    click_pos(&mut wide, reset_btn.rect.center());
+    assert_eq!(
+        wide.state().filtered_row_count(),
+        initial_rows,
+        "Clicking Reset Filters in empty state should restore all scenarios"
+    );
+
+    // 4. Benchmarks Sheet uses vector-icon Playlist button (no Unicode ▶) and auto-focuses
+    //    What-If inline Score TextEdit on click.
+    wide.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Sheet,
+        ..Default::default()
+    });
+    wide.run_steps(3);
+    let playlist_btn = find_node(&wide, "Playlist").expect("Playlist button should exist");
+    assert!(
+        !playlist_btn
+            .label
+            .as_deref()
+            .unwrap_or_default()
+            .contains('▶'),
+        "Playlist button must use vector Play icon, not Unicode ▶"
+    );
+    let edit_score_btn = collect_nodes(&wide)
+        .into_iter()
+        .find(|n| {
+            n.role == Role::Button
+                && n.label
+                    .as_deref()
+                    .is_some_and(|l| l.starts_with("Edit ") && l.ends_with(" score"))
+        })
+        .expect("Score cell button should exist on Benchmarks Sheet");
+    click_pos(&mut wide, edit_score_btn.rect.center());
+    assert!(
+        wide.ctx.wants_keyboard_input(),
+        "Clicking a Benchmarks Score cell should auto-focus the inline What-If input"
+    );
+    press_key(&mut wide, Key::Escape);
+    assert!(
+        !wide.ctx.wants_keyboard_input(),
+        "Pressing Escape should exit What-If inline editing"
+    );
+
+    wide.state_mut().shutdown_background();
+}

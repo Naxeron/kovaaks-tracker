@@ -154,7 +154,7 @@ pub fn render_twin_view(
                 &mut state.show_modifiers,
                 &mut state.dna_collapsed,
             );
-            ui.add_space(10.0);
+            ui.add_space(8.0);
 
             // 2. Source & archetype segmented controls
             ui.horizontal_wrapped(|ui| {
@@ -183,7 +183,7 @@ pub fn render_twin_view(
                     theme::segmented_control(ui, arch_opts, &mut state.friend_archetype, true);
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             // 3. Body: Friends or Global
             match state.source {
@@ -201,6 +201,7 @@ pub fn render_twin_view(
                     );
                 }
             }
+            ui.add_space(8.0);
         });
 
     actions
@@ -652,7 +653,7 @@ fn add_aligned_row_cell(
     w: f32,
     h: f32,
     align_right: bool,
-    text: RichText,
+    text: impl Into<egui::WidgetText>,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::empty());
     let layout = if align_right {
@@ -1167,7 +1168,7 @@ fn render_global_section(
         return;
     }
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
     let selected_idx = state
         .selected_global
@@ -1356,22 +1357,23 @@ fn render_global_rankings_card(
                     .color(theme::TEXT_MUTED)
                     .size(11.0),
             );
-            let tag_suffix = if row.is_friend { " [F]" } else { "" };
-            add_aligned_row_cell(
-                &mut child,
-                cols.name,
-                20.0,
-                false,
-                theme::bold_text(
-                    format!("{}{tag_suffix}", row.webapp_username),
-                    11.5,
-                    if row.is_friend {
-                        theme::AUTOPLAY_GREEN
-                    } else {
-                        theme::TEXT_PRIMARY
-                    },
+            let mut name_job = egui::text::LayoutJob::default();
+            name_job.append(
+                &row.webapp_username,
+                0.0,
+                egui::TextFormat::simple(
+                    FontId::new(11.5, theme::bold_family()),
+                    theme::TEXT_PRIMARY,
                 ),
             );
+            if row.is_friend {
+                name_job.append(
+                    " [F]",
+                    0.0,
+                    egui::TextFormat::simple(FontId::proportional(10.5), theme::TEXT_MUTED),
+                );
+            }
+            add_aligned_row_cell(&mut child, cols.name, 20.0, false, name_job);
             add_aligned_row_cell(
                 &mut child,
                 cols.score,
@@ -1475,23 +1477,26 @@ fn render_global_spotlight_card(
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::bold_text(&row.webapp_username, 14.5, theme::ORANGE));
             let badge = if row.is_friend { "Friend" } else { "Stranger" };
-            let badge_col = if row.is_friend {
-                theme::AUTOPLAY_GREEN
+            let (badge_fill, badge_stroke, badge_fg) = if row.is_friend {
+                (
+                    theme::SEGMENT_ACTIVE_BG,
+                    theme::SEGMENT_ACTIVE_BORDER,
+                    theme::TEXT_PRIMARY,
+                )
             } else {
-                theme::LOG_TEXT
+                (
+                    theme::SURFACE_COLOR,
+                    theme::BORDER_COLOR,
+                    theme::TEXT_SECONDARY,
+                )
             };
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(
-                    badge_col.r(),
-                    badge_col.g(),
-                    badge_col.b(),
-                    30,
-                ))
-                .stroke(Stroke::new(1.0_f32, badge_col))
+                .fill(badge_fill)
+                .stroke(Stroke::new(1.0_f32, badge_stroke))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(6, 1))
                 .show(ui, |ui| {
-                    ui.label(theme::bold_text(badge, 10.0, badge_col));
+                    ui.label(theme::bold_text(badge, 10.0, badge_fg));
                 });
             ui.label(
                 RichText::new(format!(
@@ -1542,7 +1547,7 @@ fn render_global_spotlight_card(
             "Model details — RMSE: {} · Live residual r: {} · Live DNA: {} · Broad DNA: {}",
             rmse_txt, rc_txt, live_cos_txt, tp_cos_txt,
         ));
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         paint_subtag_comparison_chart(
             ui,
@@ -1554,7 +1559,7 @@ fn render_global_spotlight_card(
             theme::LOG_TEXT,
             theme::ORANGE,
         );
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         render_head_to_head_table(
             ui,
@@ -1633,7 +1638,7 @@ fn paint_subtag_comparison_chart(
         .fold(0.5_f64, f64::max) as f32;
 
     for r in rows {
-        let row_h = 19.0_f32;
+        let row_h = 18.0_f32;
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
         if !ui.is_rect_visible(rect) {
             continue;

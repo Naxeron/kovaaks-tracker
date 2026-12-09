@@ -62,6 +62,7 @@ pub struct BenchmarksViewState {
     pub compare_friend: Option<String>,
     pub what_if_overrides: HashMap<String, f64>,
     pub editing_scenario: Option<String>,
+    pub editing_just_started: bool,
     pub edit_buf: String,
     pub radar_grouping: RadarGrouping,
     pub history_min_cm: String,
@@ -90,6 +91,7 @@ impl Default for BenchmarksViewState {
             compare_friend: None,
             what_if_overrides: HashMap::new(),
             editing_scenario: None,
+            editing_just_started: false,
             edit_buf: String::new(),
             radar_grouping: RadarGrouping::default(),
             history_min_cm: String::new(),
@@ -813,9 +815,14 @@ pub fn render_benchmarks_view(
                 // Direct Playlist launch button (daily play action stays 1 click)
                 if let Some(ref sc) = ev.sharecode
                     && !sc.trim().is_empty()
-                    && theme::compact_secondary_button(ui, "Playlist ▶", true)
-                        .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
-                        .clicked()
+                    && theme::compact_secondary_icon_button(
+                        ui,
+                        theme::ButtonIcon::Play,
+                        "Playlist",
+                        true,
+                    )
+                    .on_hover_text(format!("Launch playlist in KovaaK's ({sc})"))
+                    .clicked()
                 {
                     actions.launch_playlist = Some(sc.clone());
                 }
@@ -1715,16 +1722,53 @@ fn render_sheet_table(
                     // Click-to-edit What-If Score cell
                     let is_editing = state.editing_scenario.as_deref() == Some(sc.name.as_str());
                     if is_editing {
-                        let resp = ui.add_sized(
-                            [w_score, 22.0],
-                            egui::TextEdit::singleline(&mut state.edit_buf)
-                                .font(FontId::proportional(11.5)),
+                        let edit_id = ui.make_persistent_id(("bench_what_if_edit", &sc.name));
+                        let just_started = state.editing_just_started;
+                        if just_started {
+                            ui.ctx().memory_mut(|m| m.request_focus(edit_id));
+                            let mut te_state =
+                                egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+                            let char_len = state.edit_buf.chars().count();
+                            te_state.cursor.set_char_range(Some(
+                                egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(char_len),
+                                ),
+                            ));
+                            te_state.store(ui.ctx(), edit_id);
+                            state.editing_just_started = false;
+                        }
+                        let resp = ui
+                            .scope(|ui| {
+                                ui.visuals_mut().selection.stroke =
+                                    Stroke::new(1.5_f32, theme::ORANGE);
+                                ui.visuals_mut().selection.bg_fill =
+                                    Color32::from_rgba_unmultiplied(245, 166, 35, 85);
+                                ui.add_sized(
+                                    [w_score, 22.0],
+                                    egui::TextEdit::singleline(&mut state.edit_buf)
+                                        .id(edit_id)
+                                        .font(FontId::new(11.5, theme::bold_family()))
+                                        .text_color(theme::TEXT_PRIMARY)
+                                        .horizontal_align(Align::Center)
+                                        .margin(Margin::symmetric(4, 2)),
+                                )
+                            })
+                            .inner
+                            .on_hover_text("Type a score · Enter to simulate · Esc to cancel");
+                        // Crisp amber ring so active What-If input is unmistakable at a glance.
+                        ui.painter().rect_stroke(
+                            resp.rect,
+                            CornerRadius::same(3),
+                            Stroke::new(1.5_f32, theme::ORANGE),
+                            egui::StrokeKind::Inside,
                         );
                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
                         if esc {
                             state.editing_scenario = None;
-                        } else if enter || resp.lost_focus() {
+                            state.editing_just_started = false;
+                        } else if enter || (!just_started && resp.lost_focus()) {
                             let trimmed = state.edit_buf.trim();
                             if trimmed.is_empty() {
                                 state.what_if_overrides.remove(&sc.name);
@@ -1735,6 +1779,7 @@ fn render_sheet_table(
                                 state.what_if_overrides.insert(sc.name.clone(), v);
                             }
                             state.editing_scenario = None;
+                            state.editing_just_started = false;
                         }
                     } else {
                         let score_col = match sc.source {
@@ -1801,6 +1846,7 @@ fn render_sheet_table(
                         ));
                         if btn.clicked() {
                             state.editing_scenario = Some(sc.name.clone());
+                            state.editing_just_started = true;
                             state.edit_buf = if sc.score > 0.0 {
                                 format!("{:.1}", sc.score)
                             } else {
@@ -2765,16 +2811,36 @@ fn format_history_timestamp(raw: &str) -> String {
     let date_part = clean.get(..10).unwrap_or("");
     let time_part = clean.get(11..16).unwrap_or("");
     if let Ok(d) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
-        let month = match d.format("%b").to_string().as_str() {
-            m => m.to_string(),
-        };
-        let day = d.format("%-d");
+        let day_str = d.format("%b %-d");
         if !time_part.is_empty() {
-            return format!("{month} {day} · {time_part}");
+            return format!("{day_str} · {time_part}");
         }
-        return format!("{month} {day}");
+        return day_str.to_string();
     }
     clean.replace('T', " ")
+}
+
+/// Format Rank History X-axis start/end ISO timestamps into concise human dates
+/// (`"Nov 12"` / `"Dec 8"`, adding the year only when the range crosses a year boundary).
+fn format_history_axis_dates(first_raw: &str, last_raw: &str) -> (String, String) {
+    use chrono::Datelike;
+
+    let f0 = first_raw.trim().get(..10).unwrap_or(first_raw.trim());
+    let f1 = last_raw.trim().get(..10).unwrap_or(last_raw.trim());
+    match (
+        chrono::NaiveDate::parse_from_str(f0, "%Y-%m-%d"),
+        chrono::NaiveDate::parse_from_str(f1, "%Y-%m-%d"),
+    ) {
+        (Ok(d0), Ok(d1)) => {
+            let fmt = if d0.year() == d1.year() {
+                "%b %-d"
+            } else {
+                "%b %-d, %Y"
+            };
+            (d0.format(fmt).to_string(), d1.format(fmt).to_string())
+        }
+        _ => (f0.to_string(), f1.to_string()),
+    }
 }
 
 fn render_rank_history_view(
@@ -3036,8 +3102,7 @@ fn render_rank_history_view(
 
         // First / last date labels on X axis
         if let (Some(first), Some(last)) = (history.points.first(), history.points.last()) {
-            let d0 = first.played_at.get(..10).unwrap_or(&first.played_at);
-            let d1 = last.played_at.get(..10).unwrap_or(&last.played_at);
+            let (d0, d1) = format_history_axis_dates(&first.played_at, &last.played_at);
             painter.text(
                 Pos2::new(plot.left(), rect.bottom() - 6.0),
                 Align2::LEFT_BOTTOM,
@@ -3575,5 +3640,17 @@ mod tests {
             "Dec 8 · 18:10"
         );
         assert_eq!(format_history_timestamp("2026-01-05"), "Jan 5");
+    }
+
+    #[test]
+    fn format_history_axis_dates_omits_year_within_same_year_and_shows_across_years() {
+        assert_eq!(
+            format_history_axis_dates("2026-11-12T10:00:00", "2026-12-08T18:10:00"),
+            ("Nov 12".to_string(), "Dec 8".to_string())
+        );
+        assert_eq!(
+            format_history_axis_dates("2025-12-15T09:00:00", "2026-01-08T18:10:00"),
+            ("Dec 15, 2025".to_string(), "Jan 8, 2026".to_string())
+        );
     }
 }

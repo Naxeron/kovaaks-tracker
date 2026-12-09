@@ -1298,6 +1298,69 @@ pub fn compact_secondary_button(ui: &mut egui::Ui, label: &str, enabled: bool) -
     }
 }
 
+/// Compact outlined secondary button (23px tall) with a crisp vector icon on the left.
+pub fn compact_secondary_icon_button(
+    ui: &mut egui::Ui,
+    icon: ButtonIcon,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let icon_size = 10.5;
+    let pad_x = 8.0;
+    let gap = 5.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.5),
+        Color32::PLACEHOLDER,
+    );
+    let total_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).ceil();
+    let total_h = 23.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let hovered = enabled && resp.hovered();
+    let fill = if hovered {
+        SURFACE_HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if !enabled {
+        TEXT_MUTED
+    } else if hovered {
+        Color32::WHITE
+    } else {
+        TEXT_PRIMARY
+    };
+    let icon_fg = if !enabled {
+        TEXT_MUTED
+    } else if matches!(icon, ButtonIcon::Play) && hovered {
+        AUTOPLAY_GREEN
+    } else if matches!(icon, ButtonIcon::Play) {
+        TEXT_SECONDARY
+    } else {
+        fg
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, BORDER_COLOR),
+        egui::StrokeKind::Inside,
+    );
+    let icon_c = Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y);
+    draw_vector_icon(painter, icon_c, icon_size, icon, icon_fg);
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + icon_size + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    resp
+}
+
 /// Compact solid accent button (22-24px tall) for inline Play/CTA triggers inside cards.
 pub fn compact_action_button(
     ui: &mut egui::Ui,
