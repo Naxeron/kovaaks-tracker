@@ -881,3 +881,114 @@ fn unified_header_autoplay_respects_benchmark_context_and_shows_global_banner() 
 
     harness.state_mut().shutdown_background();
 }
+
+#[test]
+fn p2_settings_tabs_help_modal_tracker_filters_and_benchmarks_polish() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    harness.run_steps(3);
+
+    // 1. Tracker mutually exclusive Play scope segmented control (All | Played | Unplayed).
+    let total_rows = harness.state().filtered_row_count();
+    assert!(total_rows > 0);
+    let played_btn = find_node(&harness, "Played").expect("Played scope button should exist");
+    click_pos(&mut harness, played_btn.rect.center());
+    let played_rows = harness.state().filtered_row_count();
+    assert!(played_rows > 0 && played_rows < total_rows);
+
+    let unplayed_btn = find_node(&harness, "Unplayed").expect("Unplayed scope button should exist");
+    click_pos(&mut harness, unplayed_btn.rect.center());
+    let unplayed_rows = harness.state().filtered_row_count();
+    assert!(unplayed_rows > 0 && unplayed_rows < total_rows);
+    assert_eq!(
+        played_rows + unplayed_rows,
+        total_rows,
+        "Played and Unplayed must be mutually exclusive partitions of All"
+    );
+
+    let all_btn = find_node(&harness, "All").expect("All scope button should exist");
+    click_pos(&mut harness, all_btn.rect.center());
+    assert_eq!(harness.state().filtered_row_count(), total_rows);
+
+    // 2. Footer Help button opens Shortcuts & Metric Glossary modal; Esc closes it.
+    let help_btn = find_node(&harness, "Help").expect("Footer Help button should exist");
+    click_pos(&mut harness, help_btn.rect.center());
+    assert!(harness.state().is_help_modal_open());
+    assert!(find_node(&harness, "KEYBOARD SHORTCUTS").is_some());
+    assert!(find_node(&harness, "METRIC GLOSSARY").is_some());
+    press_key(&mut harness, Key::Escape);
+    assert!(!harness.state().is_help_modal_open());
+
+    // 3. Clickable quiet footer last-run chip jumps back to Tracker and selects that scenario.
+    press_key(&mut harness, Key::Num2);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Analytics);
+    let run_chip = find_node(&harness, "1w4ts reload: #312 (+418 pts)")
+        .expect("Footer last-run chip should be accessible and clickable");
+    click_pos(&mut harness, run_chip.rect.center());
+    assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
+    assert_eq!(
+        harness.state().selected_scenario_name(),
+        Some("1w4ts reload")
+    );
+
+    // 4. Settings modal uses 3 tabs with clean switching.
+    let settings_btn = find_node(&harness, "Settings").expect("Settings button should exist");
+    click_pos(&mut harness, settings_btn.rect.center());
+    assert!(harness.state().is_settings_modal_open());
+    assert!(find_node(&harness, "Account & Data").is_some());
+    assert!(find_node(&harness, "Autoplay").is_some());
+    let bench_tab =
+        find_node(&harness, "Benchmarks & Display").expect("Benchmarks & Display tab should exist");
+    click_pos(&mut harness, bench_tab.rect.center());
+    assert!(
+        find_node(&harness, "Mouse DPI (for CSV cm/360)").is_some(),
+        "Switching to Benchmarks & Display tab should show Mouse DPI setting"
+    );
+    let cancel_btn = find_node(&harness, "Cancel").expect("Settings Cancel button should exist");
+    click_pos(&mut harness, cancel_btn.rect.center());
+    assert!(!harness.state().is_settings_modal_open());
+
+    // 5. Benchmarks Push Queue boost activates Tracker "Bench Boost +50%" pill, which links back.
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Potential,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    let boost_50 = find_node(&harness, "50%").expect("Benchmark Boost 50% control should exist");
+    click_pos(&mut harness, boost_50.rect.center());
+    press_key(&mut harness, Key::Num1);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Tracker);
+    let boost_pill = find_node(&harness, "Bench Boost +50%")
+        .expect("Tracker Session Assistant should show active Bench Boost pill");
+    click_pos(&mut harness, boost_pill.rect.center());
+    assert_eq!(harness.state().active_tab(), ActiveTab::Benchmarks);
+
+    // 6. Benchmarks Radar shows friend tick legend; Rank History shows date presets & historical note.
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Radar,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    assert!(
+        find_node(&harness, "RiddBTW mark").is_some(),
+        "Subcategory Bottlenecks should render friend tick legend"
+    );
+
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::History,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    assert!(find_node(&harness, "7d").is_some());
+    assert!(find_node(&harness, "30d").is_some());
+    assert!(find_node(&harness, "90d").is_some());
+    assert!(
+        find_node(&harness, "Historical rank & Energy at time of PB").is_some(),
+        "Rank History log should clarify ranks are historical at time of PB"
+    );
+
+    harness.state_mut().shutdown_background();
+}

@@ -324,6 +324,7 @@ pub enum ButtonIcon {
     Close,
     Columns,
     Sidebar,
+    Help,
 }
 
 fn draw_vector_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: ButtonIcon, color: Color32) {
@@ -439,6 +440,23 @@ fn draw_vector_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Butt
             );
             painter.rect_filled(pane, CornerRadius::ZERO, color.gamma_multiply(0.45));
         }
+        ButtonIcon::Help => {
+            let r = size * 0.42;
+            painter.circle_stroke(center, r, Stroke::new(1.3_f32, color));
+            let galley = painter.layout_no_wrap(
+                "?".to_string(),
+                FontId::new((size * 0.68).max(9.0), bold_family()),
+                color,
+            );
+            painter.galley(
+                Pos2::new(
+                    center.x - galley.size().x * 0.5,
+                    center.y - galley.size().y * 0.5,
+                ),
+                galley,
+                color,
+            );
+        }
     }
 }
 
@@ -540,6 +558,7 @@ pub fn icon_button(
             ButtonIcon::Close => "Close",
             ButtonIcon::Columns => "Columns",
             ButtonIcon::Sidebar => "Inspector",
+            ButtonIcon::Help => "Help",
         });
         egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible_label)
     });
@@ -675,6 +694,31 @@ pub fn play_icon_button(ui: &mut egui::Ui, hit_size: f32) -> egui::Response {
         Pos2::new(c.x - r * 0.60, c.y + r),
     ];
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    resp
+}
+
+/// Interactive crisp vector crosshair inspect icon button (replaces raw Unicode `⌖`).
+pub fn inspect_icon_button(ui: &mut egui::Ui, hit_size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Inspect"));
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    if hovered {
+        painter.rect_filled(rect, CornerRadius::same(4), SURFACE_HOVER);
+    }
+    let color = if hovered { Color32::WHITE } else { TEXT_SECONDARY };
+    let c = rect.center();
+    let r = (hit_size * 0.22).max(4.0);
+    let arm = r + 2.4;
+    let stroke = Stroke::new(1.3_f32, color);
+    painter.circle_stroke(c, r, stroke);
+    painter.line_segment([Pos2::new(c.x - arm, c.y), Pos2::new(c.x - r * 0.45, c.y)], stroke);
+    painter.line_segment([Pos2::new(c.x + r * 0.45, c.y), Pos2::new(c.x + arm, c.y)], stroke);
+    painter.line_segment([Pos2::new(c.x, c.y - arm), Pos2::new(c.x, c.y - r * 0.45)], stroke);
+    painter.line_segment([Pos2::new(c.x, c.y + r * 0.45), Pos2::new(c.x, c.y + arm)], stroke);
     resp
 }
 
@@ -1536,6 +1580,130 @@ pub fn compact_menu_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> egu
         galley,
         fg,
     );
+    resp
+}
+
+/// Compact accent-tinted pill button (e.g. active Benchmark Boost indicator).
+pub fn accent_pill_button(ui: &mut egui::Ui, label: &str, accent: Color32) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(10.5, bold_family()),
+        Color32::PLACEHOLDER,
+    );
+    let size = Vec2::new((galley.size().x + 14.0).ceil(), 20.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if resp.is_pointer_button_down_on() {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30)
+    } else {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 18)
+    };
+    let border = if resp.hovered() {
+        accent.gamma_multiply(0.9)
+    } else {
+        accent.gamma_multiply(0.55)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        Pos2::new(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        accent,
+    );
+    resp
+}
+
+/// Quiet interactive status-bar chip with a small semantic dot, primary text, and muted age suffix.
+pub fn status_chip_button(
+    ui: &mut egui::Ui,
+    dot_color: Color32,
+    label: &str,
+    suffix: Option<&str>,
+    clickable: bool,
+) -> egui::Response {
+    let main_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(11.0),
+        Color32::PLACEHOLDER,
+    );
+    let suffix_galley = suffix.map(|s| {
+        ui.painter().layout_no_wrap(
+            s.to_string(),
+            FontId::proportional(10.5),
+            Color32::PLACEHOLDER,
+        )
+    });
+    let pad_x = 8.0;
+    let dot_d = 6.0;
+    let dot_gap = 6.0;
+    let suffix_gap = 6.0;
+    let total_w = pad_x * 2.0
+        + dot_d
+        + dot_gap
+        + main_galley.size().x
+        + suffix_galley
+            .as_ref()
+            .map(|g| suffix_gap + g.size().x)
+            .unwrap_or(0.0);
+    let size = Vec2::new(total_w.ceil(), 22.0);
+    let sense = if clickable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, clickable, label));
+    let hovered = clickable && resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if clickable && resp.is_pointer_button_down_on() {
+        SEGMENT_ACTIVE_BG
+    } else if hovered {
+        SURFACE_HOVER
+    } else {
+        INPUT_BG
+    };
+    let border = if hovered {
+        TEXT_SECONDARY
+    } else {
+        BORDER_COLOR
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    let dot_center = Pos2::new(rect.left() + pad_x + dot_d * 0.5, rect.center().y);
+    painter.circle_filled(dot_center, dot_d * 0.5, dot_color);
+    let text_x = rect.left() + pad_x + dot_d + dot_gap;
+    let main_w = main_galley.size().x;
+    let main_h = main_galley.size().y;
+    painter.galley(
+        Pos2::new(text_x, rect.center().y - main_h * 0.5),
+        main_galley,
+        TEXT_PRIMARY,
+    );
+    if let Some(sg) = suffix_galley {
+        painter.galley(
+            Pos2::new(text_x + main_w + suffix_gap, rect.center().y - sg.size().y * 0.5),
+            sg,
+            TEXT_MUTED,
+        );
+    }
     resp
 }
 

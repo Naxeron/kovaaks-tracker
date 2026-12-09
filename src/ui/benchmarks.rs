@@ -1440,8 +1440,8 @@ fn render_sheet_table(
                 ui.painter().text(
                     h_act.center(),
                     Align2::CENTER_CENTER,
-                    "Play",
-                    FontId::new(10.5, theme::bold_family()),
+                    "Actions",
+                    FontId::new(10.0, theme::bold_family()),
                     theme::TEXT_MUTED,
                 );
                 let (h_name, _) = ui.allocate_exact_size(Vec2::new(w_name, 16.0), Sense::hover());
@@ -1530,17 +1530,8 @@ fn render_sheet_table(
                             {
                                 actions.play_scenario = Some(sc.name.clone());
                             }
-                            if ui
-                                .add_sized(
-                                    [20.0, 20.0],
-                                    egui::Button::new(
-                                        RichText::new("⌖").size(11.0).color(theme::TEXT_SECONDARY),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Inspect in Tracker & Potential Inspector")
+                            if theme::inspect_icon_button(ui, 20.0)
+                                .on_hover_text("Inspect in Tracker & Scenario Inspector")
                                 .clicked()
                             {
                                 actions.inspect_scenario = Some(sc.name.clone());
@@ -1570,7 +1561,7 @@ fn render_sheet_table(
                     );
                     if let Some(gp) = sc.global_potential {
                         name_tip.push_str(&format!(
-                            "\nGlobal Potential: {} · Local runs: {}",
+                            "\nClimb Score: {} · Local runs: {}",
                             format_with_commas(gp),
                             sc.local_runs
                         ));
@@ -1769,6 +1760,14 @@ fn render_sheet_table(
                 });
             });
     }
+    ui.add_space(5.0);
+    ui.label(
+        RichText::new(
+            "Tip: Click any Score cell to simulate a What-If rank · Click the crosshair icon to open Scenario Inspector.",
+        )
+        .color(theme::TEXT_MUTED)
+        .size(10.5),
+    );
 }
 
 fn render_potential_queue(
@@ -2347,6 +2346,69 @@ fn render_easy_wins_view(
     }
 }
 
+/// Format an inclusive lookback start date (`YYYY-MM-DD`) `days` before `anchor`.
+pub fn preset_start_date(anchor: chrono::NaiveDate, days: i64) -> String {
+    (anchor - chrono::Duration::days(days.max(0)))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Validate Rank History cm/360 and ISO date inputs, returning a concise inline error when invalid.
+pub fn validate_history_filters(
+    min_cm: &str,
+    max_cm: &str,
+    start_date: &str,
+    end_date: &str,
+) -> Option<String> {
+    let parse_cm = |raw: &str, label: &str| -> Result<Option<f64>, String> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        match t.parse::<f64>() {
+            Ok(v) if v.is_finite() && v > 0.0 => Ok(Some(v)),
+            _ => Err(format!("{label} cm/360 must be a positive number.")),
+        }
+    };
+    let min_v = match parse_cm(min_cm, "Min") {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    let max_v = match parse_cm(max_cm, "Max") {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    if let (Some(lo), Some(hi)) = (min_v, max_v)
+        && lo > hi
+    {
+        return Some("Min cm/360 must be ≤ Max cm/360.".to_string());
+    }
+
+    let parse_date = |raw: &str, label: &str| -> Result<Option<chrono::NaiveDate>, String> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+            .map(Some)
+            .map_err(|_| format!("{label} date must use YYYY-MM-DD."))
+    };
+    let start_d = match parse_date(start_date, "Start") {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    let end_d = match parse_date(end_date, "End") {
+        Ok(v) => v,
+        Err(e) => return Some(e),
+    };
+    if let (Some(s), Some(e)) = (start_d, end_d)
+        && s > e
+    {
+        return Some("Start date must be on or before End date.".to_string());
+    }
+    None
+}
+
 fn render_rank_history_view(
     ui: &mut egui::Ui,
     ev: &EvaluatedBenchmark,
@@ -2391,6 +2453,28 @@ fn render_rank_history_view(
             );
             ui.add_space(8.0);
             ui.label(RichText::new("Dates:").color(theme::TEXT_MUTED).size(11.0));
+            let today = chrono::Local::now().date_naive();
+            for (lbl, days_opt) in [("7d", Some(7)), ("30d", Some(30)), ("90d", Some(90)), ("All", None)]
+            {
+                if theme::compact_secondary_button(ui, lbl, true)
+                    .on_hover_text(match days_opt {
+                        Some(d) => format!("Filter runs from the last {d} days"),
+                        None => "Show all recorded dates".to_string(),
+                    })
+                    .clicked()
+                {
+                    match days_opt {
+                        Some(d) => {
+                            state.history_start_date = preset_start_date(today, d);
+                            state.history_end_date.clear();
+                        }
+                        None => {
+                            state.history_start_date.clear();
+                            state.history_end_date.clear();
+                        }
+                    }
+                }
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut state.history_start_date)
                     .desired_width(86.0)
@@ -2414,6 +2498,15 @@ fn render_rank_history_view(
                 state.history_end_date.clear();
             }
         });
+        if let Some(err) = validate_history_filters(
+            &state.history_min_cm,
+            &state.history_max_cm,
+            &state.history_start_date,
+            &state.history_end_date,
+        ) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).color(theme::PRIMARY_RED).size(10.8));
+        }
     });
 
     ui.add_space(6.0);
@@ -2595,11 +2688,20 @@ fn render_rank_history_view(
     // Recent Milestones Table (newest first)
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(theme::bold_text(
-            "Recent Benchmark PB & Rank-Up Log",
-            12.0,
-            theme::TEXT_PRIMARY,
-        ));
+        ui.horizontal(|ui| {
+            ui.label(theme::bold_text(
+                "Recent Benchmark PB & Rank-Up Log",
+                12.0,
+                theme::TEXT_PRIMARY,
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Historical rank & Energy at time of PB")
+                        .color(theme::TEXT_MUTED)
+                        .size(10.5),
+                );
+            });
+        });
         ui.add_space(4.0);
         for pt in history.points.iter().rev().take(25) {
             ui.horizontal(|ui| {
@@ -2687,6 +2789,33 @@ fn render_radar_and_breakdown(
                             theme::segmented_control(ui, radar_opts, &mut state.radar_grouping, true);
                         });
                     });
+                    if let Some(ref fname) = ev.friend_name {
+                        let player_col = readable_on_dark(hex_to_color32(
+                            &ev.overall_rank_color,
+                            theme::LOG_TEXT,
+                        ));
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (p_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(p_rect.center(), Vec2::new(8.0, 3.0)),
+                                CornerRadius::same(1),
+                                player_col,
+                            );
+                            ui.label(RichText::new("You").color(theme::TEXT_SECONDARY).size(10.5));
+                            ui.add_space(8.0);
+                            let (f_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                Rect::from_center_size(f_rect.center(), Vec2::new(8.0, 2.0)),
+                                CornerRadius::same(1),
+                                theme::YELLOW,
+                            );
+                            ui.label(RichText::new(fname).color(theme::TEXT_SECONDARY).size(10.5));
+                        });
+                    }
                     ui.add_space(6.0);
 
                     let size = (card_inner_w - 8.0).clamp(240.0, 340.0);
@@ -2822,11 +2951,35 @@ fn render_radar_and_breakdown(
                 card_frame().show(ui, |ui| {
                     ui.set_width(card_inner_w);
                     ui.set_max_width(card_inner_w);
-                    ui.label(theme::bold_text(
-                        "Subcategory Bottlenecks (Weakest First)",
-                        12.5,
-                        theme::TEXT_PRIMARY,
-                    ));
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold_text(
+                            "Subcategory Bottlenecks (Weakest First)",
+                            12.5,
+                            theme::TEXT_PRIMARY,
+                        ));
+                        if let Some(ref fname) = ev.friend_name {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new(format!("{fname} mark"))
+                                        .color(theme::TEXT_MUTED)
+                                        .size(10.5),
+                                )
+                                .on_hover_text(format!(
+                                    "Yellow vertical tick on each bar shows {fname}'s subcategory Energy"
+                                ));
+                                let (tick_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(4.0, 11.0), Sense::hover());
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(tick_rect.center().x, tick_rect.top()),
+                                        Pos2::new(tick_rect.center().x, tick_rect.bottom()),
+                                    ],
+                                    Stroke::new(2.0_f32, theme::YELLOW),
+                                );
+                            });
+                        }
+                    });
                     ui.add_space(6.0);
 
                     let mut sorted_subs: Vec<usize> = (0..ev.subcategories.len()).collect();
@@ -2913,5 +3066,33 @@ fn render_radar_and_breakdown(
         render_radar(ui, state, avail_w);
         ui.add_space(6.0);
         render_breakdown(ui, actions, avail_w);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank_history_filter_validation_catches_bad_dates_and_cm_ranges() {
+        assert_eq!(validate_history_filters("", "", "", ""), None);
+        assert_eq!(
+            validate_history_filters("30", "45.5", "2026-11-01", "2026-12-09"),
+            None
+        );
+        assert!(validate_history_filters("-5", "", "", "").is_some());
+        assert!(validate_history_filters("abc", "", "", "").is_some());
+        assert!(validate_history_filters("50", "30", "", "").is_some());
+        assert!(validate_history_filters("", "", "2026-02-30", "").is_some());
+        assert!(validate_history_filters("", "", "11/12/2026", "").is_some());
+        assert!(validate_history_filters("", "", "2026-12-10", "2026-12-01").is_some());
+    }
+
+    #[test]
+    fn rank_history_date_presets_compute_exact_iso_dates() {
+        let anchor = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+        assert_eq!(preset_start_date(anchor, 7), "2026-12-02");
+        assert_eq!(preset_start_date(anchor, 30), "2026-11-09");
+        assert_eq!(preset_start_date(anchor, 90), "2026-09-10");
     }
 }

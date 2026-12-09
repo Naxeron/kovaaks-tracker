@@ -297,23 +297,36 @@ struct LoginModalState {
     busy: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    AccountData,
+    Autoplay,
+    BenchmarksDisplay,
+}
+
 #[derive(Default)]
 struct SettingsModalState {
     open: bool,
+    active_tab: SettingsTab,
+    confirm_forget: bool,
     username: String,
     password: String,
     show_password: bool,
     stats_dir: String,
     min_entries: String,
+    min_entries_err: Option<String>,
     auto_refresh: bool,
     auto_refresh_github_only: bool,
     refresh_interval: String,
+    refresh_interval_err: Option<String>,
     always_show_total_points: bool,
     auto_fit_columns: bool,
     autoplay_mode: AutoplayMode,
     autoplay_max_dry_runs: u32,
     steam_id: String,
     mouse_dpi: String,
+    mouse_dpi_err: Option<String>,
     message: String,
     busy: bool,
 }
@@ -406,6 +419,9 @@ pub struct KovaaksApp {
     global_twin_report: Option<GlobalTwinReport>,
     global_twin_status: twin::GlobalHuntUiStatus,
     last_run_feedback: Option<(String, egui::Color32)>,
+    last_run_feedback_scenario: Option<String>,
+    last_run_feedback_at: Option<i64>,
+    help_modal_open: bool,
     selected_history_lid: Option<String>,
     selected_history_points: Vec<(String, u32)>,
     selected_top_meta_lid: Option<String>,
@@ -793,6 +809,9 @@ impl KovaaksApp {
             global_twin_report: None,
             global_twin_status: twin::GlobalHuntUiStatus::default(),
             last_run_feedback: None,
+            last_run_feedback_scenario: None,
+            last_run_feedback_at: None,
+            help_modal_open: false,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
             selected_top_meta_lid: None,
@@ -1659,20 +1678,25 @@ impl KovaaksApp {
     fn open_settings_modal(&mut self) {
         self.settings_modal = SettingsModalState {
             open: true,
+            active_tab: SettingsTab::AccountData,
+            confirm_forget: false,
             username: self.config.username.clone(),
             password: String::new(),
             show_password: false,
             stats_dir: self.config.effective_stats_dir(),
             min_entries: self.config.min_entries.to_string(),
+            min_entries_err: None,
             auto_refresh: self.config.auto_refresh,
             auto_refresh_github_only: self.config.auto_refresh_github_only,
             refresh_interval: self.config.refresh_interval.to_string(),
+            refresh_interval_err: None,
             always_show_total_points: self.config.always_show_total_points,
             auto_fit_columns: self.config.auto_fit_columns,
             autoplay_mode: self.config.autoplay_mode,
             autoplay_max_dry_runs: self.config.autoplay_max_dry_runs,
             steam_id: self.config.steam_id.clone().unwrap_or_default(),
             mouse_dpi: self.config.mouse_dpi.to_string(),
+            mouse_dpi_err: None,
             message: self.cred_message.clone(),
             busy: false,
         };
@@ -2426,6 +2450,8 @@ impl KovaaksApp {
                         self.refresh_next_rank_breakdown();
                     }
                     self.last_run_feedback = Some(analytics::format_run_feedback_banner(&event));
+                    self.last_run_feedback_scenario = Some(event.scenario_name.clone());
+                    self.last_run_feedback_at = Some(event.recorded_at);
                     if self.autoplay_active
                         && self.config.autoplay_mode == AutoplayMode::SmartRotate
                         && self.autoplay_current_scenario.as_deref()
@@ -3656,6 +3682,18 @@ impl KovaaksApp {
 
         let vis_col_count = self.visible_column_indices().len();
         let cols_label = format!("Columns ({vis_col_count}/{})", ALL_COLUMNS.len());
+        let zombie_count = self.all_rows.iter().filter(|r| r.is_zombie).count();
+        let hidden_count = self.hidden_scenarios.len();
+        let zombies_label = if zombie_count > 0 {
+            format!("Zombies ({zombie_count})")
+        } else {
+            "Zombies".to_string()
+        };
+        let hidden_label = if hidden_count > 0 {
+            format!("Hidden ({hidden_count})")
+        } else {
+            "Hidden".to_string()
+        };
         let any_filter_active = !self.filters.search.is_empty()
             || self.filters.losing
             || self.filters.played
@@ -3663,28 +3701,64 @@ impl KovaaksApp {
             || self.filters.zombies
             || self.filters.hidden;
 
-        // Filter toggle chips + discoverable Columns button & Inspector toggle
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PlayScope {
+            All,
+            Played,
+            Unplayed,
+        }
+
+        let play_scope_opts: &[(PlayScope, &str, egui::Color32)] = &[
+            (PlayScope::All, "All", theme::NEUTRAL_ACCENT),
+            (PlayScope::Played, "Played", theme::NEUTRAL_ACCENT),
+            (PlayScope::Unplayed, "Unplayed", theme::NEUTRAL_ACCENT),
+        ];
+
+        // Mutually exclusive play scope segmented control + additive status filter chips
         let mut reset_filters = false;
-        if avail_w >= 620.0 {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let mut filter_changed = false;
-                filter_changed |=
-                    theme::filter_chip(ui, "Losing", &mut self.filters.losing, theme::YELLOW);
-                filter_changed |=
-                    theme::filter_chip(ui, "Played", &mut self.filters.played, theme::AUTOPLAY_GREEN);
-                filter_changed |= theme::filter_chip(
+        let mut filter_changed = false;
+        let mut hidden_changed = false;
+        let mut play_scope = if self.filters.played && !self.filters.unplayed {
+            PlayScope::Played
+        } else if self.filters.unplayed && !self.filters.played {
+            PlayScope::Unplayed
+        } else {
+            PlayScope::All
+        };
+
+        let render_filter_controls =
+            |ui: &mut egui::Ui,
+             play_scope: &mut PlayScope,
+             filters: &mut FilterState,
+             filter_changed: &mut bool,
+             hidden_changed: &mut bool,
+             reset_filters: &mut bool| {
+                if theme::segmented_control(ui, play_scope_opts, play_scope, true) {
+                    match *play_scope {
+                        PlayScope::All => {
+                            filters.played = false;
+                            filters.unplayed = false;
+                        }
+                        PlayScope::Played => {
+                            filters.played = true;
+                            filters.unplayed = false;
+                        }
+                        PlayScope::Unplayed => {
+                            filters.played = false;
+                            filters.unplayed = true;
+                        }
+                    }
+                    *filter_changed = true;
+                }
+                ui.add_space(2.0);
+                *filter_changed |=
+                    theme::filter_chip(ui, "Losing", &mut filters.losing, theme::YELLOW);
+                *filter_changed |=
+                    theme::filter_chip(ui, &zombies_label, &mut filters.zombies, theme::ORANGE);
+                *hidden_changed |= theme::filter_chip(
                     ui,
-                    "Unplayed",
-                    &mut self.filters.unplayed,
-                    theme::PRIMARY_RED,
-                );
-                filter_changed |=
-                    theme::filter_chip(ui, "Zombies", &mut self.filters.zombies, theme::ORANGE);
-                let hidden_changed = theme::filter_chip(
-                    ui,
-                    "Hidden",
-                    &mut self.filters.hidden,
+                    &hidden_label,
+                    &mut filters.hidden,
                     theme::TEXT_SECONDARY,
                 );
                 if any_filter_active
@@ -3692,13 +3766,21 @@ impl KovaaksApp {
                         .on_hover_text("Clear search and all active filters")
                         .clicked()
                 {
-                    reset_filters = true;
+                    *reset_filters = true;
                 }
-                if hidden_changed {
-                    self.rebuild_rows();
-                } else if filter_changed {
-                    self.reapply_filter_and_sort();
-                }
+            };
+
+        if avail_w >= 700.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                render_filter_controls(
+                    ui,
+                    &mut play_scope,
+                    &mut self.filters,
+                    &mut filter_changed,
+                    &mut hidden_changed,
+                    &mut reset_filters,
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -3738,37 +3820,14 @@ impl KovaaksApp {
         } else {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let mut filter_changed = false;
-                filter_changed |=
-                    theme::filter_chip(ui, "Losing", &mut self.filters.losing, theme::YELLOW);
-                filter_changed |=
-                    theme::filter_chip(ui, "Played", &mut self.filters.played, theme::AUTOPLAY_GREEN);
-                filter_changed |= theme::filter_chip(
+                render_filter_controls(
                     ui,
-                    "Unplayed",
-                    &mut self.filters.unplayed,
-                    theme::PRIMARY_RED,
+                    &mut play_scope,
+                    &mut self.filters,
+                    &mut filter_changed,
+                    &mut hidden_changed,
+                    &mut reset_filters,
                 );
-                filter_changed |=
-                    theme::filter_chip(ui, "Zombies", &mut self.filters.zombies, theme::ORANGE);
-                let hidden_changed = theme::filter_chip(
-                    ui,
-                    "Hidden",
-                    &mut self.filters.hidden,
-                    theme::TEXT_SECONDARY,
-                );
-                if any_filter_active
-                    && theme::compact_menu_action(ui, "Reset", true)
-                        .on_hover_text("Clear search and all active filters")
-                        .clicked()
-                {
-                    reset_filters = true;
-                }
-                if hidden_changed {
-                    self.rebuild_rows();
-                } else if filter_changed {
-                    self.reapply_filter_and_sort();
-                }
                 let cols_resp = theme::toolbar_toggle_button(
                     ui,
                     theme::ButtonIcon::Columns,
@@ -3808,6 +3867,10 @@ impl KovaaksApp {
             } else {
                 self.reapply_filter_and_sort();
             }
+        } else if hidden_changed {
+            self.rebuild_rows();
+        } else if filter_changed {
+            self.reapply_filter_and_sort();
         }
 
         open_col_menu_at
@@ -3827,6 +3890,12 @@ impl KovaaksApp {
         let mut preset_clicked: Option<ClimbPreset> = None;
         let mut skip_clicked = false;
         let mut toggle_autoplay_mode = false;
+        let mut open_bench_boost = false;
+        let bench_boost_pct = if self.potential_profile.benchmark_boost > 0.01 {
+            Some((self.potential_profile.benchmark_boost * 100.0).round() as i32)
+        } else {
+            None
+        };
 
         let (lead_lbl, climb_val, climb_col, detail_str) = if metrics.active_session_runs > 0 {
             let sign = if metrics.active_session_climb >= 0 { "+" } else { "" };
@@ -3929,10 +3998,25 @@ impl KovaaksApp {
                 ui.set_min_width((avail_w - 18.0).max(120.0));
                 let render_left = |ui: &mut egui::Ui,
                                    skip_clicked: &mut bool,
-                                   toggle_mode: &mut bool| {
+                                   toggle_mode: &mut bool,
+                                   open_bench_boost: &mut bool| {
                     ui.label(RichText::new(lead_lbl).color(theme::TEXT_SECONDARY).size(11.5));
                     ui.label(theme::bold_text(&climb_val, 11.5, climb_col));
                     ui.label(RichText::new(&detail_str).color(theme::TEXT_SECONDARY).size(11.0));
+                    if let Some(pct) = bench_boost_pct {
+                        if theme::accent_pill_button(
+                            ui,
+                            &format!("Bench Boost +{pct}%"),
+                            theme::LOG_TEXT,
+                        )
+                        .on_hover_text(format!(
+                            "Benchmark Push Queue is boosting Tracker Climb Score by +{pct}%. Click to adjust in Benchmarks → Push Queue."
+                        ))
+                        .clicked()
+                        {
+                            *open_bench_boost = true;
+                        }
+                    }
                     if autoplay_active {
                         ui.label(RichText::new("·").color(theme::TEXT_SECONDARY).size(11.0));
                         let scope_prefix = if autoplay_scope == AutoplayScope::ActiveBenchmark {
@@ -3978,10 +4062,16 @@ impl KovaaksApp {
                     (Some(ClimbPreset::PbPush), "PB Push", theme::NEUTRAL_ACCENT),
                 ];
 
-                if avail_w >= 820.0 {
+                let wide_bar_threshold = if bench_boost_pct.is_some() { 930.0 } else { 820.0 };
+                if avail_w >= wide_bar_threshold {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        render_left(ui, &mut skip_clicked, &mut toggle_autoplay_mode);
+                        render_left(
+                            ui,
+                            &mut skip_clicked,
+                            &mut toggle_autoplay_mode,
+                            &mut open_bench_boost,
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let mut sel = active_preset;
@@ -4000,7 +4090,12 @@ impl KovaaksApp {
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        render_left(ui, &mut skip_clicked, &mut toggle_autoplay_mode);
+                        render_left(
+                            ui,
+                            &mut skip_clicked,
+                            &mut toggle_autoplay_mode,
+                            &mut open_bench_boost,
+                        );
                     });
                     ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
@@ -4022,6 +4117,12 @@ impl KovaaksApp {
 
         if let Some(preset) = preset_clicked {
             self.apply_climb_preset(preset);
+        }
+        if open_bench_boost {
+            self.active_tab = ActiveTab::Benchmarks;
+            self.benchmarks_ui_state.sub_tab = benchmarks::BenchmarkSubTab::Potential;
+            self.recompute_active_benchmark();
+            self.recompute_benchmark_opportunities();
         }
         if toggle_autoplay_mode {
             self.config.autoplay_mode = match self.config.autoplay_mode {
@@ -4975,8 +5076,13 @@ impl KovaaksApp {
             ui.add_space(6.0);
         }
 
-        // Single sleek bottom status bar: [Log]  status text ...  [Last Run Pill]
+        // Single sleek bottom status bar: [Log] [Help]  status text ...  [Clickable Last Run Chip]
         let avail_w = ui.available_width();
+        let mut jump_last_run: Option<String> = None;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         ui.allocate_ui_with_layout(
             Vec2::new(avail_w, 26.0),
             Layout::left_to_right(Align::Center),
@@ -4999,22 +5105,41 @@ impl KovaaksApp {
                     self.log_open = !self.log_open;
                 }
                 ui.add_space(4.0);
+                if theme::toolbar_toggle_button(
+                    ui,
+                    theme::ButtonIcon::Help,
+                    "Help",
+                    self.help_modal_open,
+                    theme::SEGMENT_ACTIVE_BORDER,
+                )
+                .on_hover_text("Keyboard shortcuts & metric glossary (?)")
+                .clicked()
+                {
+                    self.help_modal_open = !self.help_modal_open;
+                }
+                ui.add_space(6.0);
 
                 if let Some((ref fb_msg, fb_color)) = self.last_run_feedback {
+                    let age_str = self
+                        .last_run_feedback_at
+                        .map(|ts| format_relative_age(ts, now_unix));
+                    let target_sc = self.last_run_feedback_scenario.clone();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(egui::Color32::from_rgba_unmultiplied(
-                                fb_color.r(),
-                                fb_color.g(),
-                                fb_color.b(),
-                                24,
-                            ))
-                            .stroke(Stroke::new(1.0_f32, fb_color.gamma_multiply(0.55)))
-                            .corner_radius(CornerRadius::same(4))
-                            .inner_margin(Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.label(theme::bold_text(fb_msg, 11.5, fb_color));
-                            });
+                        let mut chip_resp = theme::status_chip_button(
+                            ui,
+                            fb_color,
+                            fb_msg,
+                            age_str.as_deref(),
+                            target_sc.is_some(),
+                        );
+                        if let Some(ref target) = target_sc {
+                            chip_resp = chip_resp.on_hover_text(format!(
+                                "Last synced run: {target}. Click to jump to it in Tracker."
+                            ));
+                            if chip_resp.clicked() {
+                                jump_last_run = Some(target.clone());
+                            }
+                        }
                         ui.add_space(6.0);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
@@ -5039,6 +5164,9 @@ impl KovaaksApp {
                 }
             },
         );
+        if let Some(target) = jump_last_run {
+            self.jump_to_scenario_in_table(target, false);
+        }
     }
 
     fn render_login_modal(&mut self, ctx: &egui::Context) {
@@ -5103,11 +5231,21 @@ impl KovaaksApp {
 
                     ui.label(RichText::new("Password").color(theme::TEXT_SECONDARY).size(12.0));
                     ui.add_space(3.0);
+                    let same_login_user =
+                        self.login_modal.username.trim() == self.config.username.trim();
+                    let has_saved_login_pw = !self.password.is_empty()
+                        || self.cred_storage == CredentialStorage::Saved;
+                    let login_pw_hint = if has_saved_login_pw && same_login_user {
+                        "Saved on device (re-enter to replace)"
+                    } else {
+                        "Enter password"
+                    };
                     let pass_resp = ui
                         .horizontal(|ui| {
                             let r = ui.add(
                                 egui::TextEdit::singleline(&mut self.login_modal.password)
                                     .password(!self.login_modal.show_password)
+                                    .hint_text(login_pw_hint)
                                     .desired_width(pass_input_w)
                                     .margin(Margin::symmetric(8, 6)),
                             );
@@ -5143,9 +5281,20 @@ impl KovaaksApp {
 
                     if !self.login_modal.message.is_empty() {
                         ui.add_space(8.0);
+                        let login_msg_col = if self.login_modal.message.contains("saved securely") {
+                            theme::AUTOPLAY_GREEN
+                        } else if self.login_modal.message.starts_with("Enter ")
+                            || self.login_modal.message.starts_with("Wait ")
+                        {
+                            theme::PRIMARY_RED
+                        } else if self.cred_warning {
+                            theme::ORANGE
+                        } else {
+                            theme::TEXT_SECONDARY
+                        };
                         ui.label(
                             RichText::new(&self.login_modal.message)
-                                .color(theme::TEXT_SECONDARY)
+                                .color(login_msg_col)
                                 .size(11.0),
                         );
                     }
@@ -5223,16 +5372,18 @@ impl KovaaksApp {
             !self.settings_modal.busy && ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
         let same_user = self.settings_modal.username.trim() == self.config.username.trim();
-        let has_saved_pw = !self.password.is_empty();
+        let has_saved_pw =
+            !self.password.is_empty() || self.cred_storage == CredentialStorage::Saved;
+        if !same_user {
+            self.settings_modal.confirm_forget = false;
+        }
 
-        const MODAL_INNER_W: f32 = 510.0;
+        const MODAL_INNER_W: f32 = 520.0;
         let modal_frame = Frame::window(&ctx.style())
             .fill(theme::SURFACE_COLOR)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::symmetric(20, 16));
-
-        let max_scroll_h = (ctx.screen_rect().height() - 108.0).clamp(260.0, 640.0);
 
         egui::Window::new("Settings")
             .id(egui::Id::new("settings_modal_window"))
@@ -5251,29 +5402,51 @@ impl KovaaksApp {
                     ui.label(theme::bold_text("Settings", 17.0, theme::TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::modal_close_button(ui, !self.settings_modal.busy)
-                            .on_hover_text("Close")
+                            .on_hover_text("Close (Esc)")
                             .clicked()
                         {
                             cancel_now = true;
                         }
                     });
                 });
-                ui.add_space(2.0);
-                ui.separator();
                 ui.add_space(8.0);
 
-                egui::ScrollArea::vertical()
-                    .id_salt("settings_modal_scroll")
-                    .max_height(max_scroll_h)
-                    .show(ui, |ui| {
-                        let content_w = ui.available_width();
-                        let full_input_w = (content_w - 16.0).max(160.0);
-                        let toggle_w = 56.0;
-                        let spacing = ui.spacing().item_spacing.x;
-                        let pass_input_w = (content_w - toggle_w - spacing - 16.0).max(120.0);
+                // Clean 3-tab navigation eliminates hidden-below-the-fold sections.
+                let prev_tab = self.settings_modal.active_tab;
+                let tab_opts: &[(SettingsTab, &str, egui::Color32)] = &[
+                    (SettingsTab::AccountData, "Account & Data", theme::NEUTRAL_ACCENT),
+                    (SettingsTab::Autoplay, "Autoplay", theme::NEUTRAL_ACCENT),
+                    (
+                        SettingsTab::BenchmarksDisplay,
+                        "Benchmarks & Display",
+                        theme::NEUTRAL_ACCENT,
+                    ),
+                ];
+                theme::segmented_control(
+                    ui,
+                    tab_opts,
+                    &mut self.settings_modal.active_tab,
+                    !self.settings_modal.busy,
+                );
+                if self.settings_modal.active_tab != prev_tab {
+                    self.settings_modal.confirm_forget = false;
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(10.0);
 
-                        ui.add_enabled_ui(!self.settings_modal.busy, |ui| {
-                            // Account section
+                let content_w = ui.available_width();
+                let full_input_w = (content_w - 16.0).max(160.0);
+                let toggle_w = 56.0;
+                let spacing = ui.spacing().item_spacing.x;
+                let pass_input_w = (content_w - toggle_w - spacing - 16.0).max(120.0);
+                let col_gap = 12.0;
+                let half_col_w = ((content_w - col_gap) * 0.5).max(120.0);
+                let half_input_w = (half_col_w - 16.0).max(80.0);
+
+                ui.add_enabled_ui(!self.settings_modal.busy, |ui| {
+                    match self.settings_modal.active_tab {
+                        SettingsTab::AccountData => {
                             ui.label(theme::bold_text("ACCOUNT", 11.0, theme::TEXT_SECONDARY));
                             ui.add_space(4.0);
 
@@ -5335,31 +5508,48 @@ impl KovaaksApp {
                             });
                             ui.add_space(6.0);
 
-                            let msg_color = if self
-                                .settings_modal
-                                .message
-                                .contains("saved securely")
-                            {
+                            let cred_status_col = if self.cred_message.contains("saved securely") {
                                 theme::AUTOPLAY_GREEN
                             } else if self.cred_warning {
                                 theme::ORANGE
                             } else {
                                 theme::TEXT_SECONDARY
                             };
-
-                            if self.settings_modal.message.len() <= 48 {
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(content_w, 28.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        if !self.settings_modal.message.is_empty() {
-                                            ui.label(
-                                                RichText::new(&self.settings_modal.message)
-                                                    .color(msg_color)
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(content_w, 28.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    if !self.cred_message.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&self.cred_message)
+                                                    .color(cred_status_col)
                                                     .size(11.0),
-                                            );
-                                        }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if self.settings_modal.confirm_forget {
+                                            if theme::compact_action_button(
+                                                ui,
+                                                "Confirm Forget",
+                                                theme::PRIMARY_RED,
+                                                same_user && !self.settings_modal.busy,
+                                            )
+                                            .on_hover_text("Immediately erase saved OS keyring password")
+                                            .clicked()
+                                            {
+                                                self.settings_modal.confirm_forget = false;
+                                                forget_now = true;
+                                            }
+                                            if theme::compact_secondary_button(ui, "Keep", true)
+                                                .clicked()
+                                            {
+                                                self.settings_modal.confirm_forget = false;
+                                            }
+                                        } else {
                                             let forget_btn = theme::secondary_button(
                                                 ui,
                                                 "Forget saved password",
@@ -5371,38 +5561,17 @@ impl KovaaksApp {
                                                 );
                                             }
                                             if forget_btn.clicked() {
-                                                forget_now = true;
+                                                self.settings_modal.confirm_forget = true;
                                             }
-                                        });
-                                    },
-                                );
-                            } else {
-                                ui.label(
-                                    RichText::new(&self.settings_modal.message)
-                                        .color(msg_color)
-                                        .size(11.0),
-                                );
-                                ui.add_space(4.0);
-                                let forget_btn = theme::secondary_button(
-                                    ui,
-                                    "Forget saved password",
-                                    same_user && !self.settings_modal.busy,
-                                );
-                                if !same_user {
-                                    forget_btn.clone().on_disabled_hover_text(
-                                        "Save account changes before forgetting the password",
-                                    );
-                                }
-                                if forget_btn.clicked() {
-                                    forget_now = true;
-                                }
-                            }
+                                        }
+                                    });
+                                },
+                            );
 
-                            ui.add_space(8.0);
+                            ui.add_space(10.0);
                             ui.separator();
                             ui.add_space(8.0);
 
-                            // Data & Refresh section
                             ui.label(theme::bold_text(
                                 "DATA & REFRESH",
                                 11.0,
@@ -5450,10 +5619,7 @@ impl KovaaksApp {
                             );
                             ui.add_space(8.0);
 
-                            let col_gap = 12.0;
-                            let half_col_w = ((content_w - col_gap) * 0.5).max(120.0);
-                            let half_input_w = (half_col_w - 16.0).max(80.0);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = col_gap;
                                 ui.vertical(|ui| {
                                     ui.set_width(half_col_w);
@@ -5463,13 +5629,26 @@ impl KovaaksApp {
                                             .size(12.0),
                                     );
                                     ui.add_space(2.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.settings_modal.min_entries,
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.settings_modal.min_entries,
+                                            )
+                                            .desired_width(half_input_w)
+                                            .margin(Margin::symmetric(8, 6)),
                                         )
-                                        .desired_width(half_input_w)
-                                        .margin(Margin::symmetric(8, 6)),
-                                    );
+                                        .changed()
+                                    {
+                                        self.settings_modal.min_entries_err = None;
+                                    }
+                                    if let Some(ref err) = self.settings_modal.min_entries_err {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .color(theme::PRIMARY_RED)
+                                                .size(10.5),
+                                        );
+                                    }
                                 });
                                 ui.vertical(|ui| {
                                     ui.set_width(half_col_w);
@@ -5479,13 +5658,27 @@ impl KovaaksApp {
                                             .size(12.0),
                                     );
                                     ui.add_space(2.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.settings_modal.refresh_interval,
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.settings_modal.refresh_interval,
+                                            )
+                                            .desired_width(half_input_w)
+                                            .margin(Margin::symmetric(8, 6)),
                                         )
-                                        .desired_width(half_input_w)
-                                        .margin(Margin::symmetric(8, 6)),
-                                    );
+                                        .changed()
+                                    {
+                                        self.settings_modal.refresh_interval_err = None;
+                                    }
+                                    if let Some(ref err) = self.settings_modal.refresh_interval_err
+                                    {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .color(theme::PRIMARY_RED)
+                                                .size(10.5),
+                                        );
+                                    }
                                 });
                             });
                             ui.add_space(8.0);
@@ -5505,14 +5698,10 @@ impl KovaaksApp {
                                     self.settings_modal.auto_refresh,
                                 );
                             });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Autoplay section (previously hidden behind header right-click)
+                        }
+                        SettingsTab::Autoplay => {
                             ui.label(theme::bold_text("AUTOPLAY", 11.0, theme::TEXT_SECONDARY));
-                            ui.add_space(5.0);
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Rotation Mode:")
@@ -5524,9 +5713,13 @@ impl KovaaksApp {
                                         (
                                             AutoplayMode::SmartRotate,
                                             "Smart Rotate",
-                                            theme::AUTOPLAY_GREEN,
+                                            theme::NEUTRAL_ACCENT,
                                         ),
-                                        (AutoplayMode::EveryRun, "Every Run", theme::ORANGE),
+                                        (
+                                            AutoplayMode::EveryRun,
+                                            "Every Run",
+                                            theme::NEUTRAL_ACCENT,
+                                        ),
                                     ];
                                     theme::segmented_control(
                                         ui,
@@ -5536,7 +5729,7 @@ impl KovaaksApp {
                                     );
                                 });
                             });
-                            ui.add_space(5.0);
+                            ui.add_space(6.0);
                             let smart_enabled =
                                 self.settings_modal.autoplay_mode == AutoplayMode::SmartRotate;
                             ui.horizontal(|ui| {
@@ -5551,9 +5744,9 @@ impl KovaaksApp {
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let dry_opts: &[(u32, &str, egui::Color32)] = &[
-                                        (2, "2 runs", theme::LOG_TEXT),
-                                        (3, "3 runs", theme::AUTOPLAY_GREEN),
-                                        (5, "5 runs", theme::YELLOW),
+                                        (2, "2 runs", theme::NEUTRAL_ACCENT),
+                                        (3, "3 runs", theme::NEUTRAL_ACCENT),
+                                        (5, "5 runs", theme::NEUTRAL_ACCENT),
                                     ];
                                     theme::segmented_control(
                                         ui,
@@ -5563,15 +5756,33 @@ impl KovaaksApp {
                                     );
                                 });
                             });
-
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(8.0);
-
-                            // Display section
-                            ui.label(theme::bold_text("BENCHMARKS & SENSITIVITY", 11.0, theme::TEXT_SECONDARY));
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(if smart_enabled {
+                                    "Smart Rotate stays on a scenario after a PB if strong Climb Score remains, and rotates to the next scenario after consecutive dry runs."
+                                } else {
+                                    "Every Run immediately launches the next scenario in your active queue after every completed local score CSV."
+                                })
+                                .color(theme::TEXT_MUTED)
+                                .size(11.2),
+                            );
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Tip: Switch between Tracker Queue and Active Benchmark anytime from the chevron menu next to Autoplay in the top bar.",
+                                )
+                                .color(theme::TEXT_MUTED)
+                                .size(11.0),
+                            );
+                        }
+                        SettingsTab::BenchmarksDisplay => {
+                            ui.label(theme::bold_text(
+                                "BENCHMARKS & SENSITIVITY",
+                                11.0,
+                                theme::TEXT_SECONDARY,
+                            ));
+                            ui.add_space(6.0);
+                            ui.horizontal_top(|ui| {
                                 ui.spacing_mut().item_spacing.x = col_gap;
                                 ui.vertical(|ui| {
                                     ui.set_width(half_col_w);
@@ -5582,12 +5793,10 @@ impl KovaaksApp {
                                     );
                                     ui.add_space(2.0);
                                     ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.settings_modal.steam_id,
-                                        )
-                                        .desired_width(half_input_w)
-                                        .hint_text("7656119...")
-                                        .margin(Margin::symmetric(8, 6)),
+                                        egui::TextEdit::singleline(&mut self.settings_modal.steam_id)
+                                            .desired_width(half_input_w)
+                                            .hint_text("7656119...")
+                                            .margin(Margin::symmetric(8, 6)),
                                     );
                                 });
                                 ui.vertical(|ui| {
@@ -5598,38 +5807,50 @@ impl KovaaksApp {
                                             .size(12.0),
                                     );
                                     ui.add_space(2.0);
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.settings_modal.mouse_dpi,
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.settings_modal.mouse_dpi,
+                                            )
+                                            .desired_width(half_input_w)
+                                            .hint_text("800")
+                                            .margin(Margin::symmetric(8, 6)),
                                         )
-                                        .desired_width(half_input_w)
-                                        .hint_text("800")
-                                        .margin(Margin::symmetric(8, 6)),
-                                    );
+                                        .changed()
+                                    {
+                                        self.settings_modal.mouse_dpi_err = None;
+                                    }
+                                    if let Some(ref err) = self.settings_modal.mouse_dpi_err {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .color(theme::PRIMARY_RED)
+                                                .size(10.5),
+                                        );
+                                    }
                                 });
                             });
 
-                            ui.add_space(8.0);
+                            ui.add_space(12.0);
                             ui.separator();
                             ui.add_space(8.0);
 
-                            // Display section
                             ui.label(theme::bold_text("DISPLAY", 11.0, theme::TEXT_SECONDARY));
-                            ui.add_space(4.0);
-
+                            ui.add_space(6.0);
                             theme::styled_checkbox(
                                 ui,
                                 &mut self.settings_modal.always_show_total_points,
                                 "Always display total points",
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(5.0);
                             theme::styled_checkbox(
                                 ui,
                                 &mut self.settings_modal.auto_fit_columns,
                                 "Auto fit columns to window (disables resizing)",
                             );
-                        });
-                    });
+                        }
+                    }
+                });
 
                 if !self.settings_modal.busy
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -5638,10 +5859,38 @@ impl KovaaksApp {
                     save_now = true;
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    let is_err_msg = self.settings_modal.min_entries_err.is_some()
+                        || self.settings_modal.refresh_interval_err.is_some()
+                        || self.settings_modal.mouse_dpi_err.is_some()
+                        || self.settings_modal.message.starts_with("Enter ")
+                        || self.settings_modal.message.starts_with("Wait ")
+                        || self.settings_modal.message.starts_with("Save or ");
+                    let footer_msg = if is_err_msg
+                        || self.settings_modal.message.starts_with("Saving")
+                        || self.settings_modal.message.starts_with("Removing")
+                    {
+                        self.settings_modal.message.as_str()
+                    } else {
+                        ""
+                    };
+                    if !footer_msg.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(footer_msg)
+                                    .color(if is_err_msg {
+                                        theme::PRIMARY_RED
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    })
+                                    .size(11.0),
+                            )
+                            .truncate(),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::action_button(
                             ui,
@@ -5664,6 +5913,7 @@ impl KovaaksApp {
 
         if cancel_now {
             self.settings_modal.open = false;
+            self.settings_modal.confirm_forget = false;
             self.settings_modal.password.clear();
             return;
         }
@@ -5693,51 +5943,11 @@ impl KovaaksApp {
         }
 
         if save_now && !self.settings_modal.busy {
-            let username = self.settings_modal.username.trim().to_string();
-            let password = self.settings_modal.password.clone();
-            let changed_account = username != self.config.username.trim();
-            if !password.is_empty() && username.is_empty() {
-                self.settings_modal.message =
-                    "Enter a username for this password.".to_string();
-                return;
-            }
-            if (changed_account || !password.is_empty()) && self.fetch_in_progress {
-                self.settings_modal.message =
-                    "Wait for the current fetch to finish before changing credentials.".to_string();
-                return;
-            }
-            if changed_account && self.legacy_migration_pending {
-                self.settings_modal.message =
-                    "Save or forget the current password before changing accounts.".to_string();
-                return;
-            }
-
-            let Ok(min_entries) = self.settings_modal.min_entries.trim().parse::<u32>() else {
-                self.settings_modal.message =
-                    "Min Entries must be a non-negative integer.".to_string();
-                return;
-            };
-            let Some(refresh_interval) = self
-                .settings_modal
-                .refresh_interval
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|&v| v >= 1)
+            let Some((username, password, changed_account, min_entries, refresh_interval, mouse_dpi)) =
+                self.validate_settings_inputs()
             else {
-                self.settings_modal.message =
-                    "Refresh Interval must be an integer >= 1 hour.".to_string();
                 return;
             };
-
-            let mouse_dpi = self
-                .settings_modal
-                .mouse_dpi
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|&d| (100..=32_000).contains(&d))
-                .unwrap_or(self.config.mouse_dpi);
             let clean_steam_id = {
                 let s = self.settings_modal.steam_id.trim();
                 (!s.is_empty()).then(|| s.to_string())
@@ -5792,6 +6002,256 @@ impl KovaaksApp {
                 false,
                 self.notifier.clone(),
             );
+        }
+    }
+
+    fn validate_settings_inputs(&mut self) -> Option<(String, String, bool, u32, u32, u32)> {
+        self.settings_modal.min_entries_err = None;
+        self.settings_modal.refresh_interval_err = None;
+        self.settings_modal.mouse_dpi_err = None;
+
+        let username = self.settings_modal.username.trim().to_string();
+        let password = self.settings_modal.password.clone();
+        let changed_account = username != self.config.username.trim();
+        if !password.is_empty() && username.is_empty() {
+            self.settings_modal.active_tab = SettingsTab::AccountData;
+            self.settings_modal.message = "Enter a username for this password.".to_string();
+            return None;
+        }
+        if (changed_account || !password.is_empty()) && self.fetch_in_progress {
+            self.settings_modal.active_tab = SettingsTab::AccountData;
+            self.settings_modal.message =
+                "Wait for the current fetch to finish before changing credentials.".to_string();
+            return None;
+        }
+        if changed_account && self.legacy_migration_pending {
+            self.settings_modal.active_tab = SettingsTab::AccountData;
+            self.settings_modal.message =
+                "Save or forget the current password before changing accounts.".to_string();
+            return None;
+        }
+
+        let Ok(min_entries) = self.settings_modal.min_entries.trim().parse::<u32>() else {
+            self.settings_modal.active_tab = SettingsTab::AccountData;
+            self.settings_modal.min_entries_err = Some("Must be a non-negative integer.".to_string());
+            self.settings_modal.message =
+                "Min Entries must be a non-negative integer.".to_string();
+            return None;
+        };
+        let Some(refresh_interval) = self
+            .settings_modal
+            .refresh_interval
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&v| v >= 1)
+        else {
+            self.settings_modal.active_tab = SettingsTab::AccountData;
+            self.settings_modal.refresh_interval_err = Some("Must be an integer >= 1.".to_string());
+            self.settings_modal.message =
+                "Refresh Interval must be an integer >= 1 hour.".to_string();
+            return None;
+        };
+        let Some(mouse_dpi) = self
+            .settings_modal
+            .mouse_dpi
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&d| (100..=32_000).contains(&d))
+        else {
+            self.settings_modal.active_tab = SettingsTab::BenchmarksDisplay;
+            self.settings_modal.mouse_dpi_err =
+                Some("Enter a number from 100 to 32,000.".to_string());
+            self.settings_modal.message =
+                "Mouse DPI must be between 100 and 32,000.".to_string();
+            return None;
+        };
+        Some((
+            username,
+            password,
+            changed_account,
+            min_entries,
+            refresh_interval,
+            mouse_dpi,
+        ))
+    }
+
+    fn render_help_modal(&mut self, ctx: &egui::Context) {
+        if !self.help_modal_open {
+            return;
+        }
+        theme::modal_backdrop(ctx, "help_modal_backdrop");
+
+        let mut close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let screen = ctx.screen_rect();
+        let modal_w = 680.0_f32.min((screen.width() - 32.0).max(320.0));
+        let inner_w = modal_w - 36.0;
+        let two_col = inner_w >= 540.0;
+
+        egui::Window::new("Shortcuts & Glossary")
+            .id(egui::Id::new("help_modal_window"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .max_width(modal_w)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE_COLOR)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(inner_w);
+                ui.horizontal(|ui| {
+                    ui.label(theme::bold_text(
+                        "Shortcuts & Metric Glossary",
+                        15.0,
+                        theme::TEXT_PRIMARY,
+                    ));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::modal_close_button(ui, true)
+                            .on_hover_text("Close (Esc)")
+                            .clicked()
+                        {
+                            close_now = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Quick reference for navigation, keyboard shortcuts, and scoring terms.")
+                        .color(theme::TEXT_SECONDARY)
+                        .size(11.5),
+                );
+                ui.add_space(10.0);
+
+                let render_shortcuts = |ui: &mut egui::Ui| {
+                    ui.label(theme::bold_text("KEYBOARD SHORTCUTS", 10.5, theme::TEXT_MUTED));
+                    ui.add_space(6.0);
+                    let rows = [
+                        ("1 – 4", "Switch tabs (Tracker–Benchmarks)"),
+                        ("/ or Ctrl+F", "Focus Tracker search"),
+                        ("I", "Toggle Scenario Inspector"),
+                        ("↑ / ↓", "Move scenario selection"),
+                        ("Enter", "Launch selected scenario"),
+                        ("F5", "Refresh (Shift+Click: full sweep)"),
+                        ("Ctrl+,", "Open Settings"),
+                        ("?", "Toggle Help reference"),
+                        ("Esc", "Close dialog or clear search"),
+                    ];
+                    egui::Grid::new("help_shortcuts_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 5.0])
+                        .show(ui, |ui| {
+                            for (key, desc) in rows {
+                                Frame::new()
+                                    .fill(theme::INPUT_BG)
+                                    .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin::symmetric(5, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(key)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                    });
+                                ui.label(
+                                    RichText::new(desc)
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                };
+
+                let render_glossary = |ui: &mut egui::Ui| {
+                    ui.label(theme::bold_text("METRIC GLOSSARY", 10.5, theme::TEXT_MUTED));
+                    ui.add_space(6.0);
+                    let terms = [
+                        (
+                            "Climb Score",
+                            "Expected global leaderboard points per minute based on your skill curve, entry count, and scenario length.",
+                        ),
+                        (
+                            "Point Ceiling",
+                            "Maximum remaining global points if you ranked #1 on every listed scenario (separate from Climb Score).",
+                        ),
+                        (
+                            "Pop Trend",
+                            "Leaderboard entry-count growth multiplier favoring active scenarios over stagnant ones.",
+                        ),
+                        (
+                            "Push / Pack Gain",
+                            "Estimated Benchmark Energy gain per scenario (Push) or across the active pack (Pack Gain).",
+                        ),
+                        (
+                            "Zombies",
+                            "Scenarios removed from Steam Workshop that fail to load in-game; automatically skipped by Autoplay.",
+                        ),
+                        (
+                            "What-If Score",
+                            "Click any Score cell in Benchmarks → Sheet to simulate how a new PB changes your rank and Energy.",
+                        ),
+                    ];
+                    for (term, def) in terms {
+                        ui.label(theme::bold_text(term, 11.5, theme::TEXT_PRIMARY));
+                        ui.label(
+                            RichText::new(def)
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                    }
+                };
+
+                if two_col {
+                    let gap = 18.0;
+                    let left_w = (inner_w - gap) * 0.48;
+                    let right_w = inner_w - gap - left_w;
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.vertical(|ui| {
+                            ui.set_width(left_w);
+                            render_shortcuts(ui);
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            render_glossary(ui);
+                        });
+                    });
+                } else {
+                    render_shortcuts(ui);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    render_glossary(ui);
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Press Esc or ? to close")
+                            .color(theme::TEXT_MUTED)
+                            .size(11.0),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::secondary_button(ui, "Close", true).clicked() {
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if close_now {
+            self.help_modal_open = false;
         }
     }
 
@@ -7056,6 +7516,20 @@ pub fn format_short_date(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Format elapsed seconds between a recorded timestamp and `now_unix` as a compact age suffix.
+pub fn format_relative_age(ts_unix: i64, now_unix: i64) -> String {
+    let diff = (now_unix - ts_unix).max(0);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
 fn format_table_cell_display(col_idx: usize, rec: &TableRow) -> (String, egui::Color32, bool) {
     let raw = rec.cells[col_idx].as_str();
     let format_int = |s: &str| -> String {
@@ -7207,6 +7681,23 @@ impl KovaaksApp {
         if self.login_modal.open || self.settings_modal.open {
             return;
         }
+        if self.help_modal_open {
+            let toggle_close = ctx.input(|i| {
+                i.key_pressed(egui::Key::Escape)
+                    || i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Text(t) if t == "?"))
+                    || (i.modifiers.shift
+                        && !i.modifiers.ctrl
+                        && !i.modifiers.command
+                        && !i.modifiers.alt
+                        && i.key_pressed(egui::Key::Slash))
+            });
+            if toggle_close {
+                self.help_modal_open = false;
+            }
+            return;
+        }
 
         let search_id = egui::Id::new("tracker_search_input");
         let search_focused = ctx.memory(|m| m.has_focus(search_id));
@@ -7250,6 +7741,21 @@ impl KovaaksApp {
         }
 
         if wants_kbd || self.column_menu_pos.is_some() {
+            return;
+        }
+
+        let open_help = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Text(t) if t == "?"))
+                || (i.modifiers.shift
+                    && !i.modifiers.ctrl
+                    && !i.modifiers.command
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::Slash))
+        });
+        if open_help {
+            self.help_modal_open = true;
             return;
         }
 
@@ -7775,6 +8281,7 @@ impl KovaaksApp {
         self.render_column_menu(ctx, col_menu_just_opened);
         self.render_login_modal(ctx);
         self.render_settings_modal(ctx);
+        self.render_help_modal(ctx);
 
         if let Some(delay) = self.next_timer_repaint_delay() {
             ctx.request_repaint_after(delay);
@@ -7812,6 +8319,10 @@ impl KovaaksApp {
 
     pub fn is_login_modal_open(&self) -> bool {
         self.login_modal.open
+    }
+
+    pub fn is_help_modal_open(&self) -> bool {
+        self.help_modal_open
     }
 
     pub fn is_log_open(&self) -> bool {
@@ -7974,6 +8485,9 @@ mod tests {
             global_twin_report: None,
             global_twin_status: twin::GlobalHuntUiStatus::default(),
             last_run_feedback: None,
+            last_run_feedback_scenario: None,
+            last_run_feedback_at: None,
+            help_modal_open: false,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
             selected_top_meta_lid: None,
@@ -8528,5 +9042,67 @@ mod tests {
         assert_eq!(display_column_label("Potential"), "Climb Score");
         assert_eq!(display_column_label("Trend Mult"), "Pop Trend");
         assert_eq!(display_column_label("My Rank"), "My Rank");
+
+        assert_eq!(format_relative_age(1_000, 1_020), "just now");
+        assert_eq!(format_relative_age(1_000, 1_180), "3m ago");
+        assert_eq!(format_relative_age(1_000, 8_200), "2h ago");
+        assert_eq!(format_relative_age(1_000, 1_000 + 200_000), "2d ago");
+    }
+
+    #[test]
+    fn settings_modal_validates_mouse_dpi_and_guards_forget_password() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.password = "secret-pass".to_string();
+        app.open_settings_modal();
+        assert!(app.settings_modal.open);
+        assert_eq!(app.settings_modal.active_tab, SettingsTab::AccountData);
+        assert!(!app.settings_modal.confirm_forget);
+
+        // Invalid Mouse DPI while on AccountData tab rejects Save & switches to BenchmarksDisplay.
+        app.settings_modal.mouse_dpi = "999999".to_string();
+        assert!(app.validate_settings_inputs().is_none());
+        assert_eq!(app.settings_modal.active_tab, SettingsTab::BenchmarksDisplay);
+        assert!(app.settings_modal.mouse_dpi_err.is_some());
+
+        // Invalid Min Entries while on BenchmarksDisplay switches back to AccountData.
+        app.settings_modal.mouse_dpi = "1600".to_string();
+        app.settings_modal.min_entries = "-10".to_string();
+        assert!(app.validate_settings_inputs().is_none());
+        assert_eq!(app.settings_modal.active_tab, SettingsTab::AccountData);
+        assert!(app.settings_modal.min_entries_err.is_some());
+
+        // Valid inputs succeed cleanly.
+        app.settings_modal.min_entries = "100".to_string();
+        let parsed = app.validate_settings_inputs().expect("valid inputs should pass");
+        assert_eq!(parsed.3, 100);
+        assert_eq!(parsed.5, 1600);
+        assert!(app.settings_modal.mouse_dpi_err.is_none());
+        assert!(app.settings_modal.min_entries_err.is_none());
+
+        // Rendering all 3 tabs + 2-step confirm forget state headlessly never panics.
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx);
+        for (tab, confirm) in [
+            (SettingsTab::AccountData, false),
+            (SettingsTab::AccountData, true),
+            (SettingsTab::Autoplay, false),
+            (SettingsTab::BenchmarksDisplay, false),
+        ] {
+            app.settings_modal.active_tab = tab;
+            app.settings_modal.confirm_forget = confirm;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                app.render_settings_modal(ctx);
+            });
+        }
+
+        app.telemetry.shutdown_and_wait();
     }
 }

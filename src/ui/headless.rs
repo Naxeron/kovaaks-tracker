@@ -440,6 +440,11 @@ impl KovaaksApp {
             (!potential_rules.is_empty()).then_some(&potential_rules),
         );
 
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
         Self {
             db,
             data_dir: scratch_dir.to_path_buf(),
@@ -516,6 +521,9 @@ impl KovaaksApp {
                 "1w4ts reload: #312 (+418 pts)".to_string(),
                 theme::AUTOPLAY_GREEN,
             )),
+            last_run_feedback_scenario: Some("1w4ts reload".to_string()),
+            last_run_feedback_at: Some(now_unix - 120),
+            help_modal_open: false,
             selected_history_lid: None,
             selected_history_points: Vec::new(),
             selected_top_meta_lid: None,
