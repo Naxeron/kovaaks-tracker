@@ -3329,6 +3329,7 @@ impl RunSyncCoordinator {
 }
 
 /// Start a native OS file watcher (`notify`: inotify / ReadDirectoryChangesW) with 250ms polling fallback.
+/// Returns a one-shot receiver signaled once the watcher is armed and initial startup-catchup setup finishes.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_stats_watcher(
     db: CacheDb,
@@ -3338,11 +3339,34 @@ pub fn spawn_stats_watcher(
     launch_tracker: SharedLaunchTracker,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
-) {
+) -> std::sync::mpsc::Receiver<()> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
     std::thread::Builder::new()
         .name("kovaaks-stats-watcher".to_string())
         .spawn(move || {
             let sync_coord = Arc::new(RunSyncCoordinator::default());
+
+            // Arm the native OS watcher BEFORE snapshotting the directory and running
+            // SQLite startup catchup so CSVs written during initialization are queued
+            // instead of falling into a TOCTOU gap.
+            let native_watcher = if stats_dir.exists() {
+                let (ev_tx, ev_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
+                if let Ok(mut watcher) = RecommendedWatcher::new(
+                    move |res| {
+                        let _ = ev_tx.send(res);
+                    },
+                    notify::Config::default(),
+                ) && watcher.watch(&stats_dir, RecursiveMode::NonRecursive).is_ok()
+                {
+                    Some((watcher, ev_rx))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let mut last_mtime = std::fs::metadata(&stats_dir).and_then(|m| m.modified()).ok();
             let mut known_observed = list_stats_files(&stats_dir).unwrap_or_default();
 
             // Check if any newly valid or actively-written files exist on disk that weren't parsed yet.
@@ -3368,56 +3392,49 @@ pub fn spawn_stats_watcher(
                 );
             }
 
-            if stats_dir.exists() {
-                let (ev_tx, ev_rx) = std::sync::mpsc::channel::<notify::Result<Event>>();
-                if let Ok(mut watcher) = RecommendedWatcher::new(
-                    move |res| {
-                        let _ = ev_tx.send(res);
-                    },
-                    notify::Config::default(),
-                ) && watcher.watch(&stats_dir, RecursiveMode::NonRecursive).is_ok()
-                {
-                    log::info!(
-                        "Stats watcher: using native OS watcher on '{}'",
-                        stats_dir.display()
-                    );
-                    while !stop.load(Ordering::Relaxed) {
-                        match ev_rx.recv_timeout(Duration::from_millis(250)) {
-                            Ok(Ok(event)) => {
-                                let mut newly_seen = Vec::new();
-                                for path in event.paths {
-                                    let Some(fname) = path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .filter(|s| s.ends_with(" Stats.csv"))
-                                    else {
-                                        continue;
-                                    };
-                                    if known_observed.insert(fname.to_string()) {
-                                        newly_seen.push(fname.to_string());
-                                    }
-                                }
-                                if !newly_seen.is_empty() {
-                                    spawn_handle_new_stats_files(
-                                        db.clone(),
-                                        stats_dir.clone(),
-                                        newly_seen,
-                                        Arc::clone(&auth),
-                                        Arc::clone(&potential_snapshot),
-                                        Arc::clone(&launch_tracker),
-                                        Arc::clone(&sync_coord),
-                                        false,
-                                        Arc::clone(&stop),
-                                        notifier.clone(),
-                                    );
+            let _ = ready_tx.send(());
+
+            if let Some((_watcher, ev_rx)) = native_watcher {
+                log::info!(
+                    "Stats watcher: using native OS watcher on '{}'",
+                    stats_dir.display()
+                );
+                while !stop.load(Ordering::Relaxed) {
+                    match ev_rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(Ok(event)) => {
+                            let mut newly_seen = Vec::new();
+                            for path in event.paths {
+                                let Some(fname) = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| s.ends_with(" Stats.csv"))
+                                else {
+                                    continue;
+                                };
+                                if known_observed.insert(fname.to_string()) {
+                                    newly_seen.push(fname.to_string());
                                 }
                             }
-                            Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            if !newly_seen.is_empty() {
+                                spawn_handle_new_stats_files(
+                                    db.clone(),
+                                    stats_dir.clone(),
+                                    newly_seen,
+                                    Arc::clone(&auth),
+                                    Arc::clone(&potential_snapshot),
+                                    Arc::clone(&launch_tracker),
+                                    Arc::clone(&sync_coord),
+                                    false,
+                                    Arc::clone(&stop),
+                                    notifier.clone(),
+                                );
+                            }
                         }
+                        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    return;
                 }
+                return;
             }
 
             // Fallback: 250ms mtime polling loop.
@@ -3425,7 +3442,6 @@ pub fn spawn_stats_watcher(
                 "Stats watcher: using mtime polling (250ms) on '{}'",
                 stats_dir.display()
             );
-            let mut last_mtime = std::fs::metadata(&stats_dir).and_then(|m| m.modified()).ok();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
                 if stop.load(Ordering::Relaxed) || !stats_dir.exists() {
@@ -3459,6 +3475,7 @@ pub fn spawn_stats_watcher(
             }
         })
         .ok();
+    ready_rx
 }
 
 /// Sleep up to `total`, checking cancellation every 100ms and invoking `on_deadline` promptly
@@ -3551,12 +3568,18 @@ fn spawn_handle_new_stats_files(
                 };
                 let fpath = stats_dir.join(fname);
                 let mut metrics_opt = None;
-                for _ in 0..3 {
+                const MAX_CSV_READ_ATTEMPTS: usize = 20;
+                for attempt in 0..MAX_CSV_READ_ATTEMPTS {
                     if let Some(m) = read_run_metrics_from_csv(&fpath) {
                         metrics_opt = Some(m);
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    if attempt + 1 < MAX_CSV_READ_ATTEMPTS {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
                 parsed_new.push(ParsedNewRun {
                     lid,

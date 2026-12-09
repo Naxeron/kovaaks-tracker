@@ -5234,13 +5234,15 @@ fn test_autoplay_fast_dry_run_classification_pb_sync_and_config() {
 
     // 5. End-to-end watcher test (fully offline/headless):
     //    (a) Non-PB CSV resolves via local fast path with zero API/login needed.
-    //    (b) PB CSV without login emits SyncingPb -> SyncUnavailable and does NOT log a fake dry run.
+    //    (b) Delayed-flush non-PB CSV (empty on create, written after 220ms like slow Windows I/O)
+    //        still parses and resolves via local fast path without falling back to API sync.
+    //    (c) PB CSV without login emits SyncingPb -> SyncUnavailable and does NOT log a fake dry run.
     let stats_dir = dir.path().join("stats");
     fs::create_dir_all(&stats_dir).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let auth = Arc::new(Mutex::new(SharedAuth::default()));
     let (notifier, rx) = UiNotifier::coalescing(Arc::new(|| {}));
-    spawn_stats_watcher(
+    let watcher_ready = spawn_stats_watcher(
         db.clone(),
         stats_dir.clone(),
         Arc::clone(&auth),
@@ -5249,8 +5251,9 @@ fn test_autoplay_fast_dry_run_classification_pb_sync_and_config() {
         Arc::clone(&stop),
         notifier,
     );
-    // Allow watcher to initialize before dropping new CSVs.
-    std::thread::sleep(Duration::from_millis(120));
+    watcher_ready
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stats watcher should arm before dropping new CSVs");
 
     let dry_csv = stats_dir.join("FastDryMap - Challenge - 2026.12.09-12.05.00 Stats.csv");
     fs::write(
@@ -5286,6 +5289,45 @@ fn test_autoplay_fast_dry_run_classification_pb_sync_and_config() {
     assert!(
         got_fast_dry,
         "non-PB CSV should emit fast local RunSyncedFeedback without network or login"
+    );
+
+    let delayed_dry_csv =
+        stats_dir.join("FastDryMap - Challenge - 2026.12.09-12.05.30 Stats.csv");
+    fs::write(&delayed_dry_csv, "").unwrap();
+    std::thread::sleep(Duration::from_millis(220));
+    fs::write(
+        &delayed_dry_csv,
+        "Kills:,82\nFight Time:,60.0\nTime Remaining:,0.0\nScore:,112.0\n",
+    )
+    .unwrap();
+
+    let delayed_deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_delayed_dry = false;
+    while Instant::now() < delayed_deadline {
+        for ev in rx.drain() {
+            if let WorkerEvent::RunSyncedFeedback {
+                event,
+                allow_auto_rotate,
+                was_local_dry_fast_path,
+                ..
+            } = ev
+                && event.scenario_name == "FastDryMap"
+                && was_local_dry_fast_path
+                && allow_auto_rotate
+                && event.climb_points_delta == 0
+                && event.achieved_score == Some(112.0)
+            {
+                got_delayed_dry = true;
+            }
+        }
+        if got_delayed_dry {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        got_delayed_dry,
+        "delayed-flush non-PB CSV should still resolve via fast local RunSyncedFeedback"
     );
 
     let events_before_pb = db.load_local_run_score_events(50).unwrap().len();
