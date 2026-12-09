@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,8 @@ use crate::api::{
     get_next_leaderboard_position_points, is_cancelled, is_scenario_downloaded, is_scenario_zombie,
     kovaaks_discover_user_played, kovaaks_fetch_benchmark_catalog,
     kovaaks_fetch_benchmark_definition, kovaaks_fetch_scenario_top_meta,
-    kovaaks_get_friends_scores_parsed, kovaaks_get_global_leaderboard_page,
+    kovaaks_get_friends_scores_parsed, kovaaks_get_friends_scores_parsed_with_epoch,
+    kovaaks_get_global_leaderboard_page,
     kovaaks_get_user_played_total, kovaaks_get_user_total_play_top, kovaaks_login,
     kovaaks_resolve_steam_id, kovaaks_search_global_leaderboard_user, shared_http_client,
     shared_pacer,
@@ -35,8 +36,9 @@ use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
 use crate::credentials::{CredentialStorage, CredentialStore, NativeCredentialStore};
 use crate::db::{
-    CacheDb, CachedNextRank, ProfileSnapshotRecord, ScenarioRecord, ScoreCheck,
-    ScoreCheckBatchItem, ScoreEventContext, ScoreEventRecord, ScoreRecord, UserActionRecord,
+    CacheDb, CachedLeaderboardScore, CachedNextRank, ProfileSnapshotRecord, ScenarioRecord,
+    ScoreCheck, ScoreCheckBatchItem, ScoreEventContext, ScoreEventRecord, ScoreRecord,
+    UserActionRecord, UserScore,
 };
 use crate::formula_expr::{CompiledFormula, POTENTIAL_FORMULA_FILENAME, load_formula_file};
 use crate::logging::{log_memory, release_unused_memory};
@@ -379,6 +381,145 @@ pub struct AnalyticsSnapshot {
     pub session_duration_secs_24h: f64,
 }
 
+/// Classification of a newly finished local KovaaK's run against the cached leaderboard PB.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalRunClassification {
+    /// Local CSV score is strictly below the cached synced leaderboard PB;
+    /// Autoplay can decide Stay / Rotate immediately without waiting on KovaaK's API.
+    KnownDryRun {
+        achieved_score: f64,
+        cached_pb: f64,
+        cached_rank: i64,
+    },
+    /// Local CSV beat/tied the cached PB, scenario is unplayed on the leaderboard,
+    /// or score units/polarity could not be compared safely; must poll KovaaK's API.
+    NeedsApiSync {
+        achieved_score: Option<f64>,
+        cached_pb: Option<f64>,
+        expect_score_increase: bool,
+    },
+}
+
+/// Live lifecycle stage of a completed local run's Autoplay sync.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunSyncStage {
+    /// Aborted/restarted run detected and ignored by Autoplay.
+    IgnoredAborted,
+    /// Local PB (or first-time score) detected; waiting for KovaaK's API to reflect the new rank.
+    SyncingPb {
+        achieved_score: Option<f64>,
+        prev_pb: Option<f64>,
+        attempt: u32,
+        max_attempts: u32,
+    },
+    /// PB upload exceeded the auto-rotation deadline; continuing background sync without
+    /// interrupting any follow-up run or miscounting the PB as a dry run.
+    UploadDelayed {
+        achieved_score: Option<f64>,
+        prev_pb: Option<f64>,
+        expect_pb: bool,
+    },
+    /// Background sync could not verify the PB with KovaaK's API (timeout, 429, offline, or
+    /// not logged in) — kept distinct from a dry run so Autoplay never falsely rotates off a PB.
+    SyncUnavailable {
+        reason: String,
+        expect_pb: bool,
+    },
+}
+
+/// Classify a newly completed local run against the scenario's cached leaderboard PB so obvious
+/// non-PB dry runs resolve immediately (~150ms) without waiting on KovaaK's API.
+pub fn classify_local_run(
+    achieved_score: Option<f64>,
+    cached: Option<&CachedLeaderboardScore>,
+) -> LocalRunClassification {
+    let cached_pb = cached
+        .and_then(|c| c.score.as_deref())
+        .and_then(parse_comparable_score);
+    let Some(achieved) = achieved_score.filter(|v| v.is_finite()) else {
+        return LocalRunClassification::NeedsApiSync {
+            achieved_score: None,
+            cached_pb,
+            expect_score_increase: false,
+        };
+    };
+    let Some(c) = cached else {
+        return LocalRunClassification::NeedsApiSync {
+            achieved_score: Some(achieved),
+            cached_pb: None,
+            expect_score_increase: true,
+        };
+    };
+    let (Some(rank), Some(score_raw), Some(pb)) = (c.rank, c.score.as_deref(), cached_pb) else {
+        return LocalRunClassification::NeedsApiSync {
+            achieved_score: Some(achieved),
+            cached_pb,
+            expect_score_increase: true,
+        };
+    };
+    // Guard against unranked/invalid rows, negative/zero scores (possible time/inverted scoring),
+    // or `%`-formatted API scores where the CSV might be a 0..1 ratio instead of 0..100 percent.
+    let pct_scale_ambiguous = score_raw.trim().ends_with('%') && achieved <= 1.0 && pb > 1.0;
+    if rank >= 1 && pb > 0.0 && achieved > 0.0 && !pct_scale_ambiguous {
+        if achieved < pb - 0.001 {
+            return LocalRunClassification::KnownDryRun {
+                achieved_score: achieved,
+                cached_pb: pb,
+                cached_rank: rank,
+            };
+        }
+        return LocalRunClassification::NeedsApiSync {
+            achieved_score: Some(achieved),
+            cached_pb: Some(pb),
+            expect_score_increase: true,
+        };
+    }
+    LocalRunClassification::NeedsApiSync {
+        achieved_score: Some(achieved),
+        cached_pb: Some(pb),
+        expect_score_increase: achieved >= pb - 0.001,
+    }
+}
+
+/// Determine whether a `/leaderboard/scores/friends` response confirms that KovaaK's backend
+/// reflects the newly finished run (either via matching/exceeding score or a fresh server epoch).
+pub fn api_score_confirms_run(
+    user: Option<&UserScore>,
+    user_epoch_ms: Option<i64>,
+    expected_score: f64,
+    expect_score_increase: bool,
+    detected_unix: i64,
+) -> bool {
+    let Some(u) = user else {
+        return !expect_score_increase && expected_score <= -999_999.0;
+    };
+    if let Some(raw_epoch) = user_epoch_ms
+        && raw_epoch > 0
+    {
+        let epoch_secs = if raw_epoch >= 1_000_000_000_000 {
+            raw_epoch / 1000
+        } else {
+            raw_epoch
+        };
+        if epoch_secs >= detected_unix.saturating_sub(120) {
+            return true;
+        }
+    }
+    if expected_score > -999_999.0 {
+        if let Some(api_score) = parse_comparable_score(&u.score) {
+            return api_score >= expected_score - 0.001;
+        }
+        return !expect_score_increase;
+    }
+    true
+}
+
+/// Whether a PB sync finished early enough to still trigger an automatic KovaaK's rotation
+/// without risking yanking the player out of a follow-up run (`0` disables the deadline).
+pub fn within_rotation_deadline(elapsed: Duration, deadline_secs: u32) -> bool {
+    deadline_secs == 0 || elapsed <= Duration::from_secs(deadline_secs as u64)
+}
+
 #[derive(Debug)]
 pub enum WorkerEvent {
     StartupComplete {
@@ -425,6 +566,17 @@ pub enum WorkerEvent {
     RunSyncedFeedback {
         event: ScoreEventRecord,
         analytics: AnalyticsSnapshot,
+        /// False when the sync finished past the rotation deadline or was superseded by a newer run
+        /// on the same scenario (still updates DB/UI, never yanks KovaaK's mid-run).
+        allow_auto_rotate: bool,
+        /// True when resolved immediately from the local CSV against the cached leaderboard PB.
+        was_local_dry_fast_path: bool,
+    },
+    RunSyncStatus {
+        scenario_name: String,
+        run_filename: String,
+        run_seq: u64,
+        stage: RunSyncStage,
     },
     ScoresBatchUpdated {
         updates: Vec<(String, Option<ScoreRecord>)>,
@@ -682,14 +834,29 @@ impl CoalescedQueueState {
                 self.events.push_back(QueuedEvent::Single(Box::new(event)));
             }
             WorkerEvent::RunSyncedFeedback { .. } => {
+                // Keep distinct post-run feedback events in order (especially when the window is
+                // minimized and frames batch), while still superseding redundant AnalyticsUpdated.
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::AnalyticsUpdated(_))
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::RunSyncStatus {
+                ref scenario_name, ..
+            } => {
+                let target_name = scenario_name.clone();
                 self.events.retain(|e| {
                     !matches!(
                         e,
                         QueuedEvent::Single(ev)
                             if matches!(
                                 ev.as_ref(),
-                                WorkerEvent::RunSyncedFeedback { .. }
-                                    | WorkerEvent::AnalyticsUpdated(_)
+                                WorkerEvent::RunSyncStatus { scenario_name: s, .. }
+                                    if s == &target_name
                             )
                     )
                 });
@@ -2933,6 +3100,7 @@ pub struct SharedAuth {
     pub password: String,
     pub jwt_token: Option<String>,
     pub min_entries: u32,
+    pub autoplay_rotation_deadline_secs: u32,
     pub login_lock: Arc<Mutex<()>>,
 }
 
@@ -2943,7 +3111,67 @@ impl Default for SharedAuth {
             password: String::new(),
             jwt_token: None,
             min_entries: crate::constants::MIN_ENTRIES,
+            autoplay_rotation_deadline_secs: 5,
             login_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveLidSync {
+    latest_seq: u64,
+    pb_poll: Option<(u64, Arc<AtomicBool>, f64)>,
+}
+
+/// Coordinates concurrent `kovaaks-local-sync` threads per `lid` so newer runs prevent stale
+/// rotations from earlier runs and newer PBs cleanly supersede older in-flight PB polls.
+#[derive(Default)]
+struct RunSyncCoordinator {
+    next_seq: AtomicU64,
+    by_lid: Mutex<HashMap<String, ActiveLidSync>>,
+}
+
+impl RunSyncCoordinator {
+    fn register_run(
+        &self,
+        lid: &str,
+        needs_api_sync: bool,
+        expected_score: f64,
+    ) -> (u64, Arc<AtomicBool>) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut map = self.by_lid.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(lid.to_string()).or_default();
+        entry.latest_seq = seq;
+        if needs_api_sync {
+            // Supersede an older in-flight PB poll when this run expects an equal or higher score;
+            // keep an older higher-PB poll alive (non-rotating) if this run had a lower score.
+            if let Some((_, ref old_cancel, old_expected)) = entry.pb_poll
+                && expected_score >= old_expected - 0.001
+            {
+                old_cancel.store(true, Ordering::Relaxed);
+                entry.pb_poll = Some((seq, Arc::clone(&cancel), expected_score));
+            } else if entry.pb_poll.is_none() {
+                entry.pb_poll = Some((seq, Arc::clone(&cancel), expected_score));
+            }
+        }
+        (seq, cancel)
+    }
+
+    fn is_latest(&self, lid: &str, seq: u64) -> bool {
+        self.by_lid
+            .lock()
+            .ok()
+            .and_then(|map| map.get(lid).map(|e| e.latest_seq == seq))
+            .unwrap_or(false)
+    }
+
+    fn finish_pb_poll(&self, lid: &str, seq: u64) {
+        if let Ok(mut map) = self.by_lid.lock()
+            && let Some(entry) = map.get_mut(lid)
+            && entry.pb_poll.as_ref().is_some_and(|(s, _, _)| *s == seq)
+        {
+            entry.pb_poll = None;
         }
     }
 }
@@ -2962,6 +3190,7 @@ pub fn spawn_stats_watcher(
     std::thread::Builder::new()
         .name("kovaaks-stats-watcher".to_string())
         .spawn(move || {
+            let sync_coord = Arc::new(RunSyncCoordinator::default());
             let mut known_observed = list_stats_files(&stats_dir).unwrap_or_default();
 
             // Check if any newly valid or actively-written files exist on disk that weren't parsed yet.
@@ -2980,6 +3209,8 @@ pub fn spawn_stats_watcher(
                     Arc::clone(&auth),
                     Arc::clone(&potential_snapshot),
                     Arc::clone(&launch_tracker),
+                    Arc::clone(&sync_coord),
+                    true,
                     Arc::clone(&stop),
                     notifier.clone(),
                 );
@@ -3022,6 +3253,8 @@ pub fn spawn_stats_watcher(
                                         Arc::clone(&auth),
                                         Arc::clone(&potential_snapshot),
                                         Arc::clone(&launch_tracker),
+                                        Arc::clone(&sync_coord),
+                                        false,
                                         Arc::clone(&stop),
                                         notifier.clone(),
                                     );
@@ -3063,6 +3296,8 @@ pub fn spawn_stats_watcher(
                                 Arc::clone(&auth),
                                 Arc::clone(&potential_snapshot),
                                 Arc::clone(&launch_tracker),
+                                Arc::clone(&sync_coord),
+                                false,
                                 Arc::clone(&stop),
                                 notifier.clone(),
                             );
@@ -3074,6 +3309,35 @@ pub fn spawn_stats_watcher(
         .ok();
 }
 
+/// Sleep up to `total`, checking cancellation every 100ms and invoking `on_deadline` promptly
+/// once `detected_instant` crosses `deadline_secs`. Returns `false` if cancelled.
+fn sleep_interruptible_with_deadline(
+    total: Duration,
+    detected_instant: Instant,
+    deadline_secs: u32,
+    delayed_notified: &mut bool,
+    stop: &AtomicBool,
+    pb_cancel: &AtomicBool,
+    mut on_deadline: impl FnMut(),
+) -> bool {
+    let end = Instant::now() + total;
+    loop {
+        if stop.load(Ordering::Relaxed) || pb_cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        if !*delayed_notified && !within_rotation_deadline(detected_instant.elapsed(), deadline_secs) {
+            *delayed_notified = true;
+            on_deadline();
+        }
+        let now = Instant::now();
+        if now >= end {
+            return true;
+        }
+        let chunk = (end - now).min(Duration::from_millis(100));
+        std::thread::sleep(chunk);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_handle_new_stats_files(
     db: CacheDb,
@@ -3082,6 +3346,8 @@ fn spawn_handle_new_stats_files(
     auth: Arc<Mutex<SharedAuth>>,
     potential_snapshot: SharedPotentialSnapshot,
     launch_tracker: SharedLaunchTracker,
+    sync_coord: Arc<RunSyncCoordinator>,
+    is_startup_catchup: bool,
     stop: Arc<AtomicBool>,
     notifier: UiNotifier,
 ) {
@@ -3091,6 +3357,7 @@ fn spawn_handle_new_stats_files(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let detected_instant = Instant::now();
             let detected_unix = now_unix_secs_i64();
             // Snapshot launch contexts BEFORE notifying GUI (`LocalScoreDetected`), because
             // `EveryRun` Autoplay immediately launches the next scenario upon receiving that event.
@@ -3113,7 +3380,7 @@ fn spawn_handle_new_stats_files(
 
             // 2. Parse metrics from new CSVs with short retries for in-progress writes
             //    so `refresh_local_stats_in_db` sees complete files, then filter out
-            //    aborted restarts before syncing scores to KovaaK's API.
+            //    aborted restarts before classifying dry runs vs API PB syncs.
             struct ParsedNewRun {
                 lid: String,
                 sname: String,
@@ -3149,10 +3416,10 @@ fn spawn_handle_new_stats_files(
                 });
             }
 
-            let min_entries = auth
+            let (min_entries, deadline_secs) = auth
                 .lock()
-                .map(|a| a.min_entries)
-                .unwrap_or(crate::constants::MIN_ENTRIES);
+                .map(|a| (a.min_entries, a.autoplay_rotation_deadline_secs))
+                .unwrap_or((crate::constants::MIN_ENTRIES, 5));
             let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
 
             struct PendingSyncTarget {
@@ -3164,11 +3431,13 @@ fn spawn_handle_new_stats_files(
                 run_duration_secs: Option<f64>,
             }
             let mut lids_to_update: HashMap<String, PendingSyncTarget> = HashMap::new();
+            let mut aborted_by_sname: HashMap<String, String> = HashMap::new();
             for item in parsed_new {
                 if let Some(ref metrics) = item.metrics {
                     let known_best = local_stats.get(&item.sname).and_then(|s| s.best_score);
                     if is_aborted_run(metrics, None, item.dt, known_best) {
                         log::debug!("Auto-sync: skipping aborted restart for '{}'", item.sname);
+                        aborted_by_sname.insert(item.sname.clone(), item.fname.clone());
                         continue;
                     }
                 }
@@ -3210,6 +3479,102 @@ fn spawn_handle_new_stats_files(
                 })
                 .unwrap_or_default();
 
+            let burst_since = (Local::now().naive_local() - chrono::Duration::minutes(30))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+
+            let build_event_ctx = |lid: &str, target: &PendingSyncTarget| -> ScoreEventContext {
+                let (burst_runs, burst_dur) = db
+                    .summarize_recent_burst(&target.sname, &burst_since)
+                    .unwrap_or((1, None));
+                let pre = pre_play_map.get(lid);
+                let (overhead_secs, selection_mode) = resolve_and_advance_launch(
+                    &launch_tracker,
+                    &launch_snap,
+                    &target.sname,
+                    detected_unix,
+                    target.run_duration_secs,
+                );
+                ScoreEventContext {
+                    potential_before: pre.map(|p| p.potential_before),
+                    expected_pct_before: pre.map(|p| p.expected_pct_before),
+                    recent_runs_count: burst_runs.max(1),
+                    recent_duration_secs: burst_dur,
+                    profile_hash: pre.map(|p| p.profile_hash.clone()),
+                    breakdown_before_json: pre
+                        .and_then(|p| serde_json::to_string(&p.breakdown).ok()),
+                    run_filename: Some(target.run_filename.clone()),
+                    achieved_score: target.achieved_score,
+                    run_duration_secs: target.run_duration_secs,
+                    overhead_secs,
+                    queue_rank_before: pre.and_then(|p| p.queue_rank),
+                    selection_mode,
+                }
+            };
+
+            // 3. Classify each valid run against SQLite's cached leaderboard PB:
+            //    - Known non-PB dry runs resolve immediately (~150ms, zero API wait).
+            //    - Expected PBs / first-time runs poll KovaaK's API with a rotation deadline
+            //      and never fall through into fake dry runs if the server lags.
+            struct ApiSyncJob {
+                lid: String,
+                target: PendingSyncTarget,
+                run_seq: u64,
+                pb_cancel: Arc<AtomicBool>,
+                cached_pb: Option<f64>,
+                expect_score_increase: bool,
+            }
+            let mut fast_dry_events: Vec<(ScoreEventRecord, bool)> = Vec::new();
+            let mut api_jobs: Vec<ApiSyncJob> = Vec::new();
+            let mut valid_snames: HashSet<String> = HashSet::new();
+
+            for (lid, target) in lids_to_update {
+                valid_snames.insert(target.sname.clone());
+                let cached = db.load_cached_leaderboard_score(&lid).ok().flatten();
+                match classify_local_run(target.achieved_score, cached.as_ref()) {
+                    LocalRunClassification::KnownDryRun {
+                        achieved_score,
+                        cached_pb,
+                        ..
+                    } => {
+                        let (run_seq, _) = sync_coord.register_run(&lid, false, target.expected_score);
+                        let ctx = build_event_ctx(&lid, &target);
+                        if let Ok(Some(ev)) = db.record_local_dry_run_event(
+                            &lid,
+                            target.entries,
+                            detected_unix,
+                            &ctx,
+                        ) {
+                            log::info!(
+                                "Auto-sync (local fast path): dry run on {} ({achieved_score:.2} < PB {cached_pb:.2})",
+                                target.sname
+                            );
+                            let allow_rotate =
+                                !is_startup_catchup && sync_coord.is_latest(&lid, run_seq);
+                            fast_dry_events.push((ev, allow_rotate));
+                        }
+                    }
+                    LocalRunClassification::NeedsApiSync {
+                        cached_pb,
+                        expect_score_increase,
+                        ..
+                    } => {
+                        let (run_seq, pb_cancel) =
+                            sync_coord.register_run(&lid, true, target.expected_score);
+                        api_jobs.push(ApiSyncJob {
+                            lid,
+                            target,
+                            run_seq,
+                            pb_cancel,
+                            cached_pb,
+                            expect_score_increase,
+                        });
+                    }
+                }
+            }
+
+            // Always publish DataReloaded BEFORE RunSyncedFeedback / RunSyncStatus so the GUI has
+            // fresh local_stats and rebuilt Potential rows before deciding Stay vs Rotate.
             let (scenarios, scores) = db
                 .load_filtered_scenarios_and_scores(min_entries)
                 .unwrap_or_default();
@@ -3225,13 +3590,71 @@ fn spawn_handle_new_stats_files(
                 global_points,
             });
 
-            if lids_to_update.is_empty() || stop.load(Ordering::Relaxed) {
+            if !is_startup_catchup {
+                for (sname, fname) in aborted_by_sname {
+                    if !valid_snames.contains(&sname) {
+                        notifier.send(WorkerEvent::RunSyncStatus {
+                            scenario_name: sname,
+                            run_filename: fname,
+                            run_seq: 0,
+                            stage: RunSyncStage::IgnoredAborted,
+                        });
+                    }
+                }
+            }
+
+            if !fast_dry_events.is_empty() && !stop.load(Ordering::Relaxed) {
+                let analytics = load_analytics_snapshot(&db);
+                for (ev, allow_auto_rotate) in fast_dry_events {
+                    notifier.send(WorkerEvent::RunSyncedFeedback {
+                        event: ev,
+                        analytics: analytics.clone(),
+                        allow_auto_rotate,
+                        was_local_dry_fast_path: true,
+                    });
+                }
+            }
+
+            if api_jobs.is_empty() || stop.load(Ordering::Relaxed) {
                 return;
             }
 
-            // Wait ~1s for KovaaK's client to upload the score to its leaderboard server.
-            std::thread::sleep(Duration::from_secs(1));
-            if stop.load(Ordering::Relaxed) {
+            // Polling schedule: fast checks inside the rotation window, then lazy background
+            // retries up to ~31s total so delayed KovaaK's uploads still land in SQLite cleanly.
+            const RETRY_DELAYS_MS: &[u64] = &[800, 1200, 1500, 2000, 3000, 5000, 7000, 10000];
+            let max_attempts = (RETRY_DELAYS_MS.len() + 1) as u32;
+
+            if !is_startup_catchup {
+                for job in &api_jobs {
+                    notifier.send(WorkerEvent::RunSyncStatus {
+                        scenario_name: job.target.sname.clone(),
+                        run_filename: job.target.run_filename.clone(),
+                        run_seq: job.run_seq,
+                        stage: RunSyncStage::SyncingPb {
+                            achieved_score: job.target.achieved_score,
+                            prev_pb: job.cached_pb,
+                            attempt: 1,
+                            max_attempts,
+                        },
+                    });
+                }
+            }
+
+            // Brief initial wait (~700ms) for KovaaK's client to finish uploading the PB score.
+            let initial_cancel = AtomicBool::new(false);
+            let mut initial_delayed = false;
+            if !sleep_interruptible_with_deadline(
+                Duration::from_millis(700),
+                detected_instant,
+                0,
+                &mut initial_delayed,
+                &stop,
+                &initial_cancel,
+                || {},
+            ) {
+                for job in &api_jobs {
+                    sync_coord.finish_pb_poll(&job.lid, job.run_seq);
+                }
                 return;
             }
 
@@ -3241,6 +3664,9 @@ fn spawn_handle_new_stats_files(
             };
 
             let Ok(client) = shared_http_client() else {
+                for job in &api_jobs {
+                    sync_coord.finish_pb_poll(&job.lid, job.run_seq);
+                }
                 return;
             };
 
@@ -3248,92 +3674,147 @@ fn spawn_handle_new_stats_files(
                 Ok(Some(tok)) => Some(tok),
                 Ok(None) => {
                     log::info!(
-                        "Auto-sync: Local run detected, but cannot fetch API scores (not logged in)."
+                        "Auto-sync: Local PB/unplayed run detected, but cannot fetch API scores (not logged in)."
                     );
+                    if !is_startup_catchup {
+                        for job in &api_jobs {
+                            notifier.send(WorkerEvent::RunSyncStatus {
+                                scenario_name: job.target.sname.clone(),
+                                run_filename: job.target.run_filename.clone(),
+                                run_seq: job.run_seq,
+                                stage: RunSyncStage::SyncUnavailable {
+                                    reason: "Not logged in to KovaaK's".to_string(),
+                                    expect_pb: job.expect_score_increase,
+                                },
+                            });
+                        }
+                    }
+                    for job in &api_jobs {
+                        sync_coord.finish_pb_poll(&job.lid, job.run_seq);
+                    }
                     return;
                 }
-                Err(ApiError::Cancelled) => return,
+                Err(ApiError::Cancelled) => {
+                    for job in &api_jobs {
+                        sync_coord.finish_pb_poll(&job.lid, job.run_seq);
+                    }
+                    return;
+                }
                 Err(err) => {
                     log::debug!("Failed silent login during stats sync: {err}");
+                    if !is_startup_catchup {
+                        for job in &api_jobs {
+                            notifier.send(WorkerEvent::RunSyncStatus {
+                                scenario_name: job.target.sname.clone(),
+                                run_filename: job.target.run_filename.clone(),
+                                run_seq: job.run_seq,
+                                stage: RunSyncStage::SyncUnavailable {
+                                    reason: format!("KovaaK's login failed: {err}"),
+                                    expect_pb: job.expect_score_increase,
+                                },
+                            });
+                        }
+                    }
+                    for job in &api_jobs {
+                        sync_coord.finish_pb_poll(&job.lid, job.run_seq);
+                    }
                     return;
                 }
             };
 
-            let burst_since = (Local::now().naive_local() - chrono::Duration::minutes(30))
-                .format("%Y-%m-%dT%H:%M:%S")
-                .to_string();
-
-            let mut updated = false;
-            let mut latest_feedback_event = None;
-            for (lid, target) in lids_to_update {
-                let sname = target.sname;
+            for job in api_jobs {
+                let lid = job.lid;
+                let target = job.target;
+                let sname = target.sname.clone();
                 let entries = target.entries;
                 let expected_score = target.expected_score;
-                let max_attempts = 5;
-                for attempt in 0..max_attempts {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
+                let run_seq = job.run_seq;
+                let pb_cancel = job.pb_cancel;
+                let cached_pb = job.cached_pb;
+                let expect_pb = job.expect_score_increase;
+                let mut delayed_notified = false;
+                let mut confirmed_event: Option<ScoreEventRecord> = None;
+                let mut unavailable_reason: Option<String> = None;
+
+                let notify_delayed = |notifier: &UiNotifier| {
+                    if !is_startup_catchup && sync_coord.is_latest(&lid, run_seq) {
+                        notifier.send(WorkerEvent::RunSyncStatus {
+                            scenario_name: sname.clone(),
+                            run_filename: target.run_filename.clone(),
+                            run_seq,
+                            stage: RunSyncStage::UploadDelayed {
+                                achieved_score: target.achieved_score,
+                                prev_pb: cached_pb,
+                                expect_pb,
+                            },
+                        });
                     }
-                    let Some(ref tok) = token else { break };
-                    match kovaaks_get_friends_scores_parsed(
+                };
+
+                for attempt in 0..max_attempts {
+                    if stop.load(Ordering::Relaxed) || pb_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !delayed_notified
+                        && !within_rotation_deadline(detected_instant.elapsed(), deadline_secs)
+                    {
+                        delayed_notified = true;
+                        notify_delayed(&notifier);
+                    }
+                    if attempt > 0
+                        && !is_startup_catchup
+                        && !delayed_notified
+                        && sync_coord.is_latest(&lid, run_seq)
+                    {
+                        notifier.send(WorkerEvent::RunSyncStatus {
+                            scenario_name: sname.clone(),
+                            run_filename: target.run_filename.clone(),
+                            run_seq,
+                            stage: RunSyncStage::SyncingPb {
+                                achieved_score: target.achieved_score,
+                                prev_pb: cached_pb,
+                                attempt: attempt + 1,
+                                max_attempts,
+                            },
+                        });
+                    }
+
+                    let Some(ref tok) = token else {
+                        unavailable_reason = Some("Session expired".to_string());
+                        break;
+                    };
+                    let req_timeout = if delayed_notified || deadline_secs == 0 {
+                        Duration::from_secs(10)
+                    } else {
+                        Duration::from_secs(4)
+                    };
+                    let req_retries = if delayed_notified { 2 } else { 1 };
+
+                    match kovaaks_get_friends_scores_parsed_with_epoch(
                         client,
                         tok,
                         &username,
                         &lid,
-                        Duration::from_secs(10),
-                        2,
+                        req_timeout,
+                        req_retries,
                         &stop,
                         true,
                     ) {
-                        Ok((user, friends)) => {
-                            let mut target_met = true;
-                            if expected_score > -999_999.0 {
-                                match &user {
-                                    None => target_met = false,
-                                    Some(u) => {
-                                        let clean =
-                                            u.score.replace(',', "").trim_end_matches('%').to_string();
-                                        if let Ok(api_score) = clean.parse::<f64>()
-                                            && api_score < expected_score - 0.001
-                                        {
-                                            target_met = false;
-                                        }
-                                    }
-                                }
+                        Ok((user, friends, user_epoch_ms)) => {
+                            if pb_cancel.load(Ordering::Relaxed) {
+                                break;
                             }
-                            if target_met || attempt == max_attempts - 1 {
-                                let (burst_runs, burst_dur) = db
-                                    .summarize_recent_burst(&sname, &burst_since)
-                                    .unwrap_or((1, None));
-                                let pre = pre_play_map.get(&lid);
-                                let (overhead_secs, selection_mode) = resolve_and_advance_launch(
-                                    &launch_tracker,
-                                    &launch_snap,
-                                    &sname,
-                                    detected_unix,
-                                    target.run_duration_secs,
-                                );
-
+                            let target_met = api_score_confirms_run(
+                                user.as_ref(),
+                                user_epoch_ms,
+                                expected_score,
+                                expect_pb,
+                                detected_unix,
+                            );
+                            if target_met {
+                                let ctx = build_event_ctx(&lid, &target);
                                 let mut ctx_map = HashMap::with_capacity(1);
-                                ctx_map.insert(
-                                    lid.clone(),
-                                    ScoreEventContext {
-                                        potential_before: pre.map(|p| p.potential_before),
-                                        expected_pct_before: pre.map(|p| p.expected_pct_before),
-                                        recent_runs_count: burst_runs.max(1),
-                                        recent_duration_secs: burst_dur,
-                                        profile_hash: pre.map(|p| p.profile_hash.clone()),
-                                        breakdown_before_json: pre.and_then(|p| {
-                                            serde_json::to_string(&p.breakdown).ok()
-                                        }),
-                                        run_filename: Some(target.run_filename.clone()),
-                                        achieved_score: target.achieved_score,
-                                        run_duration_secs: target.run_duration_secs,
-                                        overhead_secs,
-                                        queue_rank_before: pre.and_then(|p| p.queue_rank),
-                                        selection_mode,
-                                    },
-                                );
+                                ctx_map.insert(lid.clone(), ctx);
                                 if let Ok(recorded) = db.upsert_scores_and_checks_batch_logged(
                                     &[(
                                         lid.clone(),
@@ -3345,22 +3826,37 @@ fn spawn_handle_new_stats_files(
                                     "local_run",
                                     Some(&ctx_map),
                                 ) {
-                                    updated = true;
                                     log::info!("Auto-updated score for {sname}");
-                                    if let Some(ev) = recorded.into_iter().last() {
-                                        latest_feedback_event = Some(ev);
-                                    }
+                                    confirmed_event = recorded.into_iter().last();
                                 }
                                 break;
                             }
-                            let wait = (attempt + 1).min(4) as u64;
-                            std::thread::sleep(Duration::from_secs(wait));
+                            if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt as usize) {
+                                if !sleep_interruptible_with_deadline(
+                                    Duration::from_millis(delay_ms),
+                                    detected_instant,
+                                    deadline_secs,
+                                    &mut delayed_notified,
+                                    &stop,
+                                    &pb_cancel,
+                                    || notify_delayed(&notifier),
+                                ) {
+                                    break;
+                                }
+                            } else {
+                                unavailable_reason = Some(
+                                    "KovaaK's leaderboard still hasn't updated this score"
+                                        .to_string(),
+                                );
+                            }
                         }
-                        Err(ApiError::Cancelled) => return,
+                        Err(ApiError::Cancelled) => break,
                         Err(ApiError::HttpStatus { status: 429, .. }) => {
                             log::info!(
                                 "Auto-sync deferred for lid={lid} after rate limiting; cached scores kept."
                             );
+                            unavailable_reason =
+                                Some("KovaaK's API rate-limited (429)".to_string());
                             break;
                         }
                         Err(ApiError::HttpStatus { status: 401, .. }) => {
@@ -3371,6 +3867,7 @@ fn spawn_handle_new_stats_files(
                                 token = Some(new_tok);
                                 continue;
                             }
+                            unavailable_reason = Some("KovaaK's session expired".to_string());
                             break;
                         }
                         Err(err) => {
@@ -3378,36 +3875,69 @@ fn spawn_handle_new_stats_files(
                                 "Failed auto-update for lid={lid} on attempt {}/{max_attempts}: {err}",
                                 attempt + 1
                             );
-                            let wait = (attempt + 1).min(4) as u64;
-                            std::thread::sleep(Duration::from_secs(wait));
+                            if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt as usize) {
+                                if !sleep_interruptible_with_deadline(
+                                    Duration::from_millis(delay_ms),
+                                    detected_instant,
+                                    deadline_secs,
+                                    &mut delayed_notified,
+                                    &stop,
+                                    &pb_cancel,
+                                    || notify_delayed(&notifier),
+                                ) {
+                                    break;
+                                }
+                            } else {
+                                unavailable_reason = Some(format!("API error: {err}"));
+                            }
                         }
                     }
                 }
-            }
 
-            if updated && !stop.load(Ordering::Relaxed) {
-                let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
-                let (scenarios, scores) = db
-                    .load_filtered_scenarios_and_scores(min_entries)
-                    .unwrap_or_default();
-                let zombies = db.load_zombies().unwrap_or_default();
-                let user_played_lids = load_user_played_lid_set(&db);
-                let global_points = db.compute_global_points().unwrap_or(0);
-                notifier.send(WorkerEvent::DataReloaded {
-                    scenarios,
-                    scores,
-                    local_stats,
-                    zombies,
-                    user_played_lids,
-                    global_points,
-                });
-                // Emit RunSyncedFeedback AFTER DataReloaded so the GUI has rebuilt
-                // fresh Potential & rank rows before Smart Autoplay decides Stay vs Rotate.
-                if let Some(ev) = latest_feedback_event {
+                sync_coord.finish_pb_poll(&lid, run_seq);
+                if stop.load(Ordering::Relaxed) || pb_cancel.load(Ordering::Relaxed) {
+                    continue;
+                }
+
+                if let Some(ev) = confirmed_event {
+                    let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
+                    let (scenarios, scores) = db
+                        .load_filtered_scenarios_and_scores(min_entries)
+                        .unwrap_or_default();
+                    let zombies = db.load_zombies().unwrap_or_default();
+                    let user_played_lids = load_user_played_lid_set(&db);
+                    let global_points = db.compute_global_points().unwrap_or(0);
+                    notifier.send(WorkerEvent::DataReloaded {
+                        scenarios,
+                        scores,
+                        local_stats,
+                        zombies,
+                        user_played_lids,
+                        global_points,
+                    });
+                    let allow_auto_rotate = !is_startup_catchup
+                        && !delayed_notified
+                        && within_rotation_deadline(detected_instant.elapsed(), deadline_secs)
+                        && sync_coord.is_latest(&lid, run_seq);
                     let analytics = load_analytics_snapshot(&db);
                     notifier.send(WorkerEvent::RunSyncedFeedback {
                         event: ev,
                         analytics,
+                        allow_auto_rotate,
+                        was_local_dry_fast_path: false,
+                    });
+                } else if let Some(reason) = unavailable_reason
+                    && !is_startup_catchup
+                    && sync_coord.is_latest(&lid, run_seq)
+                {
+                    log::info!(
+                        "Auto-sync: PB/unplayed run on '{sname}' not confirmed by API ({reason}); not counting as dry run."
+                    );
+                    notifier.send(WorkerEvent::RunSyncStatus {
+                        scenario_name: sname,
+                        run_filename: target.run_filename,
+                        run_seq,
+                        stage: RunSyncStage::SyncUnavailable { reason, expect_pb },
                     });
                 }
             }

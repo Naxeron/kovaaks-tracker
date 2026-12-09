@@ -8,6 +8,8 @@ pub mod rate_limit;
 #[cfg(feature = "app")]
 pub mod api;
 #[cfg(feature = "app")]
+pub mod audio;
+#[cfg(feature = "app")]
 pub mod benchmarks;
 #[cfg(feature = "app")]
 pub mod config;

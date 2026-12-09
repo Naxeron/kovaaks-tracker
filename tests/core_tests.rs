@@ -3073,6 +3073,8 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
     notifier.send(WorkerEvent::RunSyncedFeedback {
         event: ev_pb.clone(),
         analytics: snap.clone(),
+        allow_auto_rotate: true,
+        was_local_dry_fast_path: false,
     });
     let drained = rx.drain();
     assert_eq!(drained.len(), 2, "RunSyncedFeedback supersedes AnalyticsUpdated; history coalesces");
@@ -5027,4 +5029,314 @@ fn test_calibration_uses_live_jensen_dl_calibrates_overhead_and_resists_legacy_g
         opt.optimized_profile.capture_logit_center,
         opt.optimized_profile.capture_floor
     );
+}
+
+#[test]
+fn test_autoplay_fast_dry_run_classification_pb_sync_and_config() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::{Duration, Instant};
+
+    use kovaaks_tracker::api::parse_friends_response_bytes_with_epoch;
+    use kovaaks_tracker::config::{AppConfig, load_config, save_config};
+    use kovaaks_tracker::db::{CachedLeaderboardScore, ScoreEventContext, UserScore};
+    use kovaaks_tracker::worker::{
+        LocalRunClassification, RunSyncStage, SharedAuth, UiNotifier, WorkerEvent,
+        api_score_confirms_run, classify_local_run, spawn_stats_watcher, within_rotation_deadline,
+    };
+
+    // 1. Config persistence & clamping for new audio cue & rotation deadline fields.
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    assert!(cfg.autoplay_audio_cues);
+    assert!((cfg.autoplay_audio_volume - 0.45).abs() < 1e-4);
+    assert_eq!(cfg.autoplay_rotation_deadline_secs, 5);
+    cfg.autoplay_audio_cues = false;
+    cfg.autoplay_audio_volume = 0.72;
+    cfg.autoplay_rotation_deadline_secs = 8;
+    save_config(&cfg_path, &cfg).unwrap();
+    let reloaded = load_config(dir.path()).config;
+    assert!(!reloaded.autoplay_audio_cues);
+    assert!((reloaded.autoplay_audio_volume - 0.72).abs() < 1e-4);
+    assert_eq!(reloaded.autoplay_rotation_deadline_secs, 8);
+
+    fs::write(
+        &cfg_path,
+        r#"{"autoplay_audio_volume": 9.5, "autoplay_rotation_deadline_secs": 999}"#,
+    )
+    .unwrap();
+    let clamped = load_config(dir.path()).config;
+    assert!((clamped.autoplay_audio_volume - 1.0).abs() < 1e-4);
+    assert_eq!(clamped.autoplay_rotation_deadline_secs, 30);
+
+    // 2. Local run classification against cached leaderboard scores.
+    let cached_std = CachedLeaderboardScore {
+        scenario_name: "TestMap".to_string(),
+        rank: Some(500),
+        score: Some("120.0".to_string()),
+        date: Some("2026-12-08".to_string()),
+        checked_at: Some(1_760_000_000),
+        checked_entries: Some(10_000),
+        has_scores: Some(true),
+    };
+    assert_eq!(
+        classify_local_run(Some(112.5), Some(&cached_std)),
+        LocalRunClassification::KnownDryRun {
+            achieved_score: 112.5,
+            cached_pb: 120.0,
+            cached_rank: 500,
+        }
+    );
+    assert_eq!(
+        classify_local_run(Some(124.0), Some(&cached_std)),
+        LocalRunClassification::NeedsApiSync {
+            achieved_score: Some(124.0),
+            cached_pb: Some(120.0),
+            expect_score_increase: true,
+        }
+    );
+    // Exact tie / near-tie conservatively polls API.
+    assert!(matches!(
+        classify_local_run(Some(120.0), Some(&cached_std)),
+        LocalRunClassification::NeedsApiSync {
+            expect_score_increase: true,
+            ..
+        }
+    ));
+    // Unplayed scenario always polls API.
+    assert!(matches!(
+        classify_local_run(Some(90.0), None),
+        LocalRunClassification::NeedsApiSync {
+            expect_score_increase: true,
+            ..
+        }
+    ));
+    // Percentage-formatted API score with 0..1 CSV ratio stays conservative (NeedsApiSync).
+    let cached_pct = CachedLeaderboardScore {
+        score: Some("84.5%".to_string()),
+        ..cached_std.clone()
+    };
+    assert!(matches!(
+        classify_local_run(Some(0.89), Some(&cached_pct)),
+        LocalRunClassification::NeedsApiSync { .. }
+    ));
+    // Matching percentage scale (78.0 < 84.5%) classifies cleanly as KnownDryRun.
+    assert!(matches!(
+        classify_local_run(Some(78.0), Some(&cached_pct)),
+        LocalRunClassification::KnownDryRun { .. }
+    ));
+
+    // 3. API confirmation via score or fresh attributes.epoch + rotation deadline helper.
+    let stale_user = UserScore {
+        rank: 500,
+        score: "120".to_string(),
+        date: "2026-12-01".to_string(),
+    };
+    assert!(!api_score_confirms_run(
+        None,
+        None,
+        125.0,
+        true,
+        1_760_000_500
+    ));
+    assert!(!api_score_confirms_run(
+        Some(&stale_user),
+        Some(1_750_000_000_000),
+        125.0,
+        true,
+        1_760_000_500
+    ));
+    // Fresh epoch within 120s confirms server updated even if score format differs.
+    assert!(api_score_confirms_run(
+        Some(&stale_user),
+        Some(1_760_000_490_000),
+        125.0,
+        true,
+        1_760_000_500
+    ));
+    let updated_user = UserScore {
+        rank: 350,
+        score: "125.2".to_string(),
+        date: "2026-12-09".to_string(),
+    };
+    assert!(api_score_confirms_run(
+        Some(&updated_user),
+        None,
+        125.0,
+        true,
+        1_760_000_500
+    ));
+
+    assert!(within_rotation_deadline(Duration::from_secs(4), 5));
+    assert!(within_rotation_deadline(Duration::from_secs(5), 5));
+    assert!(!within_rotation_deadline(Duration::from_secs(6), 5));
+    assert!(within_rotation_deadline(Duration::from_secs(90), 0));
+
+    // Friends parser preserves user attributes.epoch in milliseconds.
+    let friends_json = br#"{"data":[{"webappUsername":"nax","rank":12,"score":125.5,"attributes":{"epoch":1760000495000}}]}"#;
+    let (u, f, epoch) = parse_friends_response_bytes_with_epoch(friends_json, "nax").unwrap();
+    assert_eq!(u.unwrap().rank, 12);
+    assert!(f.is_empty());
+    assert_eq!(epoch, Some(1_760_000_495_000));
+
+    // 4. DB record_local_dry_run_event logs score_events without clobbering score_checks.checked_at.
+    let db = CacheDb::open_at(dir.path().join("cache.sqlite")).unwrap();
+    db.replace_scenarios(&[(
+        "42".to_string(),
+        "FastDryMap".to_string(),
+        10_000,
+        None,
+    )])
+    .unwrap();
+    db.upsert_scores_and_checks_batch(&[(
+        "42".to_string(),
+        10_000,
+        Some(UserScore {
+            rank: 500,
+            score: "120".to_string(),
+            date: "2026-12-08".to_string(),
+        }),
+        Vec::new(),
+        1_760_000_000,
+    )])
+    .unwrap();
+
+    let cached = db.load_cached_leaderboard_score("42").unwrap().unwrap();
+    assert_eq!(cached.rank, Some(500));
+    assert_eq!(cached.score.as_deref(), Some("120"));
+    assert_eq!(cached.checked_at, Some(1_760_000_000));
+
+    let dry_ev = db
+        .record_local_dry_run_event(
+            "42",
+            10_000,
+            1_760_001_000,
+            &ScoreEventContext {
+                achieved_score: Some(111.0),
+                run_filename: Some("FastDryMap - Challenge - 2026.12.09-12.00.00 Stats.csv".into()),
+                recent_runs_count: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .expect("dry run event should be recorded");
+    assert_eq!(dry_ev.climb_points_delta, 0);
+    assert_eq!(dry_ev.rank_before, Some(500));
+    assert_eq!(dry_ev.rank_after, 500);
+    assert_eq!(dry_ev.achieved_score, Some(111.0));
+    // Verify score_checks.checked_at was NOT overwritten by the local fast path.
+    assert_eq!(
+        db.load_cached_leaderboard_score("42").unwrap().unwrap().checked_at,
+        Some(1_760_000_000)
+    );
+
+    // 5. End-to-end watcher test (fully offline/headless):
+    //    (a) Non-PB CSV resolves via local fast path with zero API/login needed.
+    //    (b) PB CSV without login emits SyncingPb -> SyncUnavailable and does NOT log a fake dry run.
+    let stats_dir = dir.path().join("stats");
+    fs::create_dir_all(&stats_dir).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let auth = Arc::new(Mutex::new(SharedAuth::default()));
+    let (notifier, rx) = UiNotifier::coalescing(Arc::new(|| {}));
+    spawn_stats_watcher(
+        db.clone(),
+        stats_dir.clone(),
+        Arc::clone(&auth),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::new(RwLock::new(HashMap::new())),
+        Arc::clone(&stop),
+        notifier,
+    );
+    // Allow watcher to initialize before dropping new CSVs.
+    std::thread::sleep(Duration::from_millis(120));
+
+    let dry_csv = stats_dir.join("FastDryMap - Challenge - 2026.12.09-12.05.00 Stats.csv");
+    fs::write(
+        &dry_csv,
+        "Kills:,80\nFight Time:,60.0\nTime Remaining:,0.0\nScore:,110.5\n",
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_fast_dry = false;
+    while Instant::now() < deadline {
+        for ev in rx.drain() {
+            if let WorkerEvent::RunSyncedFeedback {
+                event,
+                allow_auto_rotate,
+                was_local_dry_fast_path,
+                ..
+            } = ev
+                && event.scenario_name == "FastDryMap"
+                && was_local_dry_fast_path
+                && allow_auto_rotate
+                && event.climb_points_delta == 0
+                && event.achieved_score == Some(110.5)
+            {
+                got_fast_dry = true;
+            }
+        }
+        if got_fast_dry {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        got_fast_dry,
+        "non-PB CSV should emit fast local RunSyncedFeedback without network or login"
+    );
+
+    let events_before_pb = db.load_local_run_score_events(50).unwrap().len();
+    let pb_csv = stats_dir.join("FastDryMap - Challenge - 2026.12.09-12.06.00 Stats.csv");
+    fs::write(
+        &pb_csv,
+        "Kills:,95\nFight Time:,60.0\nTime Remaining:,0.0\nScore:,132.0\n",
+    )
+    .unwrap();
+
+    let pb_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_syncing_pb = false;
+    let mut saw_unavailable_pb = false;
+    let mut saw_fake_dry = false;
+    while Instant::now() < pb_deadline {
+        for ev in rx.drain() {
+            match ev {
+                WorkerEvent::RunSyncStatus {
+                    scenario_name,
+                    stage,
+                    ..
+                } if scenario_name == "FastDryMap" => match stage {
+                    RunSyncStage::SyncingPb { .. } => saw_syncing_pb = true,
+                    RunSyncStage::SyncUnavailable {
+                        expect_pb: true, ..
+                    } => saw_unavailable_pb = true,
+                    _ => {}
+                },
+                WorkerEvent::RunSyncedFeedback { event, .. }
+                    if event.achieved_score == Some(132.0) =>
+                {
+                    saw_fake_dry = true;
+                }
+                _ => {}
+            }
+        }
+        if saw_unavailable_pb {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(saw_unavailable_pb, "unlogged PB CSV should emit SyncUnavailable(expect_pb=true)");
+    assert!(
+        !saw_fake_dry,
+        "failed PB sync must never emit a fake 0-climb RunSyncedFeedback"
+    );
+    assert_eq!(
+        db.load_local_run_score_events(50).unwrap().len(),
+        events_before_pb,
+        "failed PB sync must not pollute score_events with a fake dry run"
+    );
+    let _ = saw_syncing_pb; // may coalesce into SyncUnavailable if fast
 }

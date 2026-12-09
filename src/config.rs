@@ -27,6 +27,14 @@ fn default_autoplay_max_dry_runs() -> u32 {
     3
 }
 
+fn default_autoplay_audio_volume() -> f32 {
+    0.45
+}
+
+fn default_autoplay_rotation_deadline_secs() -> u32 {
+    5
+}
+
 fn default_mouse_dpi() -> u32 {
     800
 }
@@ -64,6 +72,47 @@ where
         _ => 3,
     };
     Ok(parsed.clamp(1, 10))
+}
+
+fn deserialize_autoplay_audio_volume<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let parsed = match val {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32)
+            .unwrap_or_else(default_autoplay_audio_volume),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(default_autoplay_audio_volume),
+        _ => default_autoplay_audio_volume(),
+    };
+    Ok(parsed.clamp(0.0, 1.0))
+}
+
+fn deserialize_autoplay_rotation_deadline_secs<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let parsed = match val {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v.min(u32::MAX as u64) as u32)
+            .unwrap_or_else(default_autoplay_rotation_deadline_secs),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u32>()
+            .unwrap_or_else(|_| default_autoplay_rotation_deadline_secs()),
+        _ => default_autoplay_rotation_deadline_secs(),
+    };
+    Ok(parsed.min(30))
 }
 
 /// Autoplay rotation strategy.
@@ -151,6 +200,26 @@ pub struct AppConfig {
     )]
     pub autoplay_max_dry_runs: u32,
 
+    /// Play subtle non-intrusive audio cues for Autoplay Stay / Syncing / Rotate events
+    /// so minimized fullscreen sessions don't leave you guessing on the post-run screen.
+    #[serde(default = "default_true")]
+    pub autoplay_audio_cues: bool,
+
+    /// Output gain (`0.0..=1.0`) for Autoplay audio cues.
+    #[serde(
+        default = "default_autoplay_audio_volume",
+        deserialize_with = "deserialize_autoplay_audio_volume"
+    )]
+    pub autoplay_audio_volume: f32,
+
+    /// Max seconds after a PB CSV lands that Autoplay is allowed to auto-rotate KovaaK's;
+    /// slower API responses still update SQLite quietly without yanking you mid-run (`0` = off).
+    #[serde(
+        default = "default_autoplay_rotation_deadline_secs",
+        deserialize_with = "deserialize_autoplay_rotation_deadline_secs"
+    )]
+    pub autoplay_rotation_deadline_secs: u32,
+
     #[serde(default = "default_visible_columns")]
     pub visible_columns: Option<Vec<String>>,
 
@@ -196,6 +265,9 @@ impl Default for AppConfig {
             auto_fit_columns: false,
             autoplay_mode: AutoplayMode::default(),
             autoplay_max_dry_runs: default_autoplay_max_dry_runs(),
+            autoplay_audio_cues: true,
+            autoplay_audio_volume: default_autoplay_audio_volume(),
+            autoplay_rotation_deadline_secs: default_autoplay_rotation_deadline_secs(),
             visible_columns: default_visible_columns(),
             column_widths: HashMap::new(),
             hidden_scenarios: Vec::new(),

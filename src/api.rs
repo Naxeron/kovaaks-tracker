@@ -158,11 +158,22 @@ pub fn parse_friends_response_bytes(
     bytes: &[u8],
     username: &str,
 ) -> Result<(Option<UserScore>, Vec<FriendScore>), ApiError> {
+    let (user, friends, _) = parse_friends_response_bytes_with_epoch(bytes, username)?;
+    Ok((user, friends))
+}
+
+/// Same as [`parse_friends_response_bytes`], also returning the user's raw `attributes.epoch`
+/// timestamp (in milliseconds) when present so post-run sync can detect newly uploaded scores.
+pub fn parse_friends_response_bytes_with_epoch(
+    bytes: &[u8],
+    username: &str,
+) -> Result<(Option<UserScore>, Vec<FriendScore>, Option<i64>), ApiError> {
     let parsed: RawFriendsResponse = serde_json::from_slice(bytes)
         .map_err(|e| ApiError::Parse(format!("Invalid friends JSON: {e}")))?;
     let entries = parsed.data.unwrap_or_default();
     let user_lower = username.to_lowercase();
     let mut user_entry = None;
+    let mut user_epoch_ms = None;
     let mut friend_entries = Vec::with_capacity(entries.len());
 
     for entry in entries {
@@ -187,6 +198,7 @@ pub fn parse_friends_response_bytes(
         let score = json_value_to_display_string(entry.score.as_ref());
 
         if name.to_lowercase() == user_lower {
+            user_epoch_ms = epoch_ms;
             user_entry = Some(UserScore {
                 rank,
                 score,
@@ -202,7 +214,7 @@ pub fn parse_friends_response_bytes(
         }
     }
 
-    Ok((user_entry, friend_entries))
+    Ok((user_entry, friend_entries, user_epoch_ms))
 }
 
 /// Fetch and directly parse friends leaderboard entries with optional high priority.
@@ -217,6 +229,32 @@ pub fn kovaaks_get_friends_scores_parsed(
     cancel: &AtomicBool,
     high_priority: bool,
 ) -> Result<(Option<UserScore>, Vec<FriendScore>), ApiError> {
+    let (user, friends, _) = kovaaks_get_friends_scores_parsed_with_epoch(
+        client,
+        token,
+        username,
+        leaderboard_id,
+        timeout,
+        max_retries,
+        cancel,
+        high_priority,
+    )?;
+    Ok((user, friends))
+}
+
+/// Same as [`kovaaks_get_friends_scores_parsed`], also returning the user's raw `attributes.epoch`
+/// timestamp (in milliseconds) when present.
+#[allow(clippy::too_many_arguments)]
+pub fn kovaaks_get_friends_scores_parsed_with_epoch(
+    client: &Client,
+    token: &str,
+    username: &str,
+    leaderboard_id: &str,
+    timeout: Duration,
+    max_retries: usize,
+    cancel: &AtomicBool,
+    high_priority: bool,
+) -> Result<(Option<UserScore>, Vec<FriendScore>, Option<i64>), ApiError> {
     let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/friends";
     let mut headers = kovaaks_base_headers();
     headers.push(("Authorization", format!("Bearer {token}")));
@@ -236,11 +274,11 @@ pub fn kovaaks_get_friends_scores_parsed(
         max_retries,
         cancel,
         high_priority,
-    )?;
+        )?;
     let bytes = resp
         .bytes()
         .map_err(|e| ApiError::Transport(format!("Failed reading friends response: {e}")))?;
-    parse_friends_response_bytes(&bytes, username)
+    parse_friends_response_bytes_with_epoch(&bytes, username)
 }
 
 #[derive(serde::Deserialize)]

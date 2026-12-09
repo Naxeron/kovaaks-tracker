@@ -13,6 +13,7 @@ use super::{
     ActiveTab, AutoplayScope, KovaaksApp, LoginModalState, SettingsModalState, analytics,
     benchmarks, theme, twin,
 };
+use crate::audio::AudioCuePlayer;
 use crate::benchmarks::{
     BenchmarkApiCategory, BenchmarkDefinition, BenchmarkOpportunityReport, BenchmarkRankHistory,
     BenchmarkRankMeta, BenchmarkScenarioDef, BenchmarkTaxonomy, KovaaksCatalogBenchmark,
@@ -432,6 +433,7 @@ impl KovaaksApp {
             password: String::new(),
             jwt_token: None,
             min_entries: config.min_entries,
+            autoplay_rotation_deadline_secs: config.autoplay_rotation_deadline_secs,
             login_lock: Arc::new(Mutex::new(())),
         }));
         let telemetry = TelemetryWorker::spawn(db.clone(), scratch_dir.to_path_buf());
@@ -494,6 +496,9 @@ impl KovaaksApp {
             autoplay_recently_finished: VecDeque::new(),
             autoplay_rotation_count: 0,
             last_autoplay_decision: None,
+            autoplay_sync_status: None,
+            audio_player: AudioCuePlayer::disabled(),
+            last_audio_cue: None,
             next_rank_display: String::new(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),

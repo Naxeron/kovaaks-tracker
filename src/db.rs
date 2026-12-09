@@ -58,6 +58,18 @@ pub struct ScoreCheck {
     pub has_scores: bool,
 }
 
+/// Snapshot of a scenario's last synced leaderboard score & check timestamp for local run classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedLeaderboardScore {
+    pub scenario_name: String,
+    pub rank: Option<i64>,
+    pub score: Option<String>,
+    pub date: Option<String>,
+    pub checked_at: Option<i64>,
+    pub checked_entries: Option<i64>,
+    pub has_scores: Option<bool>,
+}
+
 /// `(lid, entries_at_check, user, friends, checked_at_unix)`
 pub type ScoreCheckBatchItem = (String, i64, Option<UserScore>, Vec<FriendScore>, i64);
 
@@ -727,6 +739,37 @@ impl CacheDb {
         .optional()
     }
 
+    /// Load a single scenario's cached leaderboard score and check metadata for fast local run classification.
+    pub fn load_cached_leaderboard_score(
+        &self,
+        lid: &str,
+    ) -> rusqlite::Result<Option<CachedLeaderboardScore>> {
+        let conn = self.connect()?;
+        conn.query_row(
+            "SELECT s.name, sc.user_rank, sc.user_score, sc.user_date,
+                    chk.checked_at, chk.checked_entries, chk.has_scores
+             FROM scenarios s
+             LEFT JOIN scores sc ON sc.lid = s.lid
+             LEFT JOIN score_checks chk ON chk.lid = s.lid
+             WHERE s.lid = ?1
+             LIMIT 1",
+            [lid],
+            |r| {
+                let has_scores: Option<i64> = r.get(6)?;
+                Ok(CachedLeaderboardScore {
+                    scenario_name: r.get(0)?,
+                    rank: r.get(1)?,
+                    score: r.get(2)?,
+                    date: r.get(3)?,
+                    checked_at: r.get(4)?,
+                    checked_entries: r.get(5)?,
+                    has_scores: has_scores.map(|v| v != 0),
+                })
+            },
+        )
+        .optional()
+    }
+
     /// Ensure cached score-check timestamps belong to `username`; clear them on account switch.
     pub fn reset_score_checks_if_account_changed(&self, username: &str) -> rusqlite::Result<bool> {
         let norm = username.trim().to_ascii_lowercase();
@@ -1139,6 +1182,107 @@ impl CacheDb {
         }
         let mut conn = self.connect()?;
         Self::upsert_scores_and_checks_on_conn_logged(&mut conn, batch, trigger, contexts)
+    }
+
+    /// Record a locally confirmed non-PB (`dry`) run directly into `score_events` using the
+    /// scenario's already-cached leaderboard rank/score, without waiting on KovaaK's API or
+    /// overwriting `score_checks.checked_at`.
+    pub fn record_local_dry_run_event(
+        &self,
+        lid: &str,
+        entries: i64,
+        recorded_at: i64,
+        ctx: &ScoreEventContext,
+    ) -> rusqlite::Result<Option<ScoreEventRecord>> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let prev: Option<(Option<i64>, Option<String>, Option<i64>, String)> = tx
+            .query_row(
+                "SELECT sc.user_rank, sc.user_score, chk.checked_entries, s.name
+                 FROM scenarios s
+                 LEFT JOIN scores sc ON sc.lid = s.lid
+                 LEFT JOIN score_checks chk ON chk.lid = s.lid
+                 WHERE s.lid = ?1",
+                [lid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((Some(rank), Some(score), old_entries, scenario_name)) = prev else {
+            return Ok(None);
+        };
+        if entries < 1 || rank < 1 || rank > entries {
+            return Ok(None);
+        }
+        let new_pts = (entries - rank + 1).max(0);
+        let old_pts = (old_entries.unwrap_or(entries) - rank + 1).max(0);
+        let net_points_delta = new_pts - old_pts;
+        let recent_runs_count = ctx.recent_runs_count.max(1);
+        tx.execute(
+            "INSERT INTO score_events(
+                recorded_at, lid, scenario_name, trigger,
+                entries_before, entries_after, rank_before, rank_after,
+                score_before, score_after, climb_points_delta, net_points_delta,
+                potential_before, expected_pct_before, recent_runs_count, recent_duration_secs,
+                profile_hash, breakdown_before_json, run_filename, achieved_score,
+                run_duration_secs, overhead_secs, queue_rank_before, selection_mode
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+             )",
+            params![
+                recorded_at,
+                lid,
+                scenario_name,
+                "local_run",
+                old_entries,
+                entries,
+                Some(rank),
+                rank,
+                Some(score.as_str()),
+                score.as_str(),
+                0i64,
+                net_points_delta,
+                ctx.potential_before,
+                ctx.expected_pct_before,
+                recent_runs_count as i64,
+                ctx.recent_duration_secs,
+                ctx.profile_hash.as_deref(),
+                ctx.breakdown_before_json.as_deref(),
+                ctx.run_filename.as_deref(),
+                ctx.achieved_score,
+                ctx.run_duration_secs,
+                ctx.overhead_secs,
+                ctx.queue_rank_before.map(|r| r as i64),
+                ctx.selection_mode.as_deref(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(ScoreEventRecord {
+            recorded_at,
+            lid: lid.to_string(),
+            scenario_name,
+            trigger: "local_run".to_string(),
+            entries_before: old_entries,
+            entries_after: entries,
+            rank_before: Some(rank),
+            rank_after: rank,
+            score_before: Some(score.clone()),
+            score_after: score,
+            climb_points_delta: 0,
+            net_points_delta,
+            potential_before: ctx.potential_before,
+            expected_pct_before: ctx.expected_pct_before,
+            recent_runs_count,
+            recent_duration_secs: ctx.recent_duration_secs,
+            profile_hash: ctx.profile_hash.clone(),
+            breakdown_before_json: ctx.breakdown_before_json.clone(),
+            run_filename: ctx.run_filename.clone(),
+            achieved_score: ctx.achieved_score,
+            run_duration_secs: ctx.run_duration_secs,
+            overhead_secs: ctx.overhead_secs,
+            queue_rank_before: ctx.queue_rank_before,
+            selection_mode: ctx.selection_mode.clone(),
+        }))
     }
 
     /// Load the most recent `score_events` rows (newest first).

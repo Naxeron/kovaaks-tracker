@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
+use crate::audio::{AudioCuePlayer, AutoplayAudioCue};
 use crate::benchmarks::{
     BenchmarkDefinition, BenchmarkOpportunityReport, BenchmarkRankHistory, BenchmarkSortMode,
     BenchmarkTaxonomy, EvaluatedBenchmark, KovaaksCatalogBenchmark, ProfileBenchmark,
@@ -53,14 +54,15 @@ use crate::table::{
 use crate::twin::{FriendTwinReport, GlobalHuntMode, GlobalTwinReport, compute_friend_twins};
 use crate::worker::{
     AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
-    LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, SharedAuth,
-    SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver, UiNotifier,
-    WorkerEvent, record_launch_context, spawn_fetch_all, spawn_fetch_benchmark_catalog,
-    spawn_fetch_evxl_catalog, spawn_forget_credentials, spawn_global_twin_hunt,
-    spawn_live_config_watcher, spawn_load_benchmark_rank_history, spawn_load_benchmarks_cache,
-    spawn_load_scenario_history, spawn_load_scenario_top_meta, spawn_next_rank_lookup,
-    spawn_prefetch_benchmark_top_meta, spawn_reload_data, spawn_save_credentials_and_settings,
-    spawn_startup_load, spawn_stats_watcher, spawn_sync_benchmark_difficulties, spawn_zombie_check,
+    LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, RunSyncStage,
+    SharedAuth, SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver,
+    UiNotifier, WorkerEvent, record_launch_context, spawn_fetch_all,
+    spawn_fetch_benchmark_catalog, spawn_fetch_evxl_catalog, spawn_forget_credentials,
+    spawn_global_twin_hunt, spawn_live_config_watcher, spawn_load_benchmark_rank_history,
+    spawn_load_benchmarks_cache, spawn_load_scenario_history, spawn_load_scenario_top_meta,
+    spawn_next_rank_lookup, spawn_prefetch_benchmark_top_meta, spawn_reload_data,
+    spawn_save_credentials_and_settings, spawn_startup_load, spawn_stats_watcher,
+    spawn_sync_benchmark_difficulties, spawn_zombie_check,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -305,6 +307,44 @@ enum SettingsTab {
     BenchmarksDisplay,
 }
 
+#[derive(Debug, Clone)]
+enum AutoplaySyncUiState {
+    SyncingPb {
+        scenario: String,
+        run_seq: u64,
+        started_at: Instant,
+    },
+    UploadDelayed {
+        scenario: String,
+        run_seq: u64,
+    },
+    Unavailable {
+        scenario: String,
+    },
+}
+
+impl AutoplaySyncUiState {
+    fn scenario_name(&self) -> &str {
+        match self {
+            AutoplaySyncUiState::SyncingPb { scenario, .. }
+            | AutoplaySyncUiState::UploadDelayed { scenario, .. }
+            | AutoplaySyncUiState::Unavailable { scenario, .. } => scenario,
+        }
+    }
+}
+
+fn format_score_compact(score: f64) -> String {
+    if !score.is_finite() {
+        return "?".to_string();
+    }
+    if score.fract().abs() < 1e-4 {
+        format!("{score:.0}")
+    } else {
+        let s = format!("{score:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
 #[derive(Default)]
 struct SettingsModalState {
     open: bool,
@@ -325,6 +365,9 @@ struct SettingsModalState {
     autoplay_scope: AutoplayScope,
     autoplay_mode: AutoplayMode,
     autoplay_max_dry_runs: u32,
+    autoplay_audio_cues: bool,
+    autoplay_audio_volume: f32,
+    autoplay_rotation_deadline_secs: u32,
     steam_id: String,
     mouse_dpi: String,
     mouse_dpi_err: Option<String>,
@@ -390,6 +433,9 @@ pub struct KovaaksApp {
     autoplay_recently_finished: VecDeque<String>,
     autoplay_rotation_count: u32,
     last_autoplay_decision: Option<String>,
+    autoplay_sync_status: Option<AutoplaySyncUiState>,
+    audio_player: AudioCuePlayer,
+    last_audio_cue: Option<AutoplayAudioCue>,
 
     // Next rank header display
     next_rank_display: String,
@@ -714,6 +760,7 @@ impl KovaaksApp {
             password: String::new(),
             jwt_token: None,
             min_entries: config.min_entries,
+            autoplay_rotation_deadline_secs: config.autoplay_rotation_deadline_secs,
             login_lock: Arc::new(Mutex::new(())),
         }));
 
@@ -786,6 +833,9 @@ impl KovaaksApp {
             autoplay_recently_finished: VecDeque::new(),
             autoplay_rotation_count: 0,
             last_autoplay_decision: None,
+            autoplay_sync_status: None,
+            audio_player: AudioCuePlayer::new(true),
+            last_audio_cue: None,
             next_rank_display: "Loading...".to_string(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),
@@ -864,6 +914,7 @@ impl KovaaksApp {
             guard.username = self.config.username.clone();
             guard.password = self.password.clone();
             guard.min_entries = self.config.min_entries;
+            guard.autoplay_rotation_deadline_secs = self.config.autoplay_rotation_deadline_secs;
             if account_changed || self.password.is_empty() || self.jwt_token.is_some() {
                 guard.jwt_token = self.jwt_token.clone();
             }
@@ -1462,6 +1513,7 @@ impl KovaaksApp {
             self.autoplay_active = false;
             self.autoplay_scope = AutoplayScope::GlobalTracker;
             self.autoplay_current_scenario = None;
+            self.autoplay_sync_status = None;
             self.status_text = "Benchmark Autoplay OFF".to_string();
             return;
         }
@@ -1696,6 +1748,9 @@ impl KovaaksApp {
             autoplay_scope: self.autoplay_scope,
             autoplay_mode: self.config.autoplay_mode,
             autoplay_max_dry_runs: self.config.autoplay_max_dry_runs,
+            autoplay_audio_cues: self.config.autoplay_audio_cues,
+            autoplay_audio_volume: self.config.autoplay_audio_volume,
+            autoplay_rotation_deadline_secs: self.config.autoplay_rotation_deadline_secs,
             steam_id: self.config.steam_id.clone().unwrap_or_default(),
             mouse_dpi: self.config.mouse_dpi.to_string(),
             mouse_dpi_err: None,
@@ -1749,6 +1804,7 @@ impl KovaaksApp {
             if self.autoplay_current_scenario.as_deref() != Some(name) {
                 self.autoplay_runs_on_current = 0;
                 self.autoplay_dry_runs_on_current = 0;
+                self.autoplay_sync_status = None;
             }
             self.autoplay_current_scenario = Some(name.to_string());
             self.status_text = format!("Autoplay: launching '{name}' - waiting for score...");
@@ -1757,6 +1813,10 @@ impl KovaaksApp {
         }
         log::info!("{}", self.status_text);
         self.sync_potential_snapshot_and_live_state();
+
+        if !self.allow_auto_network {
+            return;
+        }
 
         let uri = format!("{STEAM_LAUNCH_URI_PREFIX}{}", urlencoding::encode(name));
         if let Err(err) = open::that(&uri) {
@@ -1967,6 +2027,7 @@ impl KovaaksApp {
         self.autoplay_current_scenario = Some(next_name.clone());
         self.autoplay_runs_on_current = 0;
         self.autoplay_dry_runs_on_current = 0;
+        self.autoplay_sync_status = None;
         self.select_scenario(next_name.clone());
         if let Some(vis_pos) = self
             .filtered_indices
@@ -2022,7 +2083,157 @@ impl KovaaksApp {
         }
     }
 
-    fn on_smart_autoplay_run_synced(&mut self, ev: &ScoreEventRecord) {
+    fn play_autoplay_cue(&mut self, cue: AutoplayAudioCue) {
+        if !self.config.autoplay_audio_cues {
+            return;
+        }
+        self.last_audio_cue = Some(cue);
+        self.audio_player.play(cue, self.config.autoplay_audio_volume);
+    }
+
+    fn autoplay_sync_badge(&self) -> Option<(String, egui::Color32, bool)> {
+        if !self.autoplay_active {
+            return None;
+        }
+        let cur = self.autoplay_current_scenario.as_deref()?;
+        let state = self.autoplay_sync_status.as_ref()?;
+        if state.scenario_name() != cur {
+            return None;
+        }
+        match state {
+            AutoplaySyncUiState::SyncingPb { started_at, .. } => Some((
+                format!("Syncing PB… {}s", started_at.elapsed().as_secs()),
+                theme::ORANGE,
+                true,
+            )),
+            AutoplaySyncUiState::UploadDelayed { .. } => {
+                Some(("PB delayed · staying".to_string(), theme::ORANGE, false))
+            }
+            AutoplaySyncUiState::Unavailable { .. } => {
+                Some(("Sync unavailable".to_string(), theme::TEXT_SECONDARY, false))
+            }
+        }
+    }
+
+    fn on_run_sync_status(&mut self, scenario_name: &str, run_seq: u64, stage: RunSyncStage) {
+        if !self.autoplay_active || self.config.autoplay_mode != AutoplayMode::SmartRotate {
+            return;
+        }
+        if self.autoplay_current_scenario.as_deref() != Some(scenario_name) {
+            return;
+        }
+
+        match stage {
+            RunSyncStage::IgnoredAborted => {
+                // Keep manual early restarts completely silent (no confusing beep when mashing R).
+                let msg = format!("Autoplay: aborted restart ignored on '{scenario_name}'");
+                self.status_text = msg;
+                log::debug!("{}", self.status_text);
+            }
+            RunSyncStage::SyncingPb {
+                achieved_score,
+                prev_pb,
+                attempt,
+                max_attempts,
+            } => {
+                let already_tracking = matches!(
+                    self.autoplay_sync_status,
+                    Some(AutoplaySyncUiState::SyncingPb {
+                        run_seq: prev_seq,
+                        ..
+                    }) if prev_seq == run_seq
+                );
+                let started_at = match &self.autoplay_sync_status {
+                    Some(AutoplaySyncUiState::SyncingPb {
+                        run_seq: prev_seq,
+                        started_at,
+                        ..
+                    }) if *prev_seq == run_seq => *started_at,
+                    _ => Instant::now(),
+                };
+                if !already_tracking && attempt <= 1 {
+                    self.play_autoplay_cue(AutoplayAudioCue::PbSyncing);
+                }
+                let score_detail = match (achieved_score, prev_pb) {
+                    (Some(s), Some(pb)) => {
+                        format!(" ({} > {})", format_score_compact(s), format_score_compact(pb))
+                    }
+                    (Some(s), None) => format!(" ({})", format_score_compact(s)),
+                    _ => String::new(),
+                };
+                self.autoplay_sync_status = Some(AutoplaySyncUiState::SyncingPb {
+                    scenario: scenario_name.to_string(),
+                    run_seq,
+                    started_at,
+                });
+                self.status_text = format!(
+                    "Autoplay: PB detected on {scenario_name}{score_detail} — syncing rank ({attempt}/{max_attempts})..."
+                );
+            }
+            RunSyncStage::UploadDelayed {
+                achieved_score: _,
+                prev_pb: _,
+                expect_pb,
+            } => {
+                let already_warned = matches!(
+                    self.autoplay_sync_status,
+                    Some(AutoplaySyncUiState::UploadDelayed {
+                        run_seq: prev_seq,
+                        ..
+                    }) if prev_seq == run_seq
+                );
+                if expect_pb {
+                    self.autoplay_dry_runs_on_current = 0;
+                }
+                if !already_warned {
+                    self.play_autoplay_cue(AutoplayAudioCue::SyncWarning);
+                }
+                self.autoplay_sync_status = Some(AutoplaySyncUiState::UploadDelayed {
+                    scenario: scenario_name.to_string(),
+                    run_seq,
+                });
+                let msg = format!(
+                    "Autoplay: PB upload delayed on {scenario_name} — syncing in background (won't interrupt next run)"
+                );
+                self.last_autoplay_decision = Some(msg.clone());
+                self.status_text = msg;
+                log::info!("{}", self.status_text);
+                self.sync_potential_snapshot_and_live_state();
+            }
+            RunSyncStage::SyncUnavailable { reason, expect_pb } => {
+                let already_warned = matches!(
+                    self.autoplay_sync_status,
+                    Some(AutoplaySyncUiState::UploadDelayed {
+                        run_seq: prev_seq,
+                        ..
+                    }) if prev_seq == run_seq
+                );
+                if expect_pb {
+                    self.autoplay_dry_runs_on_current = 0;
+                }
+                if !already_warned {
+                    self.play_autoplay_cue(AutoplayAudioCue::SyncWarning);
+                }
+                self.autoplay_sync_status = Some(AutoplaySyncUiState::Unavailable {
+                    scenario: scenario_name.to_string(),
+                });
+                let msg = format!(
+                    "Autoplay: PB sync unavailable on {scenario_name} ({reason}) — staying"
+                );
+                self.last_autoplay_decision = Some(msg.clone());
+                self.status_text = msg;
+                log::info!("{}", self.status_text);
+                self.sync_potential_snapshot_and_live_state();
+            }
+        }
+    }
+
+    fn on_smart_autoplay_run_synced(
+        &mut self,
+        ev: &ScoreEventRecord,
+        allow_auto_rotate: bool,
+        was_local_dry_fast_path: bool,
+    ) {
         if !self.autoplay_active || self.config.autoplay_mode != AutoplayMode::SmartRotate {
             return;
         }
@@ -2030,6 +2241,32 @@ impl KovaaksApp {
             return;
         };
         if cur != ev.scenario_name {
+            return;
+        }
+
+        if self
+            .autoplay_sync_status
+            .as_ref()
+            .is_some_and(|s| s.scenario_name() == cur)
+        {
+            self.autoplay_sync_status = None;
+        }
+
+        // Late PB sync (past rotation deadline or superseded by a newer run): update counters
+        // cleanly and give a gentle confirmation chime, but NEVER yank KovaaK's mid-run.
+        if !allow_auto_rotate {
+            if ev.climb_points_delta > 0 {
+                self.autoplay_dry_runs_on_current = 0;
+                let msg = format!(
+                    "Autoplay: delayed PB synced on {cur} (+{} pts) — keeping current run",
+                    format_with_commas(ev.climb_points_delta),
+                );
+                self.last_autoplay_decision = Some(msg.clone());
+                self.status_text = msg;
+                log::info!("{}", self.status_text);
+                self.play_autoplay_cue(AutoplayAudioCue::PbSyncedStay);
+                self.sync_potential_snapshot_and_live_state();
+            }
             return;
         }
 
@@ -2071,10 +2308,24 @@ impl KovaaksApp {
         );
 
         match decision {
-            SmartAutoplayDecision::Stay { reason } => {
+            SmartAutoplayDecision::Stay { mut reason } => {
+                if was_local_dry_fast_path
+                    && let Some(score) = ev.achieved_score
+                {
+                    reason = format!(
+                        "{reason} (score {} vs PB {})",
+                        format_score_compact(score),
+                        ev.score_after
+                    );
+                }
                 self.last_autoplay_decision = Some(reason.clone());
                 self.status_text = reason.clone();
                 log::info!("{}", self.status_text);
+                if ev.climb_points_delta > 0 {
+                    self.play_autoplay_cue(AutoplayAudioCue::PbSyncedStay);
+                } else {
+                    self.play_autoplay_cue(AutoplayAudioCue::DryRunStay);
+                }
                 let (lid, q_rank, _) = self.lookup_row_context(&cur);
                 self.log_action(
                     "stay",
@@ -2102,6 +2353,7 @@ impl KovaaksApp {
                 );
                 self.record_recently_finished(&cur);
                 log::info!("{reason}");
+                self.play_autoplay_cue(AutoplayAudioCue::Rotate);
                 let mode = if is_explore { "explore" } else { "auto_top" };
                 self.launch_autoplay_target(next_scenario, Some(reason), mode);
             }
@@ -2116,6 +2368,7 @@ impl KovaaksApp {
             self.status_text =
                 format!("Autoplay: local score detected for '{scenario_name}', advancing...");
             log::info!("{}", self.status_text);
+            self.play_autoplay_cue(AutoplayAudioCue::Rotate);
             self.autoplay_advance();
         }
     }
@@ -2182,12 +2435,14 @@ impl KovaaksApp {
         if next_pos >= list.len() {
             self.autoplay_active = false;
             self.autoplay_current_scenario = None;
+            self.autoplay_sync_status = None;
             self.status_text = "Autoplay: reached end of list, autoplay disabled".to_string();
             return;
         }
 
         let next_name = self.all_rows[list[next_pos]].scenario_name.clone();
         self.autoplay_current_scenario = Some(next_name.clone());
+        self.autoplay_sync_status = None;
         self.select_scenario(next_name.clone());
         if let Some(vis_pos) = self
             .filtered_indices
@@ -2446,7 +2701,12 @@ impl KovaaksApp {
                         self.selected_history_points = points;
                     }
                 }
-                WorkerEvent::RunSyncedFeedback { event, analytics } => {
+                WorkerEvent::RunSyncedFeedback {
+                    event,
+                    analytics,
+                    allow_auto_rotate,
+                    was_local_dry_fast_path,
+                } => {
                     self.analytics = analytics;
                     if !needs_rebuild {
                         self.refresh_next_rank_breakdown();
@@ -2464,8 +2724,20 @@ impl KovaaksApp {
                             rebuilds += 1;
                             needs_rebuild = false;
                         }
-                        self.on_smart_autoplay_run_synced(&event);
+                        self.on_smart_autoplay_run_synced(
+                            &event,
+                            allow_auto_rotate,
+                            was_local_dry_fast_path,
+                        );
                     }
+                }
+                WorkerEvent::RunSyncStatus {
+                    scenario_name,
+                    run_filename: _,
+                    run_seq,
+                    stage,
+                } => {
+                    self.on_run_sync_status(&scenario_name, run_seq, stage);
                 }
                 WorkerEvent::ScoresBatchUpdated {
                     updates,
@@ -3128,6 +3400,7 @@ impl KovaaksApp {
                 let mut menu_set_scope: Option<AutoplayScope> = None;
                 let mut menu_set_mode: Option<AutoplayMode> = None;
                 let mut menu_set_dry: Option<u32> = None;
+                let mut menu_toggle_audio = false;
                 let mut menu_skip = false;
                 let mut menu_stop = false;
 
@@ -3244,6 +3517,21 @@ impl KovaaksApp {
                                 ui.memory_mut(|m| m.close_popup());
                             }
                         }
+                        ui.separator();
+                        if theme::popup_menu_check_item(
+                            ui,
+                            "Audio Cues (minimized)",
+                            self.config.autoplay_audio_cues,
+                            true,
+                        )
+                        .on_hover_text(
+                            "Play subtle tones for Stay / Syncing PB / Rotate while KovaaK's is fullscreen",
+                        )
+                        .clicked()
+                        {
+                            menu_toggle_audio = true;
+                            ui.memory_mut(|m| m.close_popup());
+                        }
                         if self.autoplay_active {
                             ui.separator();
                             if theme::popup_menu_item(ui, "Skip to Next Scenario", true)
@@ -3275,6 +3563,7 @@ impl KovaaksApp {
                     if self.autoplay_active {
                         self.autoplay_active = false;
                         self.autoplay_current_scenario = None;
+                        self.autoplay_sync_status = None;
                         self.status_text = "Autoplay OFF".to_string();
                     } else if self.active_tab == ActiveTab::Benchmarks && has_synced_bench {
                         self.toggle_benchmark_autoplay();
@@ -3364,6 +3653,17 @@ impl KovaaksApp {
                             ui.close_menu();
                         }
                     }
+                    ui.separator();
+                    if ui
+                        .selectable_label(
+                            self.config.autoplay_audio_cues,
+                            "Audio cues (minimized)",
+                        )
+                        .clicked()
+                    {
+                        menu_toggle_audio = true;
+                        ui.close_menu();
+                    }
                 });
 
                 if let Some(scope) = menu_set_scope {
@@ -3395,12 +3695,22 @@ impl KovaaksApp {
                     self.config.autoplay_mode = AutoplayMode::SmartRotate;
                     self.persist_config();
                 }
+                if menu_toggle_audio {
+                    self.config.autoplay_audio_cues = !self.config.autoplay_audio_cues;
+                    self.persist_config();
+                    self.status_text = if self.config.autoplay_audio_cues {
+                        "Autoplay audio cues ON".to_string()
+                    } else {
+                        "Autoplay audio cues OFF".to_string()
+                    };
+                }
                 if menu_skip {
                     self.autoplay_skip_to_next();
                 }
                 if menu_stop {
                     self.autoplay_active = false;
                     self.autoplay_current_scenario = None;
+                    self.autoplay_sync_status = None;
                     self.status_text = "Autoplay OFF".to_string();
                 }
             });
@@ -4005,6 +4315,10 @@ impl KovaaksApp {
         let autoplay_mode = self.config.autoplay_mode;
         let dry_runs = self.autoplay_dry_runs_on_current;
         let max_dry = self.effective_max_dry_runs();
+        let sync_badge = self.autoplay_sync_badge();
+        if sync_badge.as_ref().is_some_and(|(_, _, repaint)| *repaint) {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
         let mut revert_clicked = false;
         let mut dismiss_banner = false;
 
@@ -4102,6 +4416,10 @@ impl KovaaksApp {
                         }
                         if mode_resp.clicked() {
                             *toggle_mode = true;
+                        }
+                        if let Some((ref badge_text, badge_col, _)) = sync_badge {
+                            ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
+                            ui.label(theme::bold_text(badge_text, 11.0, badge_col));
                         }
                         if theme::compact_secondary_button(ui, "Skip", true)
                             .on_hover_text("Rotate immediately to the next top scenario")
@@ -4219,6 +4537,10 @@ impl KovaaksApp {
             .autoplay_current_scenario
             .as_deref()
             .unwrap_or("Waiting for run...");
+        let sync_badge = self.autoplay_sync_badge();
+        if sync_badge.as_ref().is_some_and(|(_, _, repaint)| *repaint) {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
 
         let mut skip_clicked = false;
         let mut stop_clicked = false;
@@ -4254,6 +4576,10 @@ impl KovaaksApp {
                             .color(theme::TEXT_SECONDARY)
                             .size(11.0),
                     );
+                    if let Some((ref badge_text, badge_col, _)) = sync_badge {
+                        ui.label(RichText::new("·").color(theme::TEXT_MUTED).size(11.0));
+                        ui.label(theme::bold_text(badge_text, 11.0, badge_col));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if theme::compact_secondary_button(ui, "Stop", true)
@@ -4276,6 +4602,7 @@ impl KovaaksApp {
         if stop_clicked {
             self.autoplay_active = false;
             self.autoplay_current_scenario = None;
+            self.autoplay_sync_status = None;
             self.status_text = "Autoplay OFF".to_string();
         } else if skip_clicked {
             self.autoplay_skip_to_next();
@@ -5016,6 +5343,7 @@ impl KovaaksApp {
                 if self.autoplay_current_scenario.as_deref() != Some(name.as_str()) {
                     self.autoplay_runs_on_current = 0;
                     self.autoplay_dry_runs_on_current = 0;
+                    self.autoplay_sync_status = None;
                 }
                 self.autoplay_current_scenario = Some(name.clone());
                 self.status_text = format!("Autoplay ON - waiting for score on: {name}");
@@ -6033,10 +6361,104 @@ impl KovaaksApp {
                                     );
                                 });
                             });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Audio cues (minimized):")
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(12.0),
+                                )
+                                .on_hover_text(
+                                    "Subtle tones distinguish Stay (instant local dry run), PB syncing, PB stay, Rotate, and delayed uploads while KovaaK's is fullscreen.",
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::compact_secondary_button(
+                                        ui,
+                                        "Test",
+                                        self.settings_modal.autoplay_audio_cues,
+                                    )
+                                    .on_hover_text("Play a sample Stay chime at the selected volume")
+                                    .clicked()
+                                    {
+                                        self.audio_player.play(
+                                            AutoplayAudioCue::PbSyncedStay,
+                                            self.settings_modal.autoplay_audio_volume,
+                                        );
+                                    }
+                                    let cue_opts: &[(bool, &str, egui::Color32)] = &[
+                                        (true, "On", theme::NEUTRAL_ACCENT),
+                                        (false, "Off", theme::NEUTRAL_ACCENT),
+                                    ];
+                                    theme::segmented_control(
+                                        ui,
+                                        cue_opts,
+                                        &mut self.settings_modal.autoplay_audio_cues,
+                                        true,
+                                    );
+                                });
+                            });
+                            if self.settings_modal.autoplay_audio_cues {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Cue volume:")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let pct = (self.settings_modal.autoplay_audio_volume
+                                            * 100.0)
+                                            .round()
+                                            as u32;
+                                        ui.label(
+                                            RichText::new(format!("{pct}%"))
+                                                .color(theme::TEXT_SECONDARY)
+                                                .size(11.5),
+                                        );
+                                        ui.add_sized(
+                                            [160.0, 18.0],
+                                            egui::Slider::new(
+                                                &mut self.settings_modal.autoplay_audio_volume,
+                                                0.05..=1.0,
+                                            )
+                                            .show_value(false),
+                                        );
+                                    });
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Late-rotate cutoff:")
+                                        .color(if smart_enabled {
+                                            theme::TEXT_SECONDARY
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        })
+                                        .size(12.0),
+                                )
+                                .on_hover_text(
+                                    "If KovaaK's takes longer than this to update a PB, finish syncing quietly in the background instead of yanking you mid-run.",
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let cutoff_opts: &[(u32, &str, egui::Color32)] = &[
+                                        (3, "3s", theme::NEUTRAL_ACCENT),
+                                        (5, "5s", theme::NEUTRAL_ACCENT),
+                                        (8, "8s", theme::NEUTRAL_ACCENT),
+                                        (0, "Off", theme::NEUTRAL_ACCENT),
+                                    ];
+                                    theme::segmented_control(
+                                        ui,
+                                        cutoff_opts,
+                                        &mut self.settings_modal.autoplay_rotation_deadline_secs,
+                                        smart_enabled,
+                                    );
+                                });
+                            });
                             ui.add_space(10.0);
                             ui.label(
                                 RichText::new(if smart_enabled {
-                                    "Smart Rotate stays on a scenario after a PB if strong Climb Score remains, and rotates to the next scenario after consecutive dry runs."
+                                    "Non-PB dry runs resolve immediately from local CSVs (~150ms). New PBs poll KovaaK's for rank without miscounting slow uploads as dry runs."
                                 } else {
                                     "Every Run immediately launches the next scenario in your active queue after every completed local score CSV."
                                 })
@@ -6268,6 +6690,11 @@ impl KovaaksApp {
             next_cfg.autoplay_mode = self.settings_modal.autoplay_mode;
             next_cfg.autoplay_max_dry_runs =
                 self.settings_modal.autoplay_max_dry_runs.clamp(1, 10);
+            next_cfg.autoplay_audio_cues = self.settings_modal.autoplay_audio_cues;
+            next_cfg.autoplay_audio_volume =
+                self.settings_modal.autoplay_audio_volume.clamp(0.0, 1.0);
+            next_cfg.autoplay_rotation_deadline_secs =
+                self.settings_modal.autoplay_rotation_deadline_secs.min(30);
             if self.settings_modal.autoplay_scope == AutoplayScope::GlobalTracker
                 || self.evaluated_benchmark.is_some()
             {
@@ -8804,6 +9231,9 @@ mod tests {
             autoplay_recently_finished: VecDeque::new(),
             autoplay_rotation_count: 0,
             last_autoplay_decision: None,
+            autoplay_sync_status: None,
+            audio_player: AudioCuePlayer::disabled(),
+            last_audio_cue: None,
             next_rank_display: String::new(),
             next_rank_target_points: None,
             next_rank_breakdown: NextRankBreakdown::default(),
@@ -9445,6 +9875,180 @@ mod tests {
                 app.render_settings_modal(ctx);
             });
         }
+
+        app.telemetry.shutdown_and_wait();
+    }
+
+    #[test]
+    fn smart_autoplay_sync_lifecycle_cues_and_late_rotate_guard() {
+        let dir = TempDir::new().unwrap();
+        let mut app = make_headless_app(&dir);
+        app.config.autoplay_mode = AutoplayMode::SmartRotate;
+        app.config.autoplay_max_dry_runs = 3;
+        app.config.autoplay_audio_cues = true;
+        app.autoplay_active = true;
+        app.autoplay_current_scenario = Some("MapA".to_string());
+        app.scenarios = vec![
+            ScenarioRecord {
+                lid: "1".to_string(),
+                name: "MapA".to_string(),
+                entries: 25_000,
+                aim_type: None,
+                popularity_trend: 1.0,
+                new_entries_24h: 10,
+                plays: 100,
+                top_meta: None,
+            },
+            ScenarioRecord {
+                lid: "2".to_string(),
+                name: "MapB".to_string(),
+                entries: 5_000,
+                aim_type: None,
+                popularity_trend: 1.0,
+                new_entries_24h: 10,
+                plays: 100,
+                top_meta: None,
+            },
+        ];
+        app.scores.insert(
+            "1".to_string(),
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: 15_000,
+                    score: "120".to_string(),
+                    date: "2026-12-08".to_string(),
+                }),
+                friends: Vec::new(),
+            },
+        );
+        app.scores.insert(
+            "2".to_string(),
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: 2_500,
+                    score: "80".to_string(),
+                    date: "2026-12-08".to_string(),
+                }),
+                friends: Vec::new(),
+            },
+        );
+        app.rebuild_rows();
+
+        // 1. Aborted restart stays silent and does not touch dry run count.
+        app.on_run_sync_status("MapA", 0, RunSyncStage::IgnoredAborted);
+        assert_eq!(app.autoplay_dry_runs_on_current, 0);
+        assert_eq!(app.last_audio_cue, None);
+
+        // 2. Fast local dry run -> increments dry run to 1/3, plays DryRunStay, stays on MapA.
+        let dry_ev = ScoreEventRecord {
+            recorded_at: 1_760_000_100,
+            lid: "1".to_string(),
+            scenario_name: "MapA".to_string(),
+            trigger: "local_run".to_string(),
+            entries_after: 10_000,
+            rank_before: Some(4_000),
+            rank_after: 4_000,
+            score_before: Some("120".to_string()),
+            score_after: "120".to_string(),
+            climb_points_delta: 0,
+            achieved_score: Some(112.5),
+            ..Default::default()
+        };
+        app.on_smart_autoplay_run_synced(&dry_ev, true, true);
+        assert_eq!(app.autoplay_dry_runs_on_current, 1);
+        assert_eq!(app.autoplay_current_scenario.as_deref(), Some("MapA"));
+        assert_eq!(app.last_audio_cue, Some(AutoplayAudioCue::DryRunStay));
+        assert!(app.status_text.contains("112.5"));
+
+        // 3. PB detected -> SyncingPb attempt 1 plays PbSyncing; retry attempt 2 does not re-trigger cue.
+        app.last_audio_cue = None;
+        app.on_run_sync_status(
+            "MapA",
+            7,
+            RunSyncStage::SyncingPb {
+                achieved_score: Some(128.0),
+                prev_pb: Some(120.0),
+                attempt: 1,
+                max_attempts: 9,
+            },
+        );
+        assert_eq!(app.last_audio_cue, Some(AutoplayAudioCue::PbSyncing));
+        assert!(
+            app.autoplay_sync_badge()
+                .is_some_and(|(lbl, _, repaint)| lbl.starts_with("Syncing PB") && repaint)
+        );
+        app.last_audio_cue = None;
+        app.on_run_sync_status(
+            "MapA",
+            7,
+            RunSyncStage::SyncingPb {
+                achieved_score: Some(128.0),
+                prev_pb: Some(120.0),
+                attempt: 2,
+                max_attempts: 9,
+            },
+        );
+        assert_eq!(app.last_audio_cue, None);
+
+        // 4. UploadDelayed past rotation deadline -> resets dry runs to 0 (never miscounts PB as dry)
+        //    and plays SyncWarning once; subsequent SyncUnavailable for the same run does not double-warn.
+        app.on_run_sync_status(
+            "MapA",
+            7,
+            RunSyncStage::UploadDelayed {
+                achieved_score: Some(128.0),
+                prev_pb: Some(120.0),
+                expect_pb: true,
+            },
+        );
+        assert_eq!(app.autoplay_dry_runs_on_current, 0);
+        assert_eq!(app.last_audio_cue, Some(AutoplayAudioCue::SyncWarning));
+        assert!(
+            app.autoplay_sync_badge()
+                .is_some_and(|(lbl, _, repaint)| lbl.contains("PB delayed") && !repaint)
+        );
+        app.last_audio_cue = None;
+        app.on_run_sync_status(
+            "MapA",
+            7,
+            RunSyncStage::SyncUnavailable {
+                reason: "timeout".to_string(),
+                expect_pb: true,
+            },
+        );
+        assert_eq!(app.autoplay_dry_runs_on_current, 0);
+        assert_eq!(app.last_audio_cue, None);
+
+        // 5. Late PB RunSyncedFeedback (allow_auto_rotate = false) -> clears sync badge, plays
+        //    PbSyncedStay, resets dry runs, and does NOT rotate away from MapA mid-run.
+        let late_pb_ev = ScoreEventRecord {
+            recorded_at: 1_760_000_120,
+            lid: "1".to_string(),
+            scenario_name: "MapA".to_string(),
+            trigger: "local_run".to_string(),
+            entries_after: 10_000,
+            rank_before: Some(4_000),
+            rank_after: 50,
+            score_before: Some("120".to_string()),
+            score_after: "128".to_string(),
+            climb_points_delta: 3_950,
+            achieved_score: Some(128.0),
+            ..Default::default()
+        };
+        app.autoplay_dry_runs_on_current = 2;
+        app.on_smart_autoplay_run_synced(&late_pb_ev, false, false);
+        assert_eq!(app.autoplay_dry_runs_on_current, 0);
+        assert_eq!(app.autoplay_current_scenario.as_deref(), Some("MapA"));
+        assert_eq!(app.last_audio_cue, Some(AutoplayAudioCue::PbSyncedStay));
+        assert!(app.autoplay_sync_badge().is_none());
+
+        // 6. Hitting max_dry_runs (3/3) triggers Rotate cue and switches to MapB.
+        app.autoplay_dry_runs_on_current = 2;
+        app.last_audio_cue = None;
+        app.on_smart_autoplay_run_synced(&dry_ev, true, true);
+        assert_eq!(app.last_audio_cue, Some(AutoplayAudioCue::Rotate));
+        assert_eq!(app.autoplay_current_scenario.as_deref(), Some("MapB"));
+        assert_eq!(app.autoplay_dry_runs_on_current, 0);
 
         app.telemetry.shutdown_and_wait();
     }
