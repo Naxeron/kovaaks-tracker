@@ -363,7 +363,6 @@ struct SettingsModalState {
     refresh_interval_err: Option<String>,
     always_show_total_points: bool,
     auto_fit_columns: bool,
-    auto_tune_potential: bool,
     autoplay_scope: AutoplayScope,
     autoplay_mode: AutoplayMode,
     autoplay_max_dry_runs: u32,
@@ -390,6 +389,7 @@ pub struct KovaaksApp {
     potential_rules: PotentialRules,
     active_profile_hash: String,
     previous_profile_state: Option<(PotentialProfile, Option<String>)>,
+    last_self_saved_profile: Option<PotentialProfile>,
     external_reload_banner: Option<String>,
     potential_snapshot: SharedPotentialSnapshot,
     launch_tracker: SharedLaunchTracker,
@@ -802,6 +802,7 @@ impl KovaaksApp {
             potential_rules,
             active_profile_hash,
             previous_profile_state: None,
+            last_self_saved_profile: None,
             external_reload_banner: None,
             potential_snapshot,
             launch_tracker,
@@ -1753,7 +1754,6 @@ impl KovaaksApp {
             refresh_interval_err: None,
             always_show_total_points: self.config.always_show_total_points,
             auto_fit_columns: self.config.auto_fit_columns,
-            auto_tune_potential: self.config.auto_tune_potential,
             autoplay_scope: self.autoplay_scope,
             autoplay_mode: self.config.autoplay_mode,
             autoplay_max_dry_runs: self.config.autoplay_max_dry_runs,
@@ -1911,6 +1911,7 @@ impl KovaaksApp {
             return;
         };
         let reverted_from = self.active_profile_hash.clone();
+        self.last_self_saved_profile = Some(prev_profile.clone());
         if let Err(err) = save_potential_profile(&self.profile_path, &prev_profile) {
             log::warn!("Could not restore previous potential_profile.json: {err}");
         }
@@ -1954,6 +1955,7 @@ impl KovaaksApp {
     fn apply_climb_preset(&mut self, preset: ClimbPreset) {
         let had_calibration = self.potential_profile.calibration.is_some();
         let profile = preset.apply_to(&self.potential_profile);
+        self.last_self_saved_profile = Some(profile.clone());
         if let Err(err) = save_potential_profile(&self.profile_path, &profile) {
             log::warn!("Could not save preset potential_profile.json: {err}");
         }
@@ -2671,7 +2673,9 @@ impl KovaaksApp {
                     self.maybe_schedule_background_auto_tune();
                 }
                 WorkerEvent::PotentialProfileReloaded { profile, message } => {
-                    if profile != self.potential_profile {
+                    let is_self_echo = profile == self.potential_profile
+                        || self.last_self_saved_profile.as_ref() == Some(&profile);
+                    if !is_self_echo {
                         self.previous_profile_state = Some((
                             self.potential_profile.clone(),
                             self.potential_formula
@@ -2701,9 +2705,9 @@ impl KovaaksApp {
                             None,
                             Some(message.clone()),
                         );
+                        self.status_text = message;
+                        needs_rebuild = true;
                     }
-                    self.status_text = message;
-                    needs_rebuild = true;
                 }
                 WorkerEvent::PotentialFormulaReloaded {
                     formula,
@@ -2765,6 +2769,7 @@ impl KovaaksApp {
                                 .map(|f| f.source().to_string()),
                         ));
                         self.potential_profile = merged;
+                        self.last_self_saved_profile = Some(self.potential_profile.clone());
                         if let Err(err) =
                             save_potential_profile(&self.profile_path, &self.potential_profile)
                         {
@@ -2787,6 +2792,7 @@ impl KovaaksApp {
                         needs_rebuild = true;
                     } else if metadata_changed {
                         self.potential_profile = merged;
+                        self.last_self_saved_profile = Some(self.potential_profile.clone());
                         if let Err(err) =
                             save_potential_profile(&self.profile_path, &self.potential_profile)
                         {
@@ -4438,33 +4444,54 @@ impl KovaaksApp {
         let mut dismiss_banner = false;
 
         if let Some(banner_msg) = self.external_reload_banner.clone() {
+            let banner_w = (avail_w - 18.0).max(120.0);
             Frame::new()
                 .fill(theme::INPUT_BG)
                 .stroke(Stroke::new(1.0_f32, theme::LOG_TEXT))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
-                    ui.set_min_width((avail_w - 18.0).max(120.0));
-                    ui.horizontal(|ui| {
-                        ui.label(theme::bold_text("Live Reload:", 11.0, theme::LOG_TEXT));
-                        ui.label(
-                            RichText::new(&banner_msg)
-                                .color(theme::TEXT_PRIMARY)
-                                .size(11.0),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::secondary_button(ui, "Dismiss", true).clicked() {
+                    ui.set_min_width(banner_w);
+                    ui.set_max_width(banner_w);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(banner_w, 22.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if theme::compact_secondary_button(ui, "Dismiss", true).clicked() {
                                 dismiss_banner = true;
                             }
                             if self.previous_profile_state.is_some()
-                                && theme::secondary_button(ui, "Revert", true)
+                                && theme::compact_secondary_button(ui, "Revert", true)
                                     .on_hover_text("Restore the previous Potential profile/formula")
                                     .clicked()
                             {
                                 revert_clicked = true;
                             }
-                        });
-                    });
+                            let text_w = ui.available_width().max(40.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(text_w);
+                                    ui.label(theme::bold_text(
+                                        "Live Reload:",
+                                        11.0,
+                                        theme::LOG_TEXT,
+                                    ));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&banner_msg)
+                                                .color(theme::TEXT_PRIMARY)
+                                                .size(11.0),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&banner_msg);
+                                },
+                            );
+                        },
+                    );
                 });
             ui.add_space(4.0);
         }
@@ -4474,13 +4501,15 @@ impl KovaaksApp {
             self.external_reload_banner = None;
         }
 
+        let session_w = (avail_w - 18.0).max(120.0);
         Frame::new()
             .fill(theme::INPUT_BG)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_COLOR))
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.set_min_width((avail_w - 18.0).max(120.0));
+                ui.set_min_width(session_w);
+                ui.set_max_width(session_w);
                 let render_left = |ui: &mut egui::Ui,
                                    skip_clicked: &mut bool,
                                    toggle_mode: &mut bool,
@@ -6662,15 +6691,6 @@ impl KovaaksApp {
                                 &mut self.settings_modal.auto_fit_columns,
                                 "Auto fit columns to window (disables resizing)",
                             );
-                            ui.add_space(5.0);
-                            theme::styled_checkbox(
-                                ui,
-                                &mut self.settings_modal.auto_tune_potential,
-                                "Auto-tune empirical Climb Score (LOO & CV-guarded calibration)",
-                            )
-                            .on_hover_text(
-                                "Automatically updates LOO weights on catalog refreshes and CV-guarded capture/overhead every 10 runs without changing your Climb Mode preset.",
-                            );
                                 }
                             }
                         });
@@ -6811,9 +6831,6 @@ impl KovaaksApp {
             next_cfg.refresh_interval = refresh_interval;
             next_cfg.always_show_total_points = self.settings_modal.always_show_total_points;
             next_cfg.auto_fit_columns = self.settings_modal.auto_fit_columns;
-            let enabled_auto_tune = !self.config.auto_tune_potential
-                && self.settings_modal.auto_tune_potential;
-            next_cfg.auto_tune_potential = self.settings_modal.auto_tune_potential;
             next_cfg.autoplay_mode = self.settings_modal.autoplay_mode;
             next_cfg.autoplay_max_dry_runs =
                 self.settings_modal.autoplay_max_dry_runs.clamp(1, 10);
@@ -6848,9 +6865,6 @@ impl KovaaksApp {
                 self.clear_jwt_token();
             }
             self.sync_shared_auth();
-            if enabled_auto_tune {
-                self.maybe_schedule_background_auto_tune();
-            }
 
             self.settings_modal.busy = true;
             self.settings_modal.message = "Saving settings...".to_string();
@@ -7132,10 +7146,7 @@ impl KovaaksApp {
         let mut jump_benchmark: Option<(String, String)> = None;
         let mut fetch_top_meta_lid: Option<(String, bool)> = None;
         let mut open_evxl_scenarios = false;
-        let mut reset_profile = false;
-        let mut open_profile = false;
         let mut close_panel = false;
-        let mut calibrate_profile = false;
 
         let selected_row_idx = self.selected_scenario.as_deref().and_then(|sel| {
             self.all_rows
@@ -7190,7 +7201,7 @@ impl KovaaksApp {
 
                         // Collapsible Model Details footer frees vertical room for sparklines & benchmarks.
                         let footer_h = if self.inspector_model_details_open {
-                            116.0
+                            98.0
                         } else {
                             42.0
                         };
@@ -7974,7 +7985,15 @@ impl KovaaksApp {
                                         .size(10.8),
                                 );
                             }
-                            if let Some(cal_summary) = self.potential_profile.calibration_summary()
+                            if self.auto_tune_in_flight {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Auto-tuning empirical model in background...")
+                                        .color(theme::TEXT_MUTED)
+                                        .size(10.3),
+                                );
+                            } else if let Some(cal_summary) =
+                                self.potential_profile.calibration_summary()
                             {
                                 ui.add_space(2.0);
                                 ui.label(
@@ -7982,62 +8001,13 @@ impl KovaaksApp {
                                         .color(theme::TEXT_MUTED)
                                         .size(10.3),
                                 );
-                            }
-                            ui.add_space(5.0);
-                            let can_auto_tune = !self.auto_tune_in_flight
-                                && (self.played_scenario_count() >= 20
-                                    || self.analytics.local_run_events.len() >= 10);
-                            let tune_lbl = if self.auto_tune_in_flight {
-                                "Tuning..."
                             } else {
-                                "Auto-Tune"
-                            };
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                if theme::compact_secondary_button(ui, tune_lbl, can_auto_tune)
-                                    .on_hover_text(if self.auto_tune_in_flight {
-                                        "Empirical auto-tuning running in the background..."
-                                    } else if can_auto_tune {
-                                        "Auto-tune empirical LOO weights, capture curve & overhead in the background (preserves your Climb Mode)"
-                                    } else {
-                                        "Play >= 20 scenarios or log >= 10 local runs to auto-tune"
-                                    })
-                                    .clicked()
-                                {
-                                    calibrate_profile = true;
-                                }
-                                if theme::compact_secondary_button(ui, "Open JSON", true)
-                                    .on_hover_text("Edit data/potential_profile.json to live-tweak")
-                                    .clicked()
-                                {
-                                    open_profile = true;
-                                }
-                                if theme::compact_secondary_button(ui, "Reset", true)
-                                    .on_hover_text(
-                                        "Reset Climb Mode and empirical calibration to defaults",
-                                    )
-                                    .clicked()
-                                {
-                                    reset_profile = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            let mut auto_tune_enabled = self.config.auto_tune_potential;
-                            if theme::styled_checkbox(
-                                ui,
-                                &mut auto_tune_enabled,
-                                "Auto-tune in background",
-                            )
-                            .on_hover_text(
-                                "Keep LOO weights and CV-guarded capture/overhead tuned automatically without overwriting Climb Mode presets",
-                            )
-                            .changed()
-                            {
-                                self.config.auto_tune_potential = auto_tune_enabled;
-                                self.persist_config();
-                                if auto_tune_enabled {
-                                    self.maybe_schedule_background_auto_tune();
-                                }
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Auto-tunes automatically in background")
+                                        .color(theme::TEXT_MUTED)
+                                        .size(10.3),
+                                );
                             }
                         }
                     });
@@ -8071,27 +8041,6 @@ impl KovaaksApp {
         if let Some(name) = copy_requested {
             ctx.copy_text(name.clone());
             self.status_text = format!("Copied: {name}");
-        }
-        if calibrate_profile {
-            self.trigger_auto_tune(true, true);
-        }
-        if open_profile {
-            if !self.profile_path.exists() {
-                let _ = save_potential_profile(&self.profile_path, &self.potential_profile);
-            }
-            if let Err(err) = open::that(&self.profile_path) {
-                log::warn!("Could not open potential_profile.json: {err}");
-                self.status_text = format!("Profile path: {}", self.profile_path.display());
-            }
-        }
-        if reset_profile {
-            let def = PotentialProfile::default();
-            if let Err(err) = save_potential_profile(&self.profile_path, &def) {
-                log::warn!("Could not reset potential_profile.json: {err}");
-            }
-            self.potential_profile = def;
-            self.status_text = "Reset potential_profile.json to defaults".to_string();
-            self.rebuild_rows();
         }
     }
 }
@@ -8847,8 +8796,6 @@ impl KovaaksApp {
                                     ));
                                 });
                                 ui.add_space(6.0);
-                                let can_auto_tune = self.played_scenario_count() >= 20
-                                    || self.analytics.local_run_events.len() >= 10;
                                 let actions = analytics::render_analytics_view(
                                     ui,
                                     &self.all_rows,
@@ -8857,12 +8804,7 @@ impl KovaaksApp {
                                     self.selected_scenario.as_deref(),
                                     &mut self.opportunity_filter,
                                     &mut self.opportunity_logit_x,
-                                    can_auto_tune,
-                                    self.auto_tune_in_flight,
                                 );
-                                if actions.calibrate_profile {
-                                    self.trigger_auto_tune(true, true);
-                                }
                                 if let Some(name) = actions.select_scenario {
                                     self.select_scenario(name);
                                 }
@@ -9367,6 +9309,7 @@ mod tests {
             potential_rules: PotentialRules::default(),
             active_profile_hash,
             previous_profile_state: None,
+            last_self_saved_profile: None,
             external_reload_banner: None,
             potential_snapshot: Arc::new(RwLock::new(HashMap::new())),
             launch_tracker: Arc::new(RwLock::new(HashMap::new())),
@@ -9725,21 +9668,31 @@ mod tests {
         assert!(app.external_reload_banner.is_some());
         assert_ne!(app.active_profile_hash, orig_hash);
 
-        // Render headlessly with the revert toast banner active.
+        // Render headlessly with an extra-long Live Reload banner active and verify it never
+        // overflows the CentralPanel width (keeping Dismiss/Revert & table columns on-screen).
+        app.external_reload_banner = Some(
+            "Reloaded Max Velocity — Auto-tuned: token_ridge_lambda=8, friend_prior_precision=0.06, friend_slope_shrinkage=0.9, friend_corr_damping=0, friend_var_floor=0.02, unplayed_capture_rate=0.793, capture_logit_center=2.05, capture_scale=0.36, duration_overhead_secs=30.5".to_string(),
+        );
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::Vec2::new(1000.0, 600.0),
+                egui::Vec2::new(900.0, 600.0),
             )),
             ..Default::default()
         };
+        let mut rendered_width = 0.0_f32;
         let _ = ctx.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 app.render_session_assistant_bar(ui);
+                rendered_width = ui.min_rect().width();
             });
         });
+        assert!(
+            rendered_width <= 900.0,
+            "Long Live Reload banner must truncate instead of expanding CentralPanel width (got {rendered_width}px)"
+        );
 
         // Clicking Revert restores previous profile, clears banner, and persists to TempDir.
         app.revert_last_external_reload();
@@ -9748,6 +9701,14 @@ mod tests {
         assert_eq!(app.active_profile_hash, orig_hash);
         let disk_prof = load_potential_profile(&app.profile_path).unwrap();
         assert_eq!(disk_prof, orig_profile);
+
+        // File-watcher echo of our own saved profile must not re-open the Live Reload banner.
+        let echo_rebuilds = app.drain_worker_events(vec![WorkerEvent::PotentialProfileReloaded {
+            profile: orig_profile.clone(),
+            message: "Reloaded potential_profile.json".to_string(),
+        }]);
+        assert_eq!(echo_rebuilds, 0);
+        assert!(app.external_reload_banner.is_none());
 
         // Clean shutdown flushes live_state.json + experiments.jsonl into TempDir.
         app.telemetry.shutdown_and_wait();

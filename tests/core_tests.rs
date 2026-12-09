@@ -3160,8 +3160,6 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
                             Some("beanTS"),
                             &mut filter,
                             &mut logit_x,
-                            true,
-                            false,
                         );
                         paint_popularity_sparkline(ui, &hist_pts, 150, 120.0);
                     });

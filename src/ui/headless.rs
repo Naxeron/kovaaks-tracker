@@ -460,6 +460,7 @@ impl KovaaksApp {
             potential_rules,
             active_profile_hash,
             previous_profile_state: None,
+            last_self_saved_profile: None,
             external_reload_banner: None,
             potential_snapshot: Arc::new(RwLock::new(HashMap::new())),
             launch_tracker: Arc::new(RwLock::new(HashMap::new())),

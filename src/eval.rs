@@ -1432,10 +1432,22 @@ pub fn auto_tune_profile(
         });
     }
 
+    let mut note_parts = Vec::new();
+    if stage1_ran && loo_scenarios > 0 {
+        note_parts.push(format!("{} LOO", format_with_commas(loo_scenarios as i64)));
+    }
+    if stage2_ran && replay_runs > 0 {
+        note_parts.push(format!(
+            "{replay_runs} runs · ovh {:.0}s · +{:.2} dL",
+            best.duration_overhead_secs, best.capture_logit_center
+        ));
+    }
     best.note = Some(if changed_fields.is_empty() {
-        "Auto-tune confirmed current empirical parameters are locally optimal".to_string()
+        "Auto-tune confirmed parameters optimal".to_string()
+    } else if !note_parts.is_empty() {
+        format!("Auto-tuned ({})", note_parts.join(" · "))
     } else {
-        format!("Auto-tuned: {}", changed_fields.join(", "))
+        format!("Auto-tuned ({} params)", changed_fields.len())
     });
     best = best.sanitized();
 
