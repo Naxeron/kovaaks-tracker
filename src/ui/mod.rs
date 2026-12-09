@@ -322,6 +322,7 @@ struct SettingsModalState {
     refresh_interval_err: Option<String>,
     always_show_total_points: bool,
     auto_fit_columns: bool,
+    autoplay_scope: AutoplayScope,
     autoplay_mode: AutoplayMode,
     autoplay_max_dry_runs: u32,
     steam_id: String,
@@ -1692,6 +1693,7 @@ impl KovaaksApp {
             refresh_interval_err: None,
             always_show_total_points: self.config.always_show_total_points,
             auto_fit_columns: self.config.auto_fit_columns,
+            autoplay_scope: self.autoplay_scope,
             autoplay_mode: self.config.autoplay_mode,
             autoplay_max_dry_runs: self.config.autoplay_max_dry_runs,
             steam_id: self.config.steam_id.clone().unwrap_or_default(),
@@ -2905,12 +2907,12 @@ impl KovaaksApp {
     fn render_header(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
         let compact = avail_w < 920.0;
-        let title_size = if compact { 16.0 } else { 20.0 };
-        let title_gap = if compact { 5.0 } else { 12.0 };
+        let title_size = if compact { 15.0 } else { 20.0 };
+        let title_gap = if compact { 3.0 } else { 12.0 };
         let brand_title = if compact {
-            "KovaaKs Tracker"
+            "KovaaK's Tracker"
         } else {
-            "KovaaKs Scenario Tracker"
+            "KovaaK's Scenario Tracker"
         };
         ui.allocate_ui_with_layout(
             Vec2::new(avail_w, 28.0),
@@ -3076,16 +3078,16 @@ impl KovaaksApp {
                 } else if let Some(ref bname) = bench_name_opt {
                     if self.active_tab == ActiveTab::Benchmarks {
                         format!(
-                            "Start Autoplay inside {bname} (ordered by Push Queue) — right-click or use ▾ for options"
+                            "Start Autoplay inside {bname} (ordered by Push Queue) — right-click or use the options menu"
                         )
                     } else {
                         match self.config.autoplay_mode {
                             AutoplayMode::SmartRotate => format!(
-                                "Start Smart Rotate (rotates after {} dry runs or PB drop) — right-click or use ▾ for options",
+                                "Start Smart Rotate (rotates after {} dry runs or PB drop) — right-click or use the options menu",
                                 self.config.autoplay_max_dry_runs
                             ),
                             AutoplayMode::EveryRun => {
-                                "Start Every Run (advances after every score CSV) — right-click or use ▾ for options"
+                                "Start Every Run (advances after every score CSV) — right-click or use the options menu"
                                     .to_string()
                             }
                         }
@@ -3093,11 +3095,11 @@ impl KovaaksApp {
                 } else {
                     match self.config.autoplay_mode {
                         AutoplayMode::SmartRotate => format!(
-                            "Smart Rotate (auto-rotates after {} dry runs or PB drop) — right-click or use ▾ for options",
+                            "Smart Rotate (auto-rotates after {} dry runs or PB drop) — right-click or use the options menu",
                             self.config.autoplay_max_dry_runs
                         ),
                         AutoplayMode::EveryRun => {
-                            "Every Run (advances after every score CSV) — right-click or use ▾ for options"
+                            "Every Run (advances after every score CSV) — right-click or use the options menu"
                                 .to_string()
                         }
                     }
@@ -3181,10 +3183,11 @@ impl KovaaksApp {
                             let is_smart = self.config.autoplay_mode == AutoplayMode::SmartRotate;
                             if theme::popup_menu_check_item(
                                 ui,
-                                "Smart Rotate (recommended)",
+                                "Smart Rotate",
                                 is_smart,
                                 true,
                             )
+                            .on_hover_text("Stays after a PB if strong Climb Score remains; rotates after dry runs")
                             .clicked()
                             {
                                 menu_set_mode = Some(AutoplayMode::SmartRotate);
@@ -3192,10 +3195,11 @@ impl KovaaksApp {
                             }
                             if theme::popup_menu_check_item(
                                 ui,
-                                "Every Run (classic sweep)",
+                                "Every Run",
                                 !is_smart,
                                 true,
                             )
+                            .on_hover_text("Advances to the next scenario after every completed local CSV")
                             .clicked()
                             {
                                 menu_set_mode = Some(AutoplayMode::EveryRun);
@@ -3211,9 +3215,9 @@ impl KovaaksApp {
                                 let sel = self.config.autoplay_max_dry_runs == n;
                                 if theme::popup_menu_check_item(
                                     ui,
-                                    &format!("{n} runs without PB"),
+                                    &format!("{n} runs"),
                                     sel,
-                                    true,
+                                    is_smart,
                                 )
                                 .clicked()
                                 {
@@ -3576,7 +3580,13 @@ impl KovaaksApp {
                         .on_hover_text(
                             "Maximum remaining global leaderboard points if you ranked #1 on every listed scenario (separate from Climb Score)",
                         );
-                        ui.add_space(14.0);
+                        ui.add_space(6.0);
+                        let (d1, _) = ui.allocate_exact_size(Vec2::new(1.0, 13.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [d1.center_top(), d1.center_bottom()],
+                            Stroke::new(1.0_f32, theme::BORDER_COLOR),
+                        );
+                        ui.add_space(6.0);
 
                         ui.label(theme::bold_text(&pts_display, 12.0, theme::TEXT_PRIMARY));
                         ui.label(
@@ -3584,7 +3594,13 @@ impl KovaaksApp {
                                 .color(theme::TEXT_SECONDARY)
                                 .size(12.0),
                         );
-                        ui.add_space(14.0);
+                        ui.add_space(6.0);
+                        let (d2, _) = ui.allocate_exact_size(Vec2::new(1.0, 13.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [d2.center_top(), d2.center_bottom()],
+                            Stroke::new(1.0_f32, theme::BORDER_COLOR),
+                        );
+                        ui.add_space(6.0);
 
                         let val_resp = ui.add(
                             egui::Label::new(build_next_rank_job(12.0))
@@ -4519,14 +4535,6 @@ impl KovaaksApp {
                                             .input(|i| i.pointer.interact_pos())
                                             .or_else(|| Some(cell_rect.left_bottom()));
                                     }
-                                    let x = cell_rect.left() + 0.5;
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::pos2(x, cell_rect.top()),
-                                            egui::pos2(x, cell_rect.bottom()),
-                                        ],
-                                        Stroke::new(1.0_f32, theme::GRID_LINE),
-                                    );
                                 });
                             }
                         })
@@ -4754,14 +4762,6 @@ impl KovaaksApp {
                                             [
                                                 egui::pos2(cell_rect.left(), bottom_y),
                                                 egui::pos2(cell_rect.right(), bottom_y),
-                                            ],
-                                            grid_stroke,
-                                        );
-                                        let x = cell_rect.left() + 0.5;
-                                        ui.painter().line_segment(
-                                            [
-                                                egui::pos2(x, cell_rect.top()),
-                                                egui::pos2(x, cell_rect.bottom()),
                                             ],
                                             grid_stroke,
                                         );
@@ -5444,30 +5444,42 @@ impl KovaaksApp {
                 let half_col_w = ((content_w - col_gap) * 0.5).max(120.0);
                 let half_input_w = (half_col_w - 16.0).max(80.0);
 
-                ui.add_enabled_ui(!self.settings_modal.busy, |ui| {
-                    match self.settings_modal.active_tab {
-                        SettingsTab::AccountData => {
-                            ui.label(theme::bold_text("ACCOUNT", 11.0, theme::TEXT_SECONDARY));
-                            ui.add_space(4.0);
+                // Keep a consistent body height across all 3 tabs so the tab strip and Cancel/Save
+                // footer never jump vertically under the user's cursor when switching tabs.
+                const SETTINGS_BODY_MIN_H: f32 = 436.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(content_w, SETTINGS_BODY_MIN_H),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_height(SETTINGS_BODY_MIN_H);
+                        ui.add_enabled_ui(!self.settings_modal.busy, |ui| {
+                            match self.settings_modal.active_tab {
+                                SettingsTab::AccountData => {
+                                    ui.label(theme::bold_text(
+                                        "ACCOUNT",
+                                        11.0,
+                                        theme::TEXT_SECONDARY,
+                                    ));
+                                    ui.add_space(4.0);
 
-                            ui.label(
-                                RichText::new("KovaaKs Username")
-                                    .color(theme::TEXT_SECONDARY)
-                                    .size(12.0),
-                            );
-                            ui.add_space(2.0);
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.settings_modal.username)
-                                    .desired_width(full_input_w)
-                                    .margin(Margin::symmetric(8, 6)),
-                            );
-                            ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("KovaaK's Username")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.settings_modal.username)
+                                            .desired_width(full_input_w)
+                                            .margin(Margin::symmetric(8, 6)),
+                                    );
+                                    ui.add_space(8.0);
 
-                            ui.label(
-                                RichText::new("KovaaKs Password")
-                                    .color(theme::TEXT_SECONDARY)
-                                    .size(12.0),
-                            );
+                                    ui.label(
+                                        RichText::new("KovaaK's Password")
+                                            .color(theme::TEXT_SECONDARY)
+                                            .size(12.0),
+                                    );
                             ui.add_space(2.0);
                             let placeholder = if has_saved_pw && same_user {
                                 "Leave blank to keep current password"
@@ -5580,6 +5592,7 @@ impl KovaaksApp {
                             ui.add_space(4.0);
 
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
                                 ui.label(
                                     RichText::new("Stats Folder")
                                         .color(theme::TEXT_SECONDARY)
@@ -5589,34 +5602,55 @@ impl KovaaksApp {
                                     expand_user_path(self.settings_modal.stats_dir.trim());
                                 let exists = !self.settings_modal.stats_dir.trim().is_empty()
                                     && expanded_stats.is_dir();
+                                theme::paint_status_icon(ui, exists, 12.0);
                                 ui.label(
-                                    RichText::new(if exists {
-                                        "✓ Found"
-                                    } else {
-                                        "✗ Not found"
-                                    })
-                                    .color(if exists {
-                                        theme::AUTOPLAY_GREEN
-                                    } else {
-                                        theme::ORANGE
-                                    })
-                                    .size(11.0),
+                                    RichText::new(if exists { "Found" } else { "Not found" })
+                                        .color(if exists {
+                                            theme::AUTOPLAY_GREEN
+                                        } else {
+                                            theme::ORANGE
+                                        })
+                                        .size(11.0),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     if theme::compact_menu_action(ui, "Auto-detect", true)
                                         .on_hover_text("Fill default Steam KovaaK's stats directory")
                                         .clicked()
                                     {
                                         self.settings_modal.stats_dir = default_stats_dir();
                                     }
+                                    let open_target = if exists {
+                                        Some(expanded_stats.clone())
+                                    } else {
+                                        expanded_stats
+                                            .parent()
+                                            .filter(|p| p.is_dir())
+                                            .map(PathBuf::from)
+                                    };
+                                    if theme::compact_menu_action(ui, "Open", open_target.is_some())
+                                        .on_hover_text(if exists {
+                                            "Open this stats folder in your file manager"
+                                        } else {
+                                            "Open parent folder in your file manager to locate stats/"
+                                        })
+                                        .clicked()
+                                        && let Some(dir) = open_target
+                                    {
+                                        let _ = open::that(dir);
+                                    }
                                 });
                             });
                             ui.add_space(2.0);
-                            ui.add(
+                            let full_stats_tip = self.settings_modal.stats_dir.clone();
+                            let stats_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.settings_modal.stats_dir)
                                     .desired_width(full_input_w)
                                     .margin(Margin::symmetric(8, 6)),
                             );
+                            if !full_stats_tip.trim().is_empty() {
+                                stats_resp.on_hover_text(full_stats_tip);
+                            }
                             ui.add_space(8.0);
 
                             ui.horizontal_top(|ui| {
@@ -5702,6 +5736,38 @@ impl KovaaksApp {
                         SettingsTab::Autoplay => {
                             ui.label(theme::bold_text("AUTOPLAY", 11.0, theme::TEXT_SECONDARY));
                             ui.add_space(6.0);
+                            let has_synced_bench = self.evaluated_benchmark.is_some();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Queue Scope:")
+                                        .color(theme::TEXT_SECONDARY)
+                                        .size(12.0),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let scope_opts: &[(AutoplayScope, &str, egui::Color32)] = &[
+                                        (
+                                            AutoplayScope::GlobalTracker,
+                                            "Tracker Queue",
+                                            theme::NEUTRAL_ACCENT,
+                                        ),
+                                        (
+                                            AutoplayScope::ActiveBenchmark,
+                                            "Active Benchmark",
+                                            theme::NEUTRAL_ACCENT,
+                                        ),
+                                    ];
+                                    let scope_enabled = has_synced_bench
+                                        || self.settings_modal.autoplay_scope
+                                            == AutoplayScope::ActiveBenchmark;
+                                    theme::segmented_control(
+                                        ui,
+                                        scope_opts,
+                                        &mut self.settings_modal.autoplay_scope,
+                                        scope_enabled,
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Rotation Mode:")
@@ -5769,7 +5835,7 @@ impl KovaaksApp {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(
-                                    "Tip: Switch between Tracker Queue and Active Benchmark anytime from the chevron menu next to Autoplay in the top bar.",
+                                    "Quick access: you can also change Queue Scope, Rotation Mode, and Dry Runs anytime from the Autoplay chevron menu in the top bar.",
                                 )
                                 .color(theme::TEXT_MUTED)
                                 .size(11.0),
@@ -5848,9 +5914,11 @@ impl KovaaksApp {
                                 &mut self.settings_modal.auto_fit_columns,
                                 "Auto fit columns to window (disables resizing)",
                             );
-                        }
-                    }
-                });
+                                }
+                            }
+                        });
+                    },
+                );
 
                 if !self.settings_modal.busy
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -5968,6 +6036,11 @@ impl KovaaksApp {
             next_cfg.autoplay_mode = self.settings_modal.autoplay_mode;
             next_cfg.autoplay_max_dry_runs =
                 self.settings_modal.autoplay_max_dry_runs.clamp(1, 10);
+            if self.settings_modal.autoplay_scope == AutoplayScope::GlobalTracker
+                || self.evaluated_benchmark.is_some()
+            {
+                self.autoplay_scope = self.settings_modal.autoplay_scope;
+            }
             next_cfg.steam_id = clean_steam_id;
             next_cfg.mouse_dpi = mouse_dpi;
             let _ = self.db.set_meta("mouse_dpi", &mouse_dpi.to_string());
@@ -6085,7 +6158,7 @@ impl KovaaksApp {
 
         let mut close_now = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let screen = ctx.screen_rect();
-        let modal_w = 680.0_f32.min((screen.width() - 32.0).max(320.0));
+        let modal_w = 700.0_f32.min((screen.width() - 32.0).max(320.0));
         let inner_w = modal_w - 36.0;
         let two_col = inner_w >= 540.0;
 
@@ -6135,9 +6208,10 @@ impl KovaaksApp {
                         ("1 – 4", "Switch tabs (Tracker–Benchmarks)"),
                         ("/ or Ctrl+F", "Focus Tracker search"),
                         ("I", "Toggle Scenario Inspector"),
-                        ("↑ / ↓", "Move scenario selection"),
+                        ("L", "Toggle Activity Log drawer"),
+                        ("↑ / ↓", "Move selection (Tracker / Bench)"),
                         ("Enter", "Launch selected scenario"),
-                        ("F5", "Refresh (Shift+Click: full sweep)"),
+                        ("F5", "Refresh (Shift+F5: full sweep)"),
                         ("Ctrl+,", "Open Settings"),
                         ("?", "Toggle Help reference"),
                         ("Esc", "Close dialog or clear search"),
@@ -6218,10 +6292,12 @@ impl KovaaksApp {
                         ui.spacing_mut().item_spacing.x = gap;
                         ui.vertical(|ui| {
                             ui.set_width(left_w);
+                            ui.set_max_width(left_w);
                             render_shortcuts(ui);
                         });
                         ui.vertical(|ui| {
                             ui.set_width(right_w);
+                            ui.set_max_width(right_w);
                             render_glossary(ui);
                         });
                     });
@@ -6519,18 +6595,23 @@ impl KovaaksApp {
                                 );
 
                                 if !bd.matched_subtags.is_empty() {
-                                    ui.add_space(3.0);
+                                    ui.add_space(2.0);
+                                    let formatted_tags: Vec<String> = bd
+                                        .matched_subtags
+                                        .iter()
+                                        .map(|t| format_subtag_display(t))
+                                        .collect();
                                     ui.label(
                                         RichText::new(format!(
                                             "Tags: {}",
-                                            bd.matched_subtags.join(", ")
+                                            formatted_tags.join(" · ")
                                         ))
                                         .color(theme::TEXT_MUTED)
                                         .size(10.5),
                                     );
                                 }
 
-                                ui.add_space(7.0);
+                                ui.add_space(5.0);
                                 ui.label(theme::bold_text(
                                     "DRIVERS & MODIFIERS",
                                     10.5,
@@ -6916,7 +6997,7 @@ impl KovaaksApp {
                                 }
 
                                 // Top-100 Sensitivity (`cm/360`) Boxplot (cached in SQLite, on-demand fetch)
-                                ui.add_space(10.0);
+                                ui.add_space(16.0);
                                 let published_meta = self
                                     .scenarios
                                     .iter()
@@ -7194,6 +7275,27 @@ fn format_pct_precise(pct: f64) -> String {
     }
 }
 
+fn format_subtag_display(raw: &str) -> String {
+    match raw {
+        "180_360" => "180/360".to_string(),
+        "1w_ww" => "1w/ww".to_string(),
+        "lg_midrange" => "LG / Midrange".to_string(),
+        "ts" | "target_switch" => "Target Switch".to_string(),
+        other => other
+            .split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
 fn inspector_kv_tip(
     ui: &mut egui::Ui,
     label: &str,
@@ -7202,7 +7304,7 @@ fn inspector_kv_tip(
     tooltip: &str,
 ) {
     let w = ui.available_width().max(120.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 16.5), Sense::hover());
     if resp.hovered() {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(3), theme::SURFACE_HOVER);
@@ -7730,10 +7832,13 @@ impl KovaaksApp {
             return;
         }
 
-        // F5 -> manual refresh.
-        if !self.fetch_in_progress && ctx.input(|i| i.key_pressed(egui::Key::F5)) {
+        // F5 -> manual refresh; Shift+F5 -> full sweep.
+        let (f5_pressed, f5_shift) = ctx.input(|i| (i.key_pressed(egui::Key::F5), i.modifiers.shift));
+        if !self.fetch_in_progress && f5_pressed {
             if self.config.username.trim().is_empty() || self.password.is_empty() {
                 self.open_login_modal();
+            } else if f5_shift {
+                self.start_fetch(FetchMode::ForceFull);
             } else {
                 self.start_fetch(FetchMode::ManualRefresh);
             }
@@ -7759,7 +7864,7 @@ impl KovaaksApp {
             return;
         }
 
-        let (num1, num2, num3, num4, key_i, key_up, key_down, key_enter) = ctx.input(|i| {
+        let (num1, num2, num3, num4, key_i, key_l, key_up, key_down, key_enter) = ctx.input(|i| {
             let plain = !i.modifiers.ctrl && !i.modifiers.command && !i.modifiers.alt;
             (
                 plain && i.key_pressed(egui::Key::Num1),
@@ -7767,6 +7872,7 @@ impl KovaaksApp {
                 plain && i.key_pressed(egui::Key::Num3),
                 plain && i.key_pressed(egui::Key::Num4),
                 plain && i.key_pressed(egui::Key::I),
+                plain && i.key_pressed(egui::Key::L),
                 plain && i.key_pressed(egui::Key::ArrowUp),
                 plain && i.key_pressed(egui::Key::ArrowDown),
                 plain && i.key_pressed(egui::Key::Enter),
@@ -7785,6 +7891,8 @@ impl KovaaksApp {
             if self.benchmark_rank_history_runs.is_empty() {
                 self.request_active_benchmark_rank_history();
             }
+        } else if key_l {
+            self.log_open = !self.log_open;
         } else if self.active_tab == ActiveTab::Tracker {
             if key_i {
                 self.inspector_open = !self.inspector_open;
@@ -8057,6 +8165,11 @@ impl KovaaksApp {
                                     self.recompute_active_benchmark();
                                 } else if hist_filter_changed {
                                     self.recompute_benchmark_rank_history();
+                                }
+
+                                if actions.open_settings_data {
+                                    self.open_settings_modal();
+                                    self.settings_modal.active_tab = SettingsTab::AccountData;
                                 }
 
                                 if !actions.sync_benchmark_ids.is_empty()

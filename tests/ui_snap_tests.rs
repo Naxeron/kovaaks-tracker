@@ -992,3 +992,144 @@ fn p2_settings_tabs_help_modal_tracker_filters_and_benchmarks_polish() {
 
     harness.state_mut().shutdown_background();
 }
+
+#[test]
+fn critique_pass_visual_craft_settings_stability_shortcuts_and_slim_hero() {
+    let scratch = TempDir::new().unwrap();
+    let mut harness = build_cpu_harness(&scratch, Vec2::new(1200.0, 800.0));
+    harness.run_steps(3);
+
+    // 1. Pressing `L` toggles the Activity Log drawer cleanly from any tab.
+    assert!(!harness.state().is_log_open());
+    press_key(&mut harness, Key::L);
+    assert!(harness.state().is_log_open(), "`L` should open Activity Log");
+    press_key(&mut harness, Key::L);
+    assert!(!harness.state().is_log_open(), "`L` should close Activity Log");
+
+    // 2. Settings modal stays vertically locked (no tab-bar or Cancel/Save jump) across all 3 tabs
+    //    and exposes unified Queue Scope on the Autoplay tab.
+    let settings_btn = find_node(&harness, "Settings").expect("Settings button should exist");
+    click_pos(&mut harness, settings_btn.rect.center());
+    assert!(harness.state().is_settings_modal_open());
+    let tab_y_account = find_node(&harness, "Account & Data")
+        .expect("Account & Data tab should exist")
+        .rect
+        .top();
+    let save_y_account = find_node(&harness, "Save")
+        .expect("Save button should exist")
+        .rect
+        .top();
+
+    let autoplay_tab = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.label.as_deref() == Some("Autoplay") && n.rect.top() > 100.0)
+        .expect("Settings Autoplay tab should exist");
+    click_pos(&mut harness, autoplay_tab.rect.center());
+    assert!(
+        find_node(&harness, "Tracker Queue").is_some(),
+        "Settings Autoplay tab should expose Queue Scope control"
+    );
+    let tab_y_autoplay = find_node(&harness, "Account & Data").unwrap().rect.top();
+    let save_y_autoplay = find_node(&harness, "Save").unwrap().rect.top();
+    assert!(
+        (tab_y_account - tab_y_autoplay).abs() < 1.5
+            && (save_y_account - save_y_autoplay).abs() < 1.5,
+        "Settings modal jumped vertically on Autoplay tab (tab {tab_y_account:.1}->{tab_y_autoplay:.1}, save {save_y_account:.1}->{save_y_autoplay:.1})"
+    );
+
+    let bench_tab = find_node(&harness, "Benchmarks & Display").unwrap();
+    click_pos(&mut harness, bench_tab.rect.center());
+    let tab_y_bench = find_node(&harness, "Account & Data").unwrap().rect.top();
+    let save_y_bench = find_node(&harness, "Save").unwrap().rect.top();
+    assert!(
+        (tab_y_account - tab_y_bench).abs() < 1.5 && (save_y_account - save_y_bench).abs() < 1.5,
+        "Settings modal jumped vertically on Benchmarks & Display tab"
+    );
+    press_key(&mut harness, Key::Escape);
+    assert!(!harness.state().is_settings_modal_open());
+
+    // 3. Help modal fits all shortcut rows and Close button strictly inside its frame.
+    let help_btn = find_node(&harness, "Help").expect("Help button should exist");
+    click_pos(&mut harness, help_btn.rect.center());
+    assert!(harness.state().is_help_modal_open());
+    assert!(find_node(&harness, "Toggle Activity Log drawer").is_some());
+    let close_btn = find_node(&harness, "Close").expect("Help Close button should exist");
+    assert!(
+        close_btn.rect.right() <= 960.0,
+        "Help Close button should not clip past modal edge (right={:.1})",
+        close_btn.rect.right()
+    );
+    press_key(&mut harness, Key::Escape);
+
+    // 4. Analytics exposes neutral Linear | Tail segmented control and visible calibration legend.
+    press_key(&mut harness, Key::Num2);
+    assert_eq!(harness.state().active_tab(), ActiveTab::Analytics);
+    assert!(find_node(&harness, "Linear").is_some());
+    assert!(find_node(&harness, "Tail").is_some());
+    let cal_legend = find_node(&harness, "First-run unplayed")
+        .expect("Calibration 3-dot legend should be visible above the fold");
+    assert!(
+        cal_legend.rect.bottom() <= 775.0,
+        "Calibration legend should sit inside the 800px viewport (bottom={:.1})",
+        cal_legend.rect.bottom()
+    );
+
+    // 5. Benchmarks uses full Hero Card on Sheet only (with above-the-fold What-If tip)
+    //    and a slim 1-line summary bar on Push Queue, Rank History, and Radar.
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::Benchmarks,
+        benchmark_sub_tab: BenchmarkSubTab::Sheet,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    assert!(find_node(&harness, "OVERALL RANK").is_some());
+    assert!(
+        find_node(&harness, "What-If simulation").is_some(),
+        "Sheet should surface What-If micro-hint above the table"
+    );
+
+    for sub in [
+        BenchmarkSubTab::Potential,
+        BenchmarkSubTab::History,
+        BenchmarkSubTab::Radar,
+    ] {
+        harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+            tab: ActiveTab::Benchmarks,
+            benchmark_sub_tab: sub,
+            ..Default::default()
+        });
+        harness.run_steps(3);
+        assert!(
+            find_node(&harness, "OVERALL RANK").is_none(),
+            "Secondary sub-tab {sub:?} should use slim summary strip instead of tall Hero Card"
+        );
+        assert!(
+            find_node(&harness, "Next Push:").is_some(),
+            "Secondary sub-tab {sub:?} should show slim Next Push strip"
+        );
+    }
+
+    // 6. Aimer Twin "Show modifiers" checkbox renders to the left of its label (never flipped in RTL).
+    harness.state_mut().apply_headless_view(&HeadlessViewOptions {
+        tab: ActiveTab::AimerTwin,
+        twin_source: TwinSourceTab::Friends,
+        ..Default::default()
+    });
+    harness.run_steps(3);
+    let mod_box = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::CheckBox && n.label.as_deref() == Some("Show modifiers"))
+        .expect("Show modifiers checkbox should exist");
+    let mod_lbl = collect_nodes(&harness)
+        .into_iter()
+        .find(|n| n.role == Role::Label && n.value.as_deref() == Some("Show modifiers"))
+        .expect("Show modifiers label should exist");
+    assert!(
+        mod_box.rect.right() <= mod_lbl.rect.left() + 1.0,
+        "Show modifiers checkbox ({:?}) must render left of its label ({:?})",
+        mod_box.rect,
+        mod_lbl.rect
+    );
+
+    harness.state_mut().shutdown_background();
+}

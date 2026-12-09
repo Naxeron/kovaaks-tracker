@@ -43,6 +43,7 @@ pub struct TwinViewState {
     pub strangers_only: bool,
     pub show_modifiers: bool,
     pub dna_collapsed: bool,
+    pub dna_collapse_initialized: bool,
     pub friend_filter: String,
 }
 
@@ -130,6 +131,21 @@ pub fn render_twin_view(
                 return;
             }
 
+            // Auto-collapse the tall DNA chart once on real accounts with >8 core subtags
+            // so the actionable Head-to-Head scenarios stay above the fold (users can expand anytime).
+            if !state.dna_collapse_initialized {
+                let core_cnt = friend_report
+                    .user_dna
+                    .subtags
+                    .iter()
+                    .filter(|s| s.is_core)
+                    .count();
+                if core_cnt > 8 {
+                    state.dna_collapsed = true;
+                }
+                state.dna_collapse_initialized = true;
+            }
+
             // 1. User Aiming DNA Card (collapsible so twin comparison gets extra room when desired)
             render_user_dna_card(
                 ui,
@@ -203,24 +219,17 @@ fn render_user_dna_card(
         ui.set_max_width(inner_w);
 
         ui.horizontal_wrapped(|ui| {
-            let toggle_icon = if *collapsed { "▶" } else { "▼" };
-            let toggle_resp = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(toggle_icon)
-                            .color(theme::TEXT_SECONDARY)
-                            .size(10.5),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE)
-                    .min_size(Vec2::new(18.0, 18.0)),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(if *collapsed {
-                    "Expand Your Aiming DNA chart"
-                } else {
-                    "Collapse Your Aiming DNA chart for more comparison space"
-                });
+            let toggle_resp = theme::disclosure_chevron_button(
+                ui,
+                !*collapsed,
+                20.0,
+                "Toggle Your Aiming DNA",
+            )
+            .on_hover_text(if *collapsed {
+                "Expand Your Aiming DNA chart"
+            } else {
+                "Collapse Your Aiming DNA chart for more comparison space"
+            });
             if toggle_resp.clicked() {
                 *collapsed = !*collapsed;
             }
@@ -232,14 +241,17 @@ fn render_user_dna_card(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "{} played  ·  Expected: @1k Top {:.1}% · @10k Top {:.1}% · @100k Top {:.2}%",
+                    "All {} played  ·  Expected: @1k Top {:.1}% · @10k Top {:.1}% · @100k Top {:.2}%",
                     format_with_commas(dna.played_count as i64),
                     dna.top_pct_at_1k,
                     dna.top_pct_at_10k,
                     dna.top_pct_at_100k,
                 ))
                 .color(theme::TEXT_SECONDARY)
-                .size(11.5),
+                .size(11.3),
+            )
+            .on_hover_text(
+                "Global Aiming DNA across all your played scenarios (logit skill offset vs. your own baseline: + stronger, − weaker)",
             );
             if !*collapsed {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -248,6 +260,33 @@ fn render_user_dna_card(
             }
         });
         if *collapsed {
+            let core: Vec<_> = dna.subtags.iter().filter(|s| s.is_core).collect();
+            if let (Some(best), Some(worst)) = (core.first(), core.last())
+                && core.len() >= 2
+            {
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Strongest:").color(theme::TEXT_MUTED).size(10.8));
+                    ui.label(theme::bold_text(
+                        format!("{} ({:+.2})", best.label, best.residual),
+                        10.8,
+                        theme::AUTOPLAY_GREEN,
+                    ));
+                    ui.label(RichText::new("·  Weakest:").color(theme::TEXT_MUTED).size(10.8));
+                    ui.label(theme::bold_text(
+                        format!("{} ({:+.2})", worst.label, worst.residual),
+                        10.8,
+                        theme::PRIMARY_RED,
+                    ));
+                    ui.label(
+                        RichText::new(format!("·  {} categories (click › to expand)", core.len()))
+                            .color(theme::TEXT_MUTED)
+                            .size(10.5),
+                    );
+                });
+            }
             return;
         }
         ui.add_space(6.0);
@@ -708,6 +747,12 @@ fn render_friend_rankings_card(
             ui.label(RichText::new(count_txt).color(theme::TEXT_MUTED).size(11.0));
             if list.len() > 10 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    if !friend_filter.is_empty()
+                        && theme::compact_clear_button(ui, "Clear friend filter").clicked()
+                    {
+                        friend_filter.clear();
+                    }
                     ui.add(
                         egui::TextEdit::singleline(friend_filter)
                             .desired_width(120.0)
@@ -975,6 +1020,7 @@ fn render_friend_spotlight_card(
             ui,
             inner_w,
             &row.subtag_comparison,
+            row.overlap,
             "You",
             &row.friend,
             theme::LOG_TEXT,
@@ -1502,6 +1548,7 @@ fn render_global_spotlight_card(
             ui,
             inner_w,
             &row.subtag_comparison,
+            row.tp_shared.max(row.live_shared),
             "You",
             &row.webapp_username,
             theme::LOG_TEXT,
@@ -1521,10 +1568,12 @@ fn render_global_spotlight_card(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_subtag_comparison_chart(
     ui: &mut egui::Ui,
     width: f32,
     rows: &[SubtagComparison],
+    shared_count: usize,
     user_label: &str,
     other_label: &str,
     user_color: Color32,
@@ -1539,18 +1588,21 @@ fn paint_subtag_comparison_chart(
         return;
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(theme::bold_text(
-            "Relative Aim-DNA Shape Overlay",
+            format!("Relative DNA ({} shared)", format_with_commas(shared_count as i64)),
             11.5,
             theme::TEXT_PRIMARY,
-        ));
-        ui.add_space(8.0);
+        ))
+        .on_hover_text(
+            "Computed strictly across scenarios shared by both players (so values can differ slightly from your global Aiming DNA across all played scenarios)",
+        );
+        ui.add_space(6.0);
         let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
         ui.painter()
             .circle_filled(dot_rect.center(), 4.0, user_color);
         ui.label(theme::bold_text(user_label, 10.5, user_color));
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         let (dia_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
         let dc = dia_rect.center();
         let dd = 4.2_f32;
@@ -1565,6 +1617,13 @@ fn paint_subtag_comparison_chart(
             Stroke::NONE,
         ));
         ui.label(theme::bold_text(other_label, 10.5, other_color));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new("− weaker · + stronger")
+                    .color(theme::TEXT_MUTED)
+                    .size(10.0),
+            );
+        });
     });
     ui.add_space(3.0);
 

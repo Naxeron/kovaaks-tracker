@@ -384,22 +384,24 @@ fn draw_vector_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Butt
             }
         }
         ButtonIcon::ChevronRight => {
-            let r = size * 0.32;
+            let r = size * 0.30;
+            let stroke = Stroke::new(1.6_f32, color);
             let pts = vec![
-                Pos2::new(center.x - r * 0.55, center.y - r),
-                Pos2::new(center.x + r * 0.85, center.y),
-                Pos2::new(center.x - r * 0.55, center.y + r),
+                Pos2::new(center.x - r * 0.45, center.y - r),
+                Pos2::new(center.x + r * 0.55, center.y),
+                Pos2::new(center.x - r * 0.45, center.y + r),
             ];
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            painter.add(egui::Shape::line(pts, stroke));
         }
         ButtonIcon::ChevronDown => {
-            let r = size * 0.32;
+            let r = size * 0.30;
+            let stroke = Stroke::new(1.6_f32, color);
             let pts = vec![
-                Pos2::new(center.x - r, center.y - r * 0.5),
-                Pos2::new(center.x + r, center.y - r * 0.5),
-                Pos2::new(center.x, center.y + r * 0.85),
+                Pos2::new(center.x - r, center.y - r * 0.40),
+                Pos2::new(center.x, center.y + r * 0.55),
+                Pos2::new(center.x + r, center.y - r * 0.40),
             ];
-            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+            painter.add(egui::Shape::line(pts, stroke));
         }
         ButtonIcon::Close => {
             let r = size * 0.34;
@@ -667,34 +669,193 @@ pub fn paint_sort_arrow(ui: &mut egui::Ui, ascending: bool, color: Color32) {
         .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// Interactive vector play triangle (`▶`) with a comfortable hit target and hover pill.
+/// Interactive circular vector play button with clear launch affordance and green hover semantics.
+///
+/// Uses a circular ring around an optically centered play triangle so row launch triggers never
+/// masquerade as tree-disclosure chevrons (`›`/`⌄`).
 pub fn play_icon_button(ui: &mut egui::Ui, hit_size: f32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Play"));
     let hovered = resp.hovered();
+    let pressed = resp.is_pointer_button_down_on();
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let painter = ui.painter();
-    if hovered {
-        let hover_fill = if resp.is_pointer_button_down_on() {
-            Color32::from_rgba_unmultiplied(242, 66, 93, 64)
-        } else {
-            Color32::from_rgba_unmultiplied(242, 66, 93, 32)
-        };
-        painter.rect_filled(rect, CornerRadius::same(4), hover_fill);
-    }
-    let color = if hovered { PRIMARY_RED } else { TEXT_SECONDARY };
     let c = rect.center();
-    let scale = if hovered { 1.12 } else { 1.0 };
-    let r = (hit_size * 0.21).max(4.4) * scale;
+    let ring_r = (hit_size * 0.39).clamp(6.8, 9.5);
+    let (ring_fill, ring_stroke, tri_color) = if pressed {
+        (
+            Color32::from_rgba_unmultiplied(46, 204, 113, 62),
+            Stroke::new(1.1_f32, AUTOPLAY_GREEN),
+            AUTOPLAY_GREEN,
+        )
+    } else if hovered {
+        (
+            Color32::from_rgba_unmultiplied(46, 204, 113, 34),
+            Stroke::new(1.1_f32, AUTOPLAY_GREEN.gamma_multiply(0.9)),
+            AUTOPLAY_GREEN,
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(22, 22, 29, 130),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(126, 129, 148, 95)),
+            TEXT_SECONDARY,
+        )
+    };
+    painter.circle(c, ring_r, ring_fill, ring_stroke);
+    // Optically nudge play triangle slightly right inside the circular frame.
+    let r = (ring_r * 0.44).max(3.2);
+    let ox = r * 0.18;
     let pts = vec![
-        Pos2::new(c.x - r * 0.60, c.y - r),
-        Pos2::new(c.x + r * 1.05, c.y),
-        Pos2::new(c.x - r * 0.60, c.y + r),
+        Pos2::new(c.x - r * 0.65 + ox, c.y - r),
+        Pos2::new(c.x + r * 0.95 + ox, c.y),
+        Pos2::new(c.x - r * 0.65 + ox, c.y + r),
     ];
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(pts, tri_color, Stroke::NONE));
     resp
+}
+
+/// Interactive stroked chevron button (`›`/`⌄`) for collapsible sections (distinct from Play icons).
+pub fn disclosure_chevron_button(
+    ui: &mut egui::Ui,
+    expanded: bool,
+    hit_size: f32,
+    accessible_label: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(hit_size), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, expanded, accessible_label)
+    });
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), SURFACE_HOVER);
+    }
+    let icon = if expanded {
+        ButtonIcon::ChevronDown
+    } else {
+        ButtonIcon::ChevronRight
+    };
+    let fg = if hovered { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    draw_vector_icon(ui.painter(), rect.center(), (hit_size * 0.62).max(11.0), icon, fg);
+    resp
+}
+
+/// Draw a crisp vector status icon (green checkmark or amber cross) replacing raw Unicode `✓`/`✗`.
+pub fn paint_status_icon(ui: &mut egui::Ui, ok: bool, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    if ok {
+        let s = Stroke::new(1.7_f32, AUTOPLAY_GREEN);
+        let p1 = Pos2::new(c.x - size * 0.30, c.y + size * 0.02);
+        let p2 = Pos2::new(c.x - size * 0.06, c.y + size * 0.26);
+        let p3 = Pos2::new(c.x + size * 0.34, c.y - size * 0.24);
+        p.line_segment([p1, p2], s);
+        p.line_segment([p2, p3], s);
+    } else {
+        let s = Stroke::new(1.6_f32, ORANGE);
+        let r = size * 0.26;
+        p.line_segment([Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)], s);
+        p.line_segment([Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)], s);
+    }
+}
+
+/// Paint a tiny vector pencil affordance inside an inline-editable cell (e.g. What-If Score).
+pub fn paint_edit_pencil(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let r = size * 0.36;
+    let stroke = Stroke::new(1.25_f32, color);
+    // Diagonal barrel from bottom-left to top-right
+    painter.line_segment(
+        [Pos2::new(center.x - r * 0.75, center.y + r * 0.75), Pos2::new(center.x + r * 0.65, center.y - r * 0.65)],
+        stroke,
+    );
+    // Tip tick at bottom-left
+    painter.line_segment(
+        [Pos2::new(center.x - r * 0.95, center.y + r * 0.95), Pos2::new(center.x - r * 0.35, center.y + r * 0.85)],
+        Stroke::new(1.1_f32, color),
+    );
+    // Small cap perpendicular tick near top-right
+    painter.line_segment(
+        [Pos2::new(center.x + r * 0.25, center.y - r * 0.85), Pos2::new(center.x + r * 0.85, center.y - r * 0.25)],
+        Stroke::new(1.1_f32, color),
+    );
+}
+
+/// Compact inline clear (`×`) icon button for search inputs.
+pub fn compact_clear_button(ui: &mut egui::Ui, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear"));
+    let hovered = resp.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), SURFACE_HOVER);
+    }
+    draw_vector_icon(
+        ui.painter(),
+        rect.center(),
+        10.5,
+        ButtonIcon::Close,
+        if hovered { Color32::WHITE } else { TEXT_MUTED },
+    );
+    resp.on_hover_text(tooltip)
+}
+
+/// Convert an sRGB channel (0..=255) to WCAG 2.1 linear light intensity.
+fn srgb_to_linear(ch: u8) -> f32 {
+    let v = f32::from(ch) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+pub fn relative_luminance(c: Color32) -> f32 {
+    0.2126 * srgb_to_linear(c.r())
+        + 0.7152 * srgb_to_linear(c.g())
+        + 0.0722 * srgb_to_linear(c.b())
+}
+
+/// WCAG 2.1 contrast ratio between two opaque colors (range `1.0..=21.0`).
+pub fn wcag_contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Lift a dark/saturated domain color toward white until it reaches WCAG AA (`>= 4.5:1`)
+/// text contrast on `bg` (defaults cleanly for dark card surfaces like `#242530`).
+pub fn wcag_readable_on_dark(c: Color32, bg: Color32) -> Color32 {
+    const TARGET_RATIO: f32 = 4.6;
+    if wcag_contrast_ratio(c, bg) >= TARGET_RATIO {
+        return c;
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..14 {
+        let mid = (lo + hi) * 0.5;
+        let cand = Color32::from_rgb(
+            (f32::from(c.r()) + (255.0 - f32::from(c.r())) * mid).round() as u8,
+            (f32::from(c.g()) + (255.0 - f32::from(c.g())) * mid).round() as u8,
+            (f32::from(c.b()) + (255.0 - f32::from(c.b())) * mid).round() as u8,
+        );
+        if wcag_contrast_ratio(cand, bg) >= TARGET_RATIO {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Color32::from_rgb(
+        (f32::from(c.r()) + (255.0 - f32::from(c.r())) * hi).round() as u8,
+        (f32::from(c.g()) + (255.0 - f32::from(c.g())) * hi).round() as u8,
+        (f32::from(c.b()) + (255.0 - f32::from(c.b())) * hi).round() as u8,
+    )
 }
 
 /// Interactive crisp vector crosshair inspect icon button (replaces raw Unicode `⌖`).
@@ -1162,84 +1323,149 @@ pub fn compact_action_button(
     }
 }
 
-/// Crisp custom-drawn checkbox with KovaaKs red accent fill and vector checkmark.
+/// Compact solid green Play button (23px tall) with crisp vector play icon,
+/// matching the Inspector and Benchmarks Hero Play buttons.
+pub fn compact_play_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    let icon_size = 11.0;
+    let pad_x = 9.0;
+    let gap = 5.0;
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::new(11.5, bold_family()),
+        Color32::PLACEHOLDER,
+    );
+    let total_w = (pad_x * 2.0 + icon_size + gap + galley.size().x).ceil();
+    let total_h = 23.0;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if !enabled {
+        SURFACE_COLOR
+    } else if resp.is_pointer_button_down_on() {
+        AUTOPLAY_GREEN.gamma_multiply(0.85)
+    } else if resp.hovered() {
+        AUTOPLAY_GREEN.linear_multiply(1.06)
+    } else {
+        AUTOPLAY_GREEN
+    };
+    let fg = if enabled { Color32::WHITE } else { TEXT_MUTED };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(4), fill);
+    let icon_c = Pos2::new(rect.left() + pad_x + icon_size * 0.5, rect.center().y);
+    draw_vector_icon(painter, icon_c, icon_size, ButtonIcon::Play, fg);
+    let text_pos = Pos2::new(
+        rect.left() + pad_x + icon_size + gap,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, fg);
+    resp
+}
+
+/// Neutral elevated slate checkbox fill (reserves `PRIMARY_RED` strictly for primary CTAs).
+pub const CHECKBOX_ACTIVE_BG: Color32 = Color32::from_rgb(76, 84, 112);
+pub const CHECKBOX_ACTIVE_HOVER: Color32 = Color32::from_rgb(90, 99, 130);
+pub const CHECKBOX_ACTIVE_BORDER: Color32 = Color32::from_rgb(116, 126, 158);
+
+/// Crisp custom-drawn checkbox with neutral elevated slate fill and vector checkmark.
 pub fn styled_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
     styled_checkbox_enabled(ui, checked, label, true)
 }
 
 /// Custom-drawn checkbox that can be visually dimmed and non-interactive when `enabled` is false.
+///
+/// Allocates its exact intrinsic width and always lays out `[box] label` left-to-right even when
+/// placed inside a `Layout::right_to_left` toolbar.
 pub fn styled_checkbox_enabled(
     ui: &mut egui::Ui,
     checked: &mut bool,
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let box_size = 16.0;
-        let sense = if enabled { Sense::click() } else { Sense::hover() };
-        let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), sense);
-        box_resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
-        });
-        let label_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
-        let lbl_resp = ui.add(
-            egui::Label::new(RichText::new(label).color(label_color).size(12.0))
-                .selectable(false)
-                .sense(sense),
-        );
-        let resp = box_resp.union(lbl_resp);
-        if enabled && resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if enabled && resp.clicked() {
-            *checked = !*checked;
-        }
+    let box_size = 16.0;
+    let gap = 8.0;
+    let label_galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        FontId::proportional(12.0),
+        Color32::PLACEHOLDER,
+    );
+    let total_w = (box_size + gap + label_galley.size().x).ceil();
+    let total_h = box_size.max(label_galley.size().y).ceil();
+    ui.allocate_ui_with_layout(
+        Vec2::new(total_w, total_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let sense = if enabled { Sense::click() } else { Sense::hover() };
+            let (box_rect, box_resp) = ui.allocate_exact_size(Vec2::splat(box_size), sense);
+            box_resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *checked, label)
+            });
+            let label_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+            let lbl_resp = ui.add(
+                egui::Label::new(RichText::new(label).color(label_color).size(12.0))
+                    .selectable(false)
+                    .sense(sense),
+            );
+            let resp = box_resp.union(lbl_resp);
+            if enabled && resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if enabled && resp.clicked() {
+                *checked = !*checked;
+            }
 
-        let fill = if !enabled {
-            if *checked {
-                Color32::from_rgb(84, 52, 62)
+            let fill = if !enabled {
+                if *checked {
+                    Color32::from_rgb(56, 60, 78)
+                } else {
+                    INPUT_BG
+                }
+            } else if *checked {
+                if resp.hovered() {
+                    CHECKBOX_ACTIVE_HOVER
+                } else {
+                    CHECKBOX_ACTIVE_BG
+                }
+            } else if resp.hovered() {
+                SURFACE_HOVER
             } else {
                 INPUT_BG
-            }
-        } else if *checked {
-            PRIMARY_RED
-        } else if resp.hovered() {
-            SURFACE_HOVER
-        } else {
-            INPUT_BG
-        };
-        let border_color = if !enabled {
-            BORDER_COLOR.gamma_multiply(0.6)
-        } else if *checked {
-            PRIMARY_RED
-        } else if resp.hovered() {
-            TEXT_SECONDARY
-        } else {
-            Color32::from_rgb(76, 78, 98)
-        };
-        let p = ui.painter();
-        p.rect(
-            box_rect,
-            CornerRadius::same(3),
-            fill,
-            Stroke::new(1.0_f32, border_color),
-            egui::StrokeKind::Inside,
-        );
-        if *checked {
-            let c = box_rect.center();
-            let check_stroke = Stroke::new(
-                1.8_f32,
-                if enabled { Color32::WHITE } else { TEXT_MUTED },
+            };
+            let border_color = if !enabled {
+                BORDER_COLOR.gamma_multiply(0.6)
+            } else if *checked {
+                CHECKBOX_ACTIVE_BORDER
+            } else if resp.hovered() {
+                TEXT_SECONDARY
+            } else {
+                Color32::from_rgb(76, 78, 98)
+            };
+            let p = ui.painter();
+            p.rect(
+                box_rect,
+                CornerRadius::same(3),
+                fill,
+                Stroke::new(1.0_f32, border_color),
+                egui::StrokeKind::Inside,
             );
-            let p1 = Pos2::new(c.x - 4.0, c.y + 0.2);
-            let p2 = Pos2::new(c.x - 1.2, c.y + 3.2);
-            let p3 = Pos2::new(c.x + 4.2, c.y - 3.0);
-            p.line_segment([p1, p2], check_stroke);
-            p.line_segment([p2, p3], check_stroke);
-        }
-        resp
-    })
+            if *checked {
+                let c = box_rect.center();
+                let check_stroke = Stroke::new(
+                    1.8_f32,
+                    if enabled { Color32::WHITE } else { TEXT_MUTED },
+                );
+                let p1 = Pos2::new(c.x - 4.0, c.y + 0.2);
+                let p2 = Pos2::new(c.x - 1.2, c.y + 3.2);
+                let p3 = Pos2::new(c.x + 4.2, c.y - 3.0);
+                p.line_segment([p1, p2], check_stroke);
+                p.line_segment([p2, p3], check_stroke);
+            }
+            resp
+        },
+    )
     .inner
 }
 
@@ -1413,11 +1639,11 @@ pub fn column_menu_item(
     let (box_fill, box_border, check_color, draw_dash) = match state {
         ColumnMenuItemState::Toggleable { visible: true } => (
             if hovered {
-                PRIMARY_RED.linear_multiply(1.08)
+                CHECKBOX_ACTIVE_HOVER
             } else {
-                PRIMARY_RED
+                CHECKBOX_ACTIVE_BG
             },
-            PRIMARY_RED,
+            CHECKBOX_ACTIVE_BORDER,
             Some(Color32::WHITE),
             false,
         ),
@@ -2020,6 +2246,48 @@ mod tests {
         assert!(
             !senses[3].senses_click(),
             "Auto-hidden item must not be clickable"
+        );
+    }
+
+    #[test]
+    fn wcag_readable_on_dark_lifts_low_contrast_tier_colors_to_aa() {
+        let low_contrast_samples = [
+            Color32::from_rgb(121, 0, 255),  // Voltaic Nova (#7900ff)
+            Color32::from_rgb(48, 86, 152),  // Dark blue ("Baikal")
+            Color32::from_rgb(110, 92, 82),  // Muted brown ("Adept")
+            Color32::from_rgb(90, 92, 108),  // Dark slate ("Anarchy")
+        ];
+        for raw in low_contrast_samples {
+            let lifted = wcag_readable_on_dark(raw, SURFACE_COLOR);
+            let ratio = wcag_contrast_ratio(lifted, SURFACE_COLOR);
+            assert!(
+                ratio >= 4.5,
+                "lifted {raw:?} -> {lifted:?} should meet WCAG AA >= 4.5:1 on SURFACE_COLOR, got {ratio:.2}"
+            );
+        }
+        // Already high-contrast colors stay untouched.
+        assert_eq!(wcag_readable_on_dark(YELLOW, SURFACE_COLOR), YELLOW);
+    }
+
+    #[test]
+    fn styled_checkbox_stays_left_of_label_inside_rtl_layout() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx);
+        let mut checked = false;
+        let mut box_center_x = 0.0_f32;
+        let mut outer_right = 0.0_f32;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let resp = styled_checkbox(ui, &mut checked, "Show modifiers");
+                    box_center_x = resp.rect.left() + 8.0;
+                    outer_right = resp.rect.right();
+                });
+            });
+        });
+        assert!(
+            outer_right - box_center_x > 40.0,
+            "checkbox box should anchor on the left side of its label even in RTL containers"
         );
     }
 }

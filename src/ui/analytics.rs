@@ -218,8 +218,8 @@ pub fn render_analytics_view(
     let kpi_rows_h = if content_w >= 640.0 { 68.0 } else { 138.0 };
     let opp_chrome_h = if selected_scenario.is_some() { 118.0 } else { 82.0 };
     let charts_budget_h = (total_avail_h - kpi_rows_h - 14.0).max(420.0);
-    let opp_plot_h = ((charts_budget_h - opp_chrome_h) * 0.42).clamp(155.0, 380.0);
-    let bottom_card_h = (charts_budget_h - (opp_plot_h + opp_chrome_h + 38.0)).clamp(178.0, 360.0);
+    let opp_plot_h = ((charts_budget_h - opp_chrome_h) * 0.40).clamp(140.0, 380.0);
+    let bottom_card_h = (charts_budget_h - (opp_plot_h + opp_chrome_h + 44.0)).clamp(184.0, 360.0);
 
     egui::ScrollArea::vertical()
         .id_salt("analytics_main_scroll")
@@ -448,6 +448,10 @@ fn render_opportunity_map_card(
                 (OpportunityFilter::Played, "Played", theme::NEUTRAL_ACCENT),
                 (OpportunityFilter::Unplayed, "Unplayed", theme::NEUTRAL_ACCENT),
             ];
+            let scale_seg_opts: &[(bool, &str, Color32)] = &[
+                (false, "Linear", theme::NEUTRAL_ACCENT),
+                (true, "Tail", theme::NEUTRAL_ACCENT),
+            ];
 
             if inner_w >= 760.0 {
                 ui.horizontal(|ui| {
@@ -470,11 +474,11 @@ fn render_opportunity_map_card(
                         theme::segmented_control(ui, opp_seg_opts, opp_filter, true);
                         ui.add_space(6.0);
                         ui.scope(|ui| {
-                            theme::filter_chip(ui, "Tail Scale", opp_logit_x, theme::LOG_TEXT);
+                            theme::segmented_control(ui, scale_seg_opts, opp_logit_x, true);
                         })
                         .response
                         .on_hover_text(
-                            "Log-odds X-axis: expands the 90%–99.9% top percentiles so high-rank gaps stay easy to inspect",
+                            "X-axis scale: Tail (log-odds) expands the 90%–99.9% top percentiles; Linear spaces 0%–100% evenly",
                         );
                     });
                 });
@@ -486,11 +490,11 @@ fn render_opportunity_map_card(
                         theme::TEXT_PRIMARY,
                     ));
                     ui.scope(|ui| {
-                        theme::filter_chip(ui, "Tail Scale", opp_logit_x, theme::LOG_TEXT);
+                        theme::segmented_control(ui, scale_seg_opts, opp_logit_x, true);
                     })
                     .response
                     .on_hover_text(
-                        "Log-odds X-axis: expands the 90%–99.9% top percentiles so high-rank gaps stay easy to inspect",
+                        "X-axis scale: Tail (log-odds) expands the 90%–99.9% top percentiles; Linear spaces 0%–100% evenly",
                     );
                     theme::segmented_control(ui, opp_seg_opts, opp_filter, true);
                 });
@@ -586,13 +590,53 @@ fn render_opportunity_map_card(
 
             // Dedicated UNPL lane with clean breathing gap before the percentile axis.
             let show_unpl_lane = *opp_filter != OpportunityFilter::Played;
-            let unpl_divider_x = plot_rect.left() + 42.0;
+            let unpl_divider_x = plot_rect.left() + 54.0;
             let pct_left_x = if show_unpl_lane {
                 unpl_divider_x + 14.0
             } else {
                 plot_rect.left() + 6.0
             };
             let pct_w = (plot_rect.right() - 6.0 - pct_left_x).max(40.0);
+
+            // Prevent thousands of unplayed dots from fusing into a solid pillar inside the UNPL lane:
+            // keep the top 140 highest-potential unplayed scenarios plus an evenly strided background sample.
+            const UNPL_TOP_CAP: usize = 140;
+            const UNPL_BG_CAP: usize = 90;
+            let unpl_total = candidates
+                .iter()
+                .filter(|&&i| all_rows[i].potential_breakdown.current_pct.is_none())
+                .count();
+            if unpl_total > UNPL_TOP_CAP + UNPL_BG_CAP {
+                let mut unpl: Vec<usize> = Vec::with_capacity(unpl_total);
+                let mut played: Vec<usize> = Vec::with_capacity(candidates.len() - unpl_total);
+                for &idx in &candidates {
+                    if all_rows[idx].potential_breakdown.current_pct.is_none() {
+                        unpl.push(idx);
+                    } else {
+                        played.push(idx);
+                    }
+                }
+                // `candidates` is already sorted ascending by potential, so the top-potential unplayed sit at the end.
+                let split = unpl.len().saturating_sub(UNPL_TOP_CAP);
+                let bg_slice = &unpl[..split];
+                let step = (bg_slice.len() / UNPL_BG_CAP).max(1);
+                let mut kept_unpl: Vec<usize> = Vec::with_capacity(UNPL_TOP_CAP + UNPL_BG_CAP + 1);
+                for &idx in bg_slice.iter().step_by(step).take(UNPL_BG_CAP) {
+                    kept_unpl.push(idx);
+                }
+                kept_unpl.extend_from_slice(&unpl[split..]);
+                if let Some(sel) = selected_scenario
+                    && let Some(&sel_idx) =
+                        unpl.iter().find(|&&i| all_rows[i].scenario_name == sel)
+                    && !kept_unpl.contains(&sel_idx)
+                {
+                    kept_unpl.push(sel_idx);
+                }
+                played.extend(kept_unpl);
+                played.sort_unstable_by_key(|&i| all_rows[i].potential_breakdown.final_potential);
+                candidates = played;
+            }
+            let unpl_dense = unpl_total > 120;
 
             // Logit X maps 20%..99.6% linearly in log-odds space so the 90%..99.5% region expands cleanly!
             const LOGIT_MIN: f64 = -1.3863; // logit(0.20)
@@ -735,31 +779,38 @@ fn render_opportunity_map_card(
                 let bd = &row.potential_breakdown;
                 let le = (row.entries.max(1) as f64).log10();
                 let y = y_for_log(le);
+                let is_unpl = bd.current_pct.is_none();
                 let x = match bd.current_pct {
                     Some(pct) => x_for_pct(pct),
                     None => {
                         let hash = row
                             .lid
                             .bytes()
-                            .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(u32::from(b)));
-                        let frac = (hash % 100) as f32 / 100.0;
+                            .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ u32::from(b));
+                        let frac = (hash % 1000) as f32 / 1000.0;
                         plot_rect.left()
-                            + 6.0
-                            + frac * ((unpl_divider_x - plot_rect.left()) - 12.0).max(4.0)
+                            + 5.0
+                            + frac * ((unpl_divider_x - plot_rect.left()) - 10.0).max(4.0)
                     }
                 };
                 let pos = Pos2::new(x, y);
                 let pot = bd.final_potential;
 
-                let (color, radius) = if pot >= 2_500 {
-                    (Color32::from_rgba_unmultiplied(46, 204, 113, 225), 3.9_f32)
+                let (base_rgb, base_alpha, base_r): ((u8, u8, u8), u8, f32) = if pot >= 2_500 {
+                    ((46, 204, 113), 225, 3.8_f32)
                 } else if pot >= 800 {
-                    (Color32::from_rgba_unmultiplied(251, 191, 36, 195), 3.1_f32)
+                    ((251, 191, 36), 195, 3.0_f32)
                 } else if pot >= 250 {
-                    (Color32::from_rgba_unmultiplied(96, 165, 250, 150), 2.5_f32)
+                    ((96, 165, 250), 150, 2.5_f32)
                 } else {
-                    (Color32::from_rgba_unmultiplied(120, 124, 146, 100), 2.0_f32)
+                    ((120, 124, 146), 100, 2.0_f32)
                 };
+                let (alpha, radius) = if is_unpl && unpl_dense {
+                    (((base_alpha as f32) * 0.68).round() as u8, (base_r * 0.80).max(1.8))
+                } else {
+                    (base_alpha, base_r)
+                };
+                let color = Color32::from_rgba_unmultiplied(base_rgb.0, base_rgb.1, base_rgb.2, alpha);
 
                 painter.circle_filled(pos, radius, color);
 
@@ -931,7 +982,7 @@ fn render_opportunity_map_card(
                                 {
                                     actions.inspect_in_tracker = Some(sel_row.scenario_name.clone());
                                 }
-                                if theme::compact_action_button(ui, "Play", theme::AUTOPLAY_GREEN, true)
+                                if theme::compact_play_button(ui, "Play", true)
                                     .on_hover_text("Launch this scenario in KovaaK's")
                                     .clicked()
                                 {
@@ -987,10 +1038,13 @@ fn render_calibration_card(
                         actions.calibrate_profile = true;
                     }
                     let note = match metrics.positive_realization_pct {
-                        Some(r) => format!("Positive runs = {r:.0}% realized"),
+                        Some(r) => format!("All positive = {r:.0}% realized"),
                         None => "Diagonal = 100%".to_string(),
                     };
-                    ui.label(RichText::new(note).color(theme::TEXT_SECONDARY).size(10.5));
+                    ui.label(RichText::new(note).color(theme::TEXT_SECONDARY).size(10.5))
+                        .on_hover_text(
+                            "Ratio of actual climb points gained to predicted Climb Score across all positive-gain runs (the top KPI tracks first-run unplayed realization when available)",
+                        );
                 });
             });
             ui.add_space(6.0);
@@ -1000,7 +1054,7 @@ fn render_calibration_card(
                 .filter(|ev| ev.potential_before.is_some_and(|p| p > 0))
                 .collect();
 
-            let plot_h = (height - 54.0).max(105.0);
+            let plot_h = (height - 78.0).max(94.0);
             let plot_w = ui.available_width().max(180.0);
             let (outer_rect, resp) =
                 ui.allocate_exact_size(Vec2::new(plot_w, plot_h), Sense::click());
@@ -1411,7 +1465,7 @@ pub fn paint_popularity_sparkline(
     trend_per_day: f64,
 ) {
     let w = ui.available_width().max(120.0);
-    let h = 56.0;
+    let h = 48.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(4), theme::INPUT_BG);
@@ -1436,22 +1490,34 @@ pub fn paint_popularity_sparkline(
     let min_v = points.iter().map(|(_, c)| *c).min().unwrap_or(0) as f64;
     let max_v = points.iter().map(|(_, c)| *c).max().unwrap_or(0) as f64;
     let span = (max_v - min_v).max(1.0);
-    let pad_x = 6.0;
-    let pad_y = 8.0;
-    let inner_w = (rect.width() - pad_x * 2.0).max(1.0);
-    let inner_h = (rect.height() - pad_y * 2.0).max(1.0);
 
-    // Subtle Y-range corner labels
+    // Reserve a dedicated left Y-range gutter so min/max labels (e.g. "1.1M", "96k") never
+    // collide with the plotted sparkline stroke.
+    let gutter_w = 38.0;
+    let gutter_x = rect.left() + gutter_w;
+    let pad_l = gutter_w + 5.0;
+    let pad_r = 7.0;
+    let pad_y = 7.0;
+    let inner_w = (rect.width() - pad_l - pad_r).max(12.0);
+    let inner_h = (rect.height() - pad_y * 2.0).max(8.0);
+
+    painter.line_segment(
+        [
+            Pos2::new(gutter_x, rect.top() + 3.0),
+            Pos2::new(gutter_x, rect.bottom() - 3.0),
+        ],
+        Stroke::new(1.0_f32, theme::GRID_LINE),
+    );
     painter.text(
-        Pos2::new(rect.left() + 5.0, rect.top() + 3.0),
-        egui::Align2::LEFT_TOP,
+        Pos2::new(gutter_x - 4.0, rect.top() + 4.0),
+        egui::Align2::RIGHT_TOP,
         compact_pts(max_v.round() as i64),
         FontId::proportional(9.5),
         theme::TEXT_MUTED,
     );
     painter.text(
-        Pos2::new(rect.left() + 5.0, rect.bottom() - 3.0),
-        egui::Align2::LEFT_BOTTOM,
+        Pos2::new(gutter_x - 4.0, rect.bottom() - 4.0),
+        egui::Align2::RIGHT_BOTTOM,
         compact_pts(min_v.round() as i64),
         FontId::proportional(9.5),
         theme::TEXT_MUTED,
@@ -1462,7 +1528,7 @@ pub fn paint_popularity_sparkline(
         .iter()
         .enumerate()
         .map(|(i, &(_, c))| {
-            let x = rect.left() + pad_x + inner_w * (i as f32 / (n - 1).max(1) as f32);
+            let x = rect.left() + pad_l + inner_w * (i as f32 / (n - 1).max(1) as f32);
             let frac = ((c as f64 - min_v) / span).clamp(0.0, 1.0) as f32;
             let y = rect.bottom() - pad_y - frac * inner_h;
             Pos2::new(x, y)
