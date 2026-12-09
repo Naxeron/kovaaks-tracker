@@ -41,8 +41,8 @@ use crate::logging::{clear_logs, get_logs_snapshot, log_revision};
 use crate::paths::{default_stats_dir, expand_user_path, resolve_data_dir};
 use crate::potential::{
     AutoplayPolicy, ClimbPreset, POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME,
-    PotentialBreakdown, PotentialProfile, PotentialRules, calibrate_profile_from_events,
-    load_potential_profile, load_potential_rules, save_potential_profile,
+    PotentialBreakdown, PotentialProfile, PotentialRules, load_potential_profile,
+    load_potential_rules, save_potential_profile,
 };
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{LocalScenarioStats, RunHistoryRow};
@@ -53,10 +53,11 @@ use crate::table::{
 };
 use crate::twin::{FriendTwinReport, GlobalHuntMode, GlobalTwinReport, compute_friend_twins};
 use crate::worker::{
-    AnalyticsSnapshot, ExperimentLedgerEntry, FetchMode, LaunchContext, LiveAutoplaySnapshot,
-    LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario, PrePlaySnapshot, RunSyncStage,
-    SharedAuth, SharedLaunchTracker, SharedPotentialSnapshot, TelemetryWorker, UiEventReceiver,
-    UiNotifier, WorkerEvent, record_launch_context, spawn_fetch_all,
+    AnalyticsSnapshot, AutoTuneRequest, ExperimentLedgerEntry, FetchMode, LaunchContext,
+    LiveAutoplaySnapshot, LiveFiltersSnapshot, LiveStateSnapshot, LiveTopScenario,
+    PrePlaySnapshot, RunSyncStage, SharedAuth, SharedLaunchTracker, SharedPotentialSnapshot,
+    TelemetryWorker, UiEventReceiver, UiNotifier, WorkerEvent, plan_background_auto_tune,
+    record_launch_context, spawn_auto_tune_potential, spawn_fetch_all,
     spawn_fetch_benchmark_catalog, spawn_fetch_evxl_catalog, spawn_forget_credentials,
     spawn_global_twin_hunt, spawn_live_config_watcher, spawn_load_benchmark_rank_history,
     spawn_load_benchmarks_cache, spawn_load_scenario_history, spawn_load_scenario_top_meta,
@@ -362,6 +363,7 @@ struct SettingsModalState {
     refresh_interval_err: Option<String>,
     always_show_total_points: bool,
     auto_fit_columns: bool,
+    auto_tune_potential: bool,
     autoplay_scope: AutoplayScope,
     autoplay_mode: AutoplayMode,
     autoplay_max_dry_runs: u32,
@@ -449,8 +451,11 @@ pub struct KovaaksApp {
     fetch_cancel: Arc<AtomicBool>,
     watcher_stop: Arc<AtomicBool>,
     startup_done: bool,
+    startup_analytics_loaded: bool,
     initial_fetch_triggered: bool,
     fetch_in_progress: bool,
+    auto_tune_in_flight: bool,
+    allow_background_auto_tune: bool,
     last_auto_refresh: Instant,
 
     // Status, progress & log drawer
@@ -845,8 +850,11 @@ impl KovaaksApp {
             fetch_cancel: Arc::new(AtomicBool::new(false)),
             watcher_stop: Arc::new(AtomicBool::new(false)),
             startup_done: false,
+            startup_analytics_loaded: false,
             initial_fetch_triggered: false,
             fetch_in_progress: false,
+            auto_tune_in_flight: false,
+            allow_background_auto_tune: true,
             last_auto_refresh: Instant::now(),
             active_tab: ActiveTab::Tracker,
             analytics: AnalyticsSnapshot::default(),
@@ -1745,6 +1753,7 @@ impl KovaaksApp {
             refresh_interval_err: None,
             always_show_total_points: self.config.always_show_total_points,
             auto_fit_columns: self.config.auto_fit_columns,
+            auto_tune_potential: self.config.auto_tune_potential,
             autoplay_scope: self.autoplay_scope,
             autoplay_mode: self.config.autoplay_mode,
             autoplay_max_dry_runs: self.config.autoplay_max_dry_runs,
@@ -1943,41 +1952,86 @@ impl KovaaksApp {
     }
 
     fn apply_climb_preset(&mut self, preset: ClimbPreset) {
-        let profile = preset.to_profile();
+        let had_calibration = self.potential_profile.calibration.is_some();
+        let profile = preset.apply_to(&self.potential_profile);
         if let Err(err) = save_potential_profile(&self.profile_path, &profile) {
             log::warn!("Could not save preset potential_profile.json: {err}");
         }
         self.potential_profile = profile;
-        self.status_text = format!("Applied climb preset: {}", preset.profile_name());
+        if self.recompute_profile_hash() {
+            self.record_active_profile_snapshot();
+        }
+        self.status_text = if had_calibration {
+            format!(
+                "Applied climb mode: {} (kept empirical calibration)",
+                preset.profile_name()
+            )
+        } else {
+            format!("Applied climb preset: {}", preset.profile_name())
+        };
         self.rebuild_rows();
     }
 
-    fn calibrate_profile_from_logged_runs(&mut self) {
-        match calibrate_profile_from_events(&self.potential_profile, &self.analytics.local_run_events)
+    fn played_scenario_count(&self) -> usize {
+        self.scores
+            .values()
+            .filter(|rec| rec.user.as_ref().is_some_and(|u| u.rank >= 1))
+            .count()
+    }
+
+    fn trigger_auto_tune(&mut self, run_stage1: bool, is_manual: bool) {
+        if self.auto_tune_in_flight {
+            return;
+        }
+        let played_cnt = self.played_scenario_count();
+        let local_runs = self.analytics.local_run_events.len();
+        if played_cnt < 20 && local_runs < 10 {
+            if is_manual {
+                self.status_text =
+                    "Need at least 20 played scenarios or 10 logged runs to auto-tune.".to_string();
+            }
+            return;
+        }
+        self.auto_tune_in_flight = true;
+        if is_manual {
+            self.status_text = "Auto-tuning empirical model in background...".to_string();
+        }
+        spawn_auto_tune_potential(
+            AutoTuneRequest {
+                scenarios: self.scenarios.clone(),
+                scores: self.scores.clone(),
+                local_stats: self.local_stats.clone(),
+                user_played_lids: self.user_played_lids.clone(),
+                local_run_events: self.analytics.local_run_events.clone(),
+                benchmark_taxonomy: (!self.benchmark_taxonomy.is_empty())
+                    .then(|| self.benchmark_taxonomy.clone()),
+                base_profile: self.potential_profile.clone(),
+                run_stage1,
+                is_manual,
+            },
+            Arc::clone(&self.shutdown),
+            self.notifier.clone(),
+        );
+    }
+
+    fn maybe_schedule_background_auto_tune(&mut self) {
+        if !self.allow_background_auto_tune
+            || !self.config.auto_tune_potential
+            || self.auto_tune_in_flight
+            || !self.startup_done
+            || !self.startup_analytics_loaded
+            || self.scenarios.is_empty()
         {
-            Ok(res) => {
-                if let Err(err) = save_potential_profile(&self.profile_path, &res.profile) {
-                    log::warn!("Could not save calibrated potential_profile.json: {err}");
-                }
-                self.status_text = format!(
-                    "Calibrated on {} runs ({} unpl, {} played) · MAE {} -> {} pts (unpl {:.0}%, center +{:.2} dL, fl {:.0}%, ovh {:.0}s)",
-                    res.total_runs,
-                    res.unplayed_runs,
-                    res.played_runs,
-                    format_with_commas(res.old_mae.round() as i64),
-                    format_with_commas(res.new_mae.round() as i64),
-                    res.profile.unplayed_capture_rate * 100.0,
-                    res.profile.capture_logit_center,
-                    res.profile.capture_floor * 100.0,
-                    res.profile.duration_overhead_secs,
-                );
-                log::info!("{}", self.status_text);
-                self.potential_profile = res.profile;
-                self.rebuild_rows();
-            }
-            Err(msg) => {
-                self.status_text = msg;
-            }
+            return;
+        }
+        let played_cnt = self.played_scenario_count();
+        let local_runs = self.analytics.local_run_events.len();
+        if let Some(plan) = plan_background_auto_tune(
+            played_cnt,
+            local_runs,
+            self.potential_profile.calibration.as_ref(),
+        ) {
+            self.trigger_auto_tune(plan.run_stage1, false);
         }
     }
 
@@ -2596,6 +2650,7 @@ impl KovaaksApp {
                         // Fresh cache without credentials yet: fetch public scenario catalog automatically.
                         self.start_fetch(FetchMode::Startup);
                     }
+                    self.maybe_schedule_background_auto_tune();
                 }
                 WorkerEvent::DataReloaded {
                     scenarios,
@@ -2613,6 +2668,7 @@ impl KovaaksApp {
                     self.global_points_sum = global_points;
                     needs_rebuild = true;
                     needs_next_rank = true;
+                    self.maybe_schedule_background_auto_tune();
                 }
                 WorkerEvent::PotentialProfileReloaded { profile, message } => {
                     if profile != self.potential_profile {
@@ -2690,11 +2746,68 @@ impl KovaaksApp {
                     self.status_text = message;
                     needs_rebuild = true;
                 }
+                WorkerEvent::PotentialAutoTuned {
+                    profile,
+                    summary,
+                    is_manual,
+                    params_changed,
+                    metadata_changed,
+                    changed_fields,
+                } => {
+                    self.auto_tune_in_flight = false;
+                    let mut merged = self.potential_profile.clone();
+                    merged.merge_empirical_calibration_from(&profile, params_changed);
+                    if params_changed {
+                        self.previous_profile_state = Some((
+                            self.potential_profile.clone(),
+                            self.potential_formula
+                                .as_deref()
+                                .map(|f| f.source().to_string()),
+                        ));
+                        self.potential_profile = merged;
+                        if let Err(err) =
+                            save_potential_profile(&self.profile_path, &self.potential_profile)
+                        {
+                            log::warn!("Could not save auto-tuned potential_profile.json: {err}");
+                        }
+                        if self.recompute_profile_hash() {
+                            self.record_active_profile_snapshot();
+                        }
+                        self.telemetry.append_experiment(ExperimentLedgerEntry {
+                            timestamp: Self::current_unix_secs(),
+                            event: "auto_tune".to_string(),
+                            profile_hash: self.active_profile_hash.clone(),
+                            profile_name: self.potential_profile.name.clone(),
+                            note: self.potential_profile.note.clone(),
+                            has_custom_formula: self.potential_formula.is_some(),
+                            detail: Some(changed_fields.join(", ")),
+                        });
+                        log::info!("{summary}");
+                        self.status_text = summary;
+                        needs_rebuild = true;
+                    } else if metadata_changed {
+                        self.potential_profile = merged;
+                        if let Err(err) =
+                            save_potential_profile(&self.profile_path, &self.potential_profile)
+                        {
+                            log::warn!(
+                                "Could not save calibration metadata to potential_profile.json: {err}"
+                            );
+                        }
+                        if is_manual {
+                            self.status_text = summary;
+                        }
+                    } else if is_manual {
+                        self.status_text = summary;
+                    }
+                }
                 WorkerEvent::AnalyticsUpdated(snapshot) => {
                     self.analytics = snapshot;
+                    self.startup_analytics_loaded = true;
                     if !needs_rebuild {
                         self.refresh_next_rank_breakdown();
                     }
+                    self.maybe_schedule_background_auto_tune();
                 }
                 WorkerEvent::ScenarioHistoryLoaded { lid, points } => {
                     if self.selected_history_lid.as_deref() == Some(lid.as_str()) {
@@ -2708,6 +2821,7 @@ impl KovaaksApp {
                     was_local_dry_fast_path,
                 } => {
                     self.analytics = analytics;
+                    self.startup_analytics_loaded = true;
                     if !needs_rebuild {
                         self.refresh_next_rank_breakdown();
                     }
@@ -2730,6 +2844,7 @@ impl KovaaksApp {
                             was_local_dry_fast_path,
                         );
                     }
+                    self.maybe_schedule_background_auto_tune();
                 }
                 WorkerEvent::RunSyncStatus {
                     scenario_name,
@@ -6547,6 +6662,15 @@ impl KovaaksApp {
                                 &mut self.settings_modal.auto_fit_columns,
                                 "Auto fit columns to window (disables resizing)",
                             );
+                            ui.add_space(5.0);
+                            theme::styled_checkbox(
+                                ui,
+                                &mut self.settings_modal.auto_tune_potential,
+                                "Auto-tune empirical Climb Score (LOO & CV-guarded calibration)",
+                            )
+                            .on_hover_text(
+                                "Automatically updates LOO weights on catalog refreshes and CV-guarded capture/overhead every 10 runs without changing your Climb Mode preset.",
+                            );
                                 }
                             }
                         });
@@ -6687,6 +6811,9 @@ impl KovaaksApp {
             next_cfg.refresh_interval = refresh_interval;
             next_cfg.always_show_total_points = self.settings_modal.always_show_total_points;
             next_cfg.auto_fit_columns = self.settings_modal.auto_fit_columns;
+            let enabled_auto_tune = !self.config.auto_tune_potential
+                && self.settings_modal.auto_tune_potential;
+            next_cfg.auto_tune_potential = self.settings_modal.auto_tune_potential;
             next_cfg.autoplay_mode = self.settings_modal.autoplay_mode;
             next_cfg.autoplay_max_dry_runs =
                 self.settings_modal.autoplay_max_dry_runs.clamp(1, 10);
@@ -6721,6 +6848,9 @@ impl KovaaksApp {
                 self.clear_jwt_token();
             }
             self.sync_shared_auth();
+            if enabled_auto_tune {
+                self.maybe_schedule_background_auto_tune();
+            }
 
             self.settings_modal.busy = true;
             self.settings_modal.message = "Saving settings...".to_string();
@@ -7844,15 +7974,33 @@ impl KovaaksApp {
                                         .size(10.8),
                                 );
                             }
+                            if let Some(cal_summary) = self.potential_profile.calibration_summary()
+                            {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(cal_summary)
+                                        .color(theme::TEXT_MUTED)
+                                        .size(10.3),
+                                );
+                            }
                             ui.add_space(5.0);
-                            let can_calibrate = self.analytics.local_run_events.len() >= 10;
+                            let can_auto_tune = !self.auto_tune_in_flight
+                                && (self.played_scenario_count() >= 20
+                                    || self.analytics.local_run_events.len() >= 10);
+                            let tune_lbl = if self.auto_tune_in_flight {
+                                "Tuning..."
+                            } else {
+                                "Auto-Tune"
+                            };
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                if theme::compact_secondary_button(ui, "Calibrate", can_calibrate)
-                                    .on_hover_text(if can_calibrate {
-                                        "Auto-fit capture rates from your logged local runs"
+                                if theme::compact_secondary_button(ui, tune_lbl, can_auto_tune)
+                                    .on_hover_text(if self.auto_tune_in_flight {
+                                        "Empirical auto-tuning running in the background..."
+                                    } else if can_auto_tune {
+                                        "Auto-tune empirical LOO weights, capture curve & overhead in the background (preserves your Climb Mode)"
                                     } else {
-                                        "Log at least 10 local runs to auto-calibrate"
+                                        "Play >= 20 scenarios or log >= 10 local runs to auto-tune"
                                     })
                                     .clicked()
                                 {
@@ -7865,12 +8013,32 @@ impl KovaaksApp {
                                     open_profile = true;
                                 }
                                 if theme::compact_secondary_button(ui, "Reset", true)
-                                    .on_hover_text("Reset potential_profile.json to Balanced defaults")
+                                    .on_hover_text(
+                                        "Reset Climb Mode and empirical calibration to defaults",
+                                    )
                                     .clicked()
                                 {
                                     reset_profile = true;
                                 }
                             });
+                            ui.add_space(4.0);
+                            let mut auto_tune_enabled = self.config.auto_tune_potential;
+                            if theme::styled_checkbox(
+                                ui,
+                                &mut auto_tune_enabled,
+                                "Auto-tune in background",
+                            )
+                            .on_hover_text(
+                                "Keep LOO weights and CV-guarded capture/overhead tuned automatically without overwriting Climb Mode presets",
+                            )
+                            .changed()
+                            {
+                                self.config.auto_tune_potential = auto_tune_enabled;
+                                self.persist_config();
+                                if auto_tune_enabled {
+                                    self.maybe_schedule_background_auto_tune();
+                                }
+                            }
                         }
                     });
             });
@@ -7905,7 +8073,7 @@ impl KovaaksApp {
             self.status_text = format!("Copied: {name}");
         }
         if calibrate_profile {
-            self.calibrate_profile_from_logged_runs();
+            self.trigger_auto_tune(true, true);
         }
         if open_profile {
             if !self.profile_path.exists() {
@@ -8679,6 +8847,8 @@ impl KovaaksApp {
                                     ));
                                 });
                                 ui.add_space(6.0);
+                                let can_auto_tune = self.played_scenario_count() >= 20
+                                    || self.analytics.local_run_events.len() >= 10;
                                 let actions = analytics::render_analytics_view(
                                     ui,
                                     &self.all_rows,
@@ -8687,9 +8857,11 @@ impl KovaaksApp {
                                     self.selected_scenario.as_deref(),
                                     &mut self.opportunity_filter,
                                     &mut self.opportunity_logit_x,
+                                    can_auto_tune,
+                                    self.auto_tune_in_flight,
                                 );
                                 if actions.calibrate_profile {
-                                    self.calibrate_profile_from_logged_runs();
+                                    self.trigger_auto_tune(true, true);
                                 }
                                 if let Some(name) = actions.select_scenario {
                                     self.select_scenario(name);
@@ -9243,8 +9415,11 @@ mod tests {
             fetch_cancel: Arc::new(AtomicBool::new(false)),
             watcher_stop: Arc::new(AtomicBool::new(false)),
             startup_done: true,
+            startup_analytics_loaded: true,
             initial_fetch_triggered: true,
             fetch_in_progress: true,
+            auto_tune_in_flight: false,
+            allow_background_auto_tune: false,
             last_auto_refresh: Instant::now(),
             active_tab: ActiveTab::Tracker,
             analytics: AnalyticsSnapshot::default(),
@@ -9451,12 +9626,48 @@ mod tests {
         app.autoplay_current_scenario = Some("beanTS".to_string());
         app.autoplay_dry_runs_on_current = 2;
 
-        // Switching presets persists to the isolated TempDir profile and updates Potential.
+        // Switching presets persists to the isolated TempDir profile while preserving empirical
+        // calibration, and background auto-tune merges cleanly without clobbering active strategy.
         app.apply_climb_preset(ClimbPreset::MaxVelocity);
         assert_eq!(app.potential_profile.name, "Max Velocity");
         assert!(app.profile_path.exists());
+
+        // Simulate a background auto-tune finishing after the user switched to PB Push.
+        app.apply_climb_preset(ClimbPreset::PbPush);
+        let mut tuned = ClimbPreset::MaxVelocity.to_profile();
+        tuned.capture_logit_center = 2.05;
+        tuned.capture_scale = 0.30;
+        tuned.duration_overhead_secs = 30.5;
+        tuned.calibration = Some(crate::potential::CalibrationMeta {
+            tuned_at_unix: 1_760_000_000,
+            loo_scenarios: 7_329,
+            replay_runs: 120,
+            replay_played_scenarios: 22,
+            loo_logit_rmse: Some(0.946),
+            cv_replay_rmse: Some(945.0),
+            cv_spearman_rho: Some(0.73),
+        });
+        app.auto_tune_in_flight = true;
+        app.drain_worker_events(vec![WorkerEvent::PotentialAutoTuned {
+            profile: tuned,
+            summary: "Auto-tuned · 7,329 LOO · 120 runs".to_string(),
+            is_manual: false,
+            params_changed: true,
+            metadata_changed: true,
+            changed_fields: vec!["capture_logit_center=2.05".to_string()],
+        }]);
+        assert!(!app.auto_tune_in_flight);
+        assert_eq!(app.potential_profile.matching_preset(), Some(ClimbPreset::PbPush));
+        assert!((app.potential_profile.played_capture_weight - 0.35).abs() < 1e-9);
+        assert!((app.potential_profile.capture_logit_center - 2.05).abs() < 1e-9);
+        assert!((app.potential_profile.duration_overhead_secs - 30.5).abs() < 1e-9);
+
+        // Switching to Balanced keeps the empirically calibrated parameters intact.
         app.apply_climb_preset(ClimbPreset::Balanced);
         assert_eq!(app.potential_profile.matching_preset(), Some(ClimbPreset::Balanced));
+        assert!((app.potential_profile.capture_logit_center - 2.05).abs() < 1e-9);
+        assert!((app.potential_profile.duration_overhead_secs - 30.5).abs() < 1e-9);
+        app.inspector_model_details_open = true;
 
         let ctx = egui::Context::default();
         theme::apply_theme(&ctx);

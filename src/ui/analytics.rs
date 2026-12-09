@@ -195,6 +195,7 @@ pub fn format_run_feedback_banner(ev: &ScoreEventRecord) -> (String, Color32) {
 }
 
 /// Render the full Analytics & Calibration view inside the main card.
+#[allow(clippy::too_many_arguments)]
 pub fn render_analytics_view(
     ui: &mut egui::Ui,
     all_rows: &[TableRow],
@@ -203,6 +204,8 @@ pub fn render_analytics_view(
     selected_scenario: Option<&str>,
     opp_filter: &mut OpportunityFilter,
     opp_logit_x: &mut bool,
+    can_auto_tune: bool,
+    auto_tune_in_flight: bool,
 ) -> AnalyticsActions {
     let mut actions = AnalyticsActions::default();
     let now_unix = SystemTime::now()
@@ -261,6 +264,8 @@ pub fn render_analytics_view(
                             &snapshot.local_run_events,
                             &metrics,
                             bottom_card_h,
+                            can_auto_tune,
+                            auto_tune_in_flight,
                             &mut actions,
                         );
                     });
@@ -283,6 +288,8 @@ pub fn render_analytics_view(
                     &snapshot.local_run_events,
                     &metrics,
                     230.0,
+                    can_auto_tune,
+                    auto_tune_in_flight,
                     &mut actions,
                 );
                 ui.add_space(8.0);
@@ -1009,6 +1016,8 @@ fn render_calibration_card(
     events: &[ScoreEventRecord],
     metrics: &CalibrationMetrics,
     height: f32,
+    can_auto_tune: bool,
+    auto_tune_in_flight: bool,
     actions: &mut AnalyticsActions,
 ) {
     Frame::new()
@@ -1025,13 +1034,20 @@ fn render_calibration_card(
                     theme::TEXT_PRIMARY,
                 ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let can_cal = metrics.total_logged_events >= 10;
+                    let can_cal = !auto_tune_in_flight && (can_auto_tune || metrics.total_logged_events >= 10);
+                    let lbl = if auto_tune_in_flight {
+                        "Tuning..."
+                    } else {
+                        "Auto-Tune"
+                    };
                     let cal_btn =
-                        theme::compact_secondary_button(ui, "Calibrate", can_cal).on_hover_text(
-                            if can_cal {
-                                "Auto-fit unplayed & played capture rates from your logged runs"
+                        theme::compact_secondary_button(ui, lbl, can_cal).on_hover_text(
+                            if auto_tune_in_flight {
+                                "Empirical auto-tuning running in the background..."
+                            } else if can_cal {
+                                "Auto-tune empirical LOO weights, capture odds & overhead in the background (preserves your Climb Mode)"
                             } else {
-                                "Log at least 10 local runs to auto-calibrate Potential"
+                                "Play >= 20 scenarios or log >= 10 local runs to auto-tune"
                             },
                         );
                     if cal_btn.clicked() {

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{Local, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
@@ -23,10 +24,11 @@ use crate::db::{
 };
 use crate::formula_expr::{CompiledFormula, POTENTIAL_FORMULA_FILENAME, load_formula_file};
 use crate::potential::{
-    POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME, PotentialBreakdown, PotentialModel,
-    PotentialProfile, PotentialRules, blend_capture_with_empirical_prob, build_formula_features,
+    CalibrationMeta, POTENTIAL_PROFILE_FILENAME, POTENTIAL_RULES_FILENAME, PotentialBreakdown,
+    PotentialModel, PotentialProfile, PotentialRules, apply_early_dry_run_decay,
+    blend_capture_with_empirical_prob, build_formula_features, calibrate_profile_from_events,
     compute_readiness_factor, load_potential_profile, load_potential_rules, logit,
-    played_capture_probability_curved, save_potential_profile,
+    played_capture_probability_curved, save_potential_profile, spearman_correlation,
 };
 use crate::scoring::{calculate_rank_percentile, clean_aim_type, format_with_commas, normalize_scenario_name};
 use crate::stats::{LocalScenarioStats, LocalStatRecord, median_f64};
@@ -275,6 +277,32 @@ pub struct OptimizeReport {
     pub optimized_profile: PotentialProfile,
     pub diff: DiffReport,
     pub changed_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_replay_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_base_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_spearman_rho: Option<f64>,
+    #[serde(default)]
+    pub cv_guarded_capture: bool,
+}
+
+/// Result of a unified, cancellable empirical auto-tune pass (Stage 1 LOO + CV-guarded Stage 2).
+#[derive(Debug, Clone)]
+pub struct AutoTuneOutcome {
+    pub profile: PotentialProfile,
+    pub changed_fields: Vec<String>,
+    pub stage1_ran: bool,
+    pub stage2_ran: bool,
+    pub loo_scenarios: usize,
+    pub loo_rmse_before: Option<f64>,
+    pub loo_rmse_after: Option<f64>,
+    pub replay_runs: usize,
+    pub replay_played_scenarios: usize,
+    pub cv_replay_rmse: Option<f64>,
+    pub cv_base_rmse: Option<f64>,
+    pub cv_spearman_rho: Option<f64>,
+    pub cv_guarded_capture: bool,
 }
 
 /// Evaluate a profile + optional formula script + optional rules against `EvalDataset`.
@@ -846,6 +874,8 @@ fn rescore_from_pre_breakdown(
                     bd.clean_runs.max(3),
                     profile.score_prob_weight,
                 );
+            } else if bd.runs_since_pb > 0 {
+                raw_cap = apply_early_dry_run_decay(raw_cap, bd.runs_since_pb);
             }
             let cap = 1.0 - cap_w + cap_w * raw_cap;
             updated.raw_capture_prob = raw_cap;
@@ -1172,16 +1202,40 @@ pub fn diff_models(
     }
 }
 
-/// Two-stage regularized coordinate search over `PotentialProfile`:
-/// 1) Minimize strict LOO logit RMSE across all played scenarios (target-percentile sub-model).
-/// 2) Minimize Bayesian-regularized replay loss on logged `local_run` events (capture sub-model).
-pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> OptimizeReport {
+/// Cancellable, two-stage empirical auto-tuner over `PotentialProfile`:
+/// 1) Minimize strict LOO logit RMSE across all played scenarios (non-collinear ridge & friend
+///    empirical-Bayes hyperparameters, safe at high N).
+/// 2) Fit scenario-weighted, grouped-CV-guarded capture curve, unplayed capture rate, and
+///    empirical turnaround overhead via `calibrate_profile_from_events`.
+///
+/// Strictly preserves the profile's strategy layer (`name`, `unplayed_multiplier`,
+/// `played_capture_weight`, `tie_wall_weight`, `leverage_weight`, `plateau_*`, `autoplay`, etc.).
+/// Returns `None` if cancelled via `cancel`.
+pub fn auto_tune_profile(
+    dataset: &EvalDataset,
+    base: &PotentialProfile,
+    run_stage1: bool,
+    cancel: Option<&AtomicBool>,
+) -> Option<AutoTuneOutcome> {
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    if is_cancelled() {
+        return None;
+    }
+
     let base_san = base.clone().sanitized();
     let mut best = base_san.clone();
     let mut changed_fields = Vec::new();
+    let mut stage1_ran = false;
+    let mut loo_scenarios = best
+        .calibration
+        .as_ref()
+        .map(|c| c.loo_scenarios)
+        .unwrap_or(0);
+    let mut loo_rmse_before = None;
+    let mut loo_rmse_after = best.calibration.as_ref().and_then(|c| c.loo_logit_rmse);
 
     // Stage 1: LOO logit RMSE on all played scenarios (with full benchmark taxonomy & cm/360 context).
-    let eval_loo_loss = |p: &PotentialProfile| -> f64 {
+    let eval_loo_metrics = |p: &PotentialProfile| -> (usize, f64, f64) {
         let model = PotentialModel::fit_with_context(
             &dataset.scenarios,
             &dataset.scores,
@@ -1215,221 +1269,218 @@ pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> Optim
             }
         }
         if n == 0 {
-            return f64::INFINITY;
+            return (0, f64::INFINITY, f64::INFINITY);
         }
         let rmse = (lse / n as f64).sqrt();
         // Tiny L2 shrinkage toward defaults prevents drifting on flat dimensions.
         let def = PotentialProfile::default();
         let reg = 0.0004
             * ((p.subtag_weight - def.subtag_weight).powi(2)
-                + (p.friend_anchor_weight - def.friend_anchor_weight).powi(2)
                 + ((p.token_ridge_lambda - def.token_ridge_lambda) / 30.0).powi(2)
                 + ((p.subtag_prior - def.subtag_prior) / 20.0).powi(2)
-                + ((p.friend_prior_precision - def.friend_prior_precision) / 2.0).powi(2)
-                + (p.friend_slope_shrinkage - def.friend_slope_shrinkage).powi(2));
-        rmse + reg
+                + ((p.friend_prior_precision - def.friend_prior_precision) / 1.0).powi(2)
+                + (p.friend_slope_shrinkage - def.friend_slope_shrinkage).powi(2)
+                + ((p.friend_corr_damping - def.friend_corr_damping) / 0.15).powi(2));
+        (n, rmse, rmse + reg)
     };
 
-    if dataset.scores.len() >= 20 {
-        let mut cur_loss = eval_loo_loss(&best);
-        let mut stage1_grids: Vec<(&str, &[f64])> = vec![
-            ("token_ridge_lambda", &[8.0, 12.0, 20.0, 30.0, 45.0, 70.0]),
-            ("friend_anchor_weight", &[0.5, 0.8, 1.0, 1.25, 1.5, 1.8]),
-            ("friend_prior_precision", &[0.2, 0.35, 0.55, 0.8, 1.2, 1.8]),
-            ("friend_slope_shrinkage", &[0.0, 0.5, 0.8, 1.0]),
-            ("friend_corr_damping", &[0.0, 0.03, 0.06, 0.12, 0.20]),
-            ("friend_var_floor", &[0.05, 0.10, 0.15, 0.25, 0.45]),
-        ];
-        if dataset.scores.len() < 30 || best.token_ridge_weight < 0.999 {
-            stage1_grids.push(("subtag_weight", &[0.0, 0.35, 0.65, 0.85, 1.0]));
-            stage1_grids.push(("subtag_prior", &[5.0, 10.0, 15.0, 25.0, 40.0]));
-            stage1_grids.push(("aim_resid_prior", &[3.0, 6.0, 8.0, 15.0, 30.0]));
-        }
-        for (field, grid) in stage1_grids {
-            let mut best_val = None;
-            for &val in grid {
-                let mut cand = best.clone();
-                match field {
-                    "token_ridge_lambda" => cand.token_ridge_lambda = val,
-                    "friend_anchor_weight" => cand.friend_anchor_weight = val,
-                    "friend_prior_precision" => cand.friend_prior_precision = val,
-                    "friend_slope_shrinkage" => cand.friend_slope_shrinkage = val,
-                    "friend_corr_damping" => cand.friend_corr_damping = val,
-                    "friend_var_floor" => cand.friend_var_floor = val,
-                    "subtag_weight" => cand.subtag_weight = val,
-                    "subtag_prior" => cand.subtag_prior = val,
-                    "aim_resid_prior" => cand.aim_resid_prior = val,
-                    _ => {}
+    if run_stage1 && dataset.scores.len() >= 20 {
+        let (n_loo, rmse0, mut cur_loss) = eval_loo_metrics(&best);
+        if n_loo >= 20 && cur_loss.is_finite() {
+            stage1_ran = true;
+            loo_scenarios = n_loo;
+            loo_rmse_before = Some(rmse0);
+            let mut cur_rmse = rmse0;
+
+            // Tune `friend_prior_precision` directly (leaving `friend_anchor_weight` fixed so
+            // the collinear ratio `prior / fw` never pegs both knobs on opposite boundaries).
+            let mut stage1_grids: Vec<(&str, &[f64])> = vec![
+                ("token_ridge_lambda", &[3.0, 5.0, 8.0, 12.0, 20.0, 35.0, 60.0]),
+                ("friend_prior_precision", &[0.06, 0.10, 0.16, 0.25, 0.40, 0.65, 1.0, 1.6]),
+                ("friend_slope_shrinkage", &[0.0, 0.4, 0.65, 0.8, 0.9, 1.0]),
+                ("friend_corr_damping", &[0.0, 0.02, 0.05, 0.10, 0.18]),
+                ("friend_var_floor", &[0.02, 0.04, 0.08, 0.15, 0.30]),
+            ];
+            if n_loo < 30 || best.token_ridge_weight < 0.999 {
+                stage1_grids.push(("subtag_weight", &[0.0, 0.35, 0.65, 0.85, 1.0]));
+                stage1_grids.push(("subtag_prior", &[5.0, 10.0, 15.0, 25.0, 40.0]));
+                stage1_grids.push(("aim_resid_prior", &[3.0, 6.0, 8.0, 15.0, 30.0]));
+            }
+            for (field, grid) in stage1_grids {
+                let current_val = match field {
+                    "token_ridge_lambda" => best.token_ridge_lambda,
+                    "friend_prior_precision" => best.friend_prior_precision,
+                    "friend_slope_shrinkage" => best.friend_slope_shrinkage,
+                    "friend_corr_damping" => best.friend_corr_damping,
+                    "friend_var_floor" => best.friend_var_floor,
+                    "subtag_weight" => best.subtag_weight,
+                    "subtag_prior" => best.subtag_prior,
+                    "aim_resid_prior" => best.aim_resid_prior,
+                    _ => f64::NAN,
+                };
+                let mut best_val = None;
+                for &val in grid {
+                    if is_cancelled() {
+                        return None;
+                    }
+                    if (val - current_val).abs() < 1e-9 {
+                        continue;
+                    }
+                    let mut cand = best.clone();
+                    match field {
+                        "token_ridge_lambda" => cand.token_ridge_lambda = val,
+                        "friend_prior_precision" => cand.friend_prior_precision = val,
+                        "friend_slope_shrinkage" => cand.friend_slope_shrinkage = val,
+                        "friend_corr_damping" => cand.friend_corr_damping = val,
+                        "friend_var_floor" => cand.friend_var_floor = val,
+                        "subtag_weight" => cand.subtag_weight = val,
+                        "subtag_prior" => cand.subtag_prior = val,
+                        "aim_resid_prior" => cand.aim_resid_prior = val,
+                        _ => {}
+                    }
+                    let (_, rmse, loss) = eval_loo_metrics(&cand);
+                    if loss + 1e-5 < cur_loss {
+                        cur_loss = loss;
+                        cur_rmse = rmse;
+                        best_val = Some(val);
+                    }
                 }
-                let loss = eval_loo_loss(&cand);
-                if loss + 1e-5 < cur_loss {
-                    cur_loss = loss;
-                    best_val = Some(val);
+                if let Some(v) = best_val {
+                    match field {
+                        "token_ridge_lambda" => best.token_ridge_lambda = v,
+                        "friend_prior_precision" => best.friend_prior_precision = v,
+                        "friend_slope_shrinkage" => best.friend_slope_shrinkage = v,
+                        "friend_corr_damping" => best.friend_corr_damping = v,
+                        "friend_var_floor" => best.friend_var_floor = v,
+                        "subtag_weight" => best.subtag_weight = v,
+                        "subtag_prior" => best.subtag_prior = v,
+                        "aim_resid_prior" => best.aim_resid_prior = v,
+                        _ => {}
+                    }
+                    changed_fields.push(format!("{field}={v}"));
                 }
             }
-            if let Some(v) = best_val {
-                match field {
-                    "token_ridge_lambda" => best.token_ridge_lambda = v,
-                    "friend_anchor_weight" => best.friend_anchor_weight = v,
-                    "friend_prior_precision" => best.friend_prior_precision = v,
-                    "friend_slope_shrinkage" => best.friend_slope_shrinkage = v,
-                    "friend_corr_damping" => best.friend_corr_damping = v,
-                    "friend_var_floor" => best.friend_var_floor = v,
-                    "subtag_weight" => best.subtag_weight = v,
-                    "subtag_prior" => best.subtag_prior = v,
-                    "aim_resid_prior" => best.aim_resid_prior = v,
-                    _ => {}
-                }
-                changed_fields.push(format!("{field}={v}"));
-            }
+            loo_rmse_after = Some(cur_rmse);
         }
     }
 
-    // Stage 2: Regularized RMSE + ranking calibration on logged local_run events.
-    // Uses RMSE (proper scoring rule for E[pts/run]) rather than L1 MAE so zero-inflated
-    // played dry runs do not collapse expected played gains toward the median (0).
-    if dataset.local_run_events.len() >= 10 {
-        let model = PotentialModel::fit_with_context(
-            &dataset.scenarios,
-            &dataset.scores,
-            best.clone(),
-            None,
-            None,
-            dataset.benchmark_taxonomy.clone(),
-            Some(&dataset.local_stats),
-        )
-        .with_reference_date(dataset.reference_date);
-        let eval_replay_loss = |p: &PotentialProfile| -> f64 {
-            let rep = evaluate_historical_replay(dataset, &model, p, None);
-            let Some(rmse) = rep.candidate_replay_rmse else {
-                return f64::INFINITY;
-            };
-            let rho_bonus = rep.candidate_spearman_rho.unwrap_or(0.0) * 180.0;
-            let def = PotentialProfile::default();
-            let reg = 90.0
-                * ((p.unplayed_capture_rate - def.unplayed_capture_rate).powi(2)
-                    + (p.capture_logit_center - def.capture_logit_center).powi(2) * 0.35
-                    + ((p.capture_floor - def.capture_floor) / 0.10).powi(2) * 0.25
-                    + (p.capture_scale - def.capture_scale).powi(2)
-                    + (p.score_prob_weight - def.score_prob_weight).powi(2) * 0.50
-                    + ((p.duration_overhead_secs - def.duration_overhead_secs) / 25.0).powi(2));
-            rmse - rho_bonus + reg
-        };
+    if is_cancelled() {
+        return None;
+    }
 
-        let mut cur_loss = eval_replay_loss(&best);
-        let cap_ceiling = (best.capture_floor + best.capture_span).clamp(0.25, 1.0);
-        let stage2_grids: [(&str, &[f64]); 8] = [
-            ("unplayed_capture_rate", &[0.55, 0.65, 0.72, 0.78, 0.85, 0.92]),
-            ("capture_logit_center", &[1.0, 1.3, 1.55, 1.8, 2.05, 2.3, 2.55, 2.75]),
-            ("capture_floor", &[0.03, 0.05, 0.07, 0.10, 0.14]),
-            ("capture_scale", &[0.30, 0.38, 0.45, 0.60, 0.80]),
-            ("score_prob_weight", &[0.15, 0.25, 0.35, 0.50]),
-            ("duration_overhead_secs", &[10.0, 15.0, 20.0, 25.0, 30.0, 35.0]),
-            ("pb_age_weight", &[0.0, 0.08, 0.15, 0.25]),
-            ("prior_effort_weight", &[0.0, 0.10, 0.15, 0.25]),
-        ];
-        for (field, grid) in stage2_grids {
-            let mut best_val = None;
-            for &val in grid {
-                let mut cand = best.clone();
-                match field {
-                    "unplayed_capture_rate" => cand.unplayed_capture_rate = val,
-                    "capture_logit_center" => cand.capture_logit_center = val,
-                    "capture_floor" => {
-                        cand.capture_floor = val;
-                        cand.capture_span = (cap_ceiling - val).max(0.05);
-                    }
-                    "capture_scale" => cand.capture_scale = val,
-                    "score_prob_weight" => cand.score_prob_weight = val,
-                    "duration_overhead_secs" => cand.duration_overhead_secs = val,
-                    "pb_age_weight" => cand.pb_age_weight = val,
-                    "prior_effort_weight" => cand.prior_effort_weight = val,
-                    _ => {}
-                }
-                cand = cand.sanitized();
-                let loss = eval_replay_loss(&cand);
-                if loss + 1e-4 < cur_loss {
-                    cur_loss = loss;
-                    best_val = Some(val);
-                }
-            }
-            if let Some(v) = best_val {
-                match field {
-                    "unplayed_capture_rate" => best.unplayed_capture_rate = v,
-                    "capture_logit_center" => best.capture_logit_center = v,
-                    "capture_floor" => {
-                        best.capture_floor = v;
-                        best.capture_span = ((cap_ceiling - v).max(0.05) * 100.0).round() / 100.0;
-                    }
-                    "capture_scale" => best.capture_scale = v,
-                    "score_prob_weight" => best.score_prob_weight = v,
-                    "duration_overhead_secs" => best.duration_overhead_secs = v,
-                    "pb_age_weight" => best.pb_age_weight = v,
-                    "prior_effort_weight" => best.prior_effort_weight = v,
-                    _ => {}
-                }
-                best = best.sanitized();
-                changed_fields.push(format!("{field}={v}"));
-            }
+    // Stage 2: Scenario-weighted, grouped-CV-guarded empirical calibration on logged `local_run`
+    // events (unplayed capture, played capture curve, overhead, and optional score_prob_weight).
+    let mut stage2_ran = false;
+    let mut replay_runs = best.calibration.as_ref().map(|c| c.replay_runs).unwrap_or(0);
+    let mut replay_played_scenarios = best
+        .calibration
+        .as_ref()
+        .map(|c| c.replay_played_scenarios)
+        .unwrap_or(0);
+    let mut cv_replay_rmse = best.calibration.as_ref().and_then(|c| c.cv_replay_rmse);
+    let mut cv_base_rmse = None;
+    let mut cv_spearman_rho = best.calibration.as_ref().and_then(|c| c.cv_spearman_rho);
+    let mut cv_guarded_capture = false;
+
+    if let Ok(cal) = calibrate_profile_from_events(&best, &dataset.local_run_events) {
+        stage2_ran = true;
+        replay_runs = cal.total_runs;
+        replay_played_scenarios = cal.distinct_played_scenarios;
+        cv_replay_rmse = cal.cv_rmse;
+        cv_base_rmse = cal.cv_base_rmse;
+        cv_spearman_rho = cal.cv_spearman_rho;
+        cv_guarded_capture = cal.cv_guarded_capture;
+
+        let p = cal.profile;
+        if (p.unplayed_capture_rate - best.unplayed_capture_rate).abs() > 1e-4 {
+            changed_fields.push(format!("unplayed_capture_rate={:.3}", p.unplayed_capture_rate));
         }
+        if (p.capture_logit_center - best.capture_logit_center).abs() > 1e-4 {
+            changed_fields.push(format!("capture_logit_center={:.2}", p.capture_logit_center));
+        }
+        if (p.capture_floor - best.capture_floor).abs() > 1e-4 {
+            changed_fields.push(format!("capture_floor={:.2}", p.capture_floor));
+        }
+        if (p.capture_scale - best.capture_scale).abs() > 1e-4 {
+            changed_fields.push(format!("capture_scale={:.2}", p.capture_scale));
+        }
+        if (p.score_prob_weight - best.score_prob_weight).abs() > 1e-4 {
+            changed_fields.push(format!("score_prob_weight={:.2}", p.score_prob_weight));
+        }
+        if (p.duration_overhead_secs - best.duration_overhead_secs).abs() > 1e-4 {
+            changed_fields.push(format!(
+                "duration_overhead_secs={:.1}",
+                p.duration_overhead_secs
+            ));
+        }
+        best = p;
+    }
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if stage1_ran || stage2_ran {
+        best.calibration = Some(CalibrationMeta {
+            tuned_at_unix: now_unix,
+            loo_scenarios,
+            replay_runs,
+            replay_played_scenarios,
+            loo_logit_rmse: loo_rmse_after,
+            cv_replay_rmse,
+            cv_spearman_rho,
+        });
     }
 
     best.note = Some(if changed_fields.is_empty() {
-        "Optimizer confirmed current parameters are locally optimal".to_string()
+        "Auto-tune confirmed current empirical parameters are locally optimal".to_string()
     } else {
-        format!("Optimized: {}", changed_fields.join(", "))
+        format!("Auto-tuned: {}", changed_fields.join(", "))
     });
     best = best.sanitized();
 
-    let diff = diff_models(dataset, &base_san, None, None, &best, None, None, 20);
-    OptimizeReport {
-        optimized_profile: best,
-        diff,
+    Some(AutoTuneOutcome {
+        profile: best,
         changed_fields,
-    }
+        stage1_ran,
+        stage2_ran,
+        loo_scenarios,
+        loo_rmse_before,
+        loo_rmse_after,
+        replay_runs,
+        replay_played_scenarios,
+        cv_replay_rmse,
+        cv_base_rmse,
+        cv_spearman_rho,
+        cv_guarded_capture,
+    })
 }
 
-fn spearman_correlation(pairs: &[(f64, f64)]) -> Option<f64> {
-    let n = pairs.len();
-    if n < 3 {
-        return None;
+/// Two-stage empirical optimizer over `PotentialProfile` (Stage 1 LOO + CV-guarded Stage 2)
+/// returning the full before/after `DiffReport`.
+pub fn optimize_profile(dataset: &EvalDataset, base: &PotentialProfile) -> OptimizeReport {
+    let base_san = base.clone().sanitized();
+    let outcome = auto_tune_profile(dataset, &base_san, true, None)
+        .expect("uncancellable auto_tune_profile always completes");
+    let diff = diff_models(
+        dataset,
+        &base_san,
+        None,
+        None,
+        &outcome.profile,
+        None,
+        None,
+        20,
+    );
+    OptimizeReport {
+        optimized_profile: outcome.profile,
+        diff,
+        changed_fields: outcome.changed_fields,
+        cv_replay_rmse: outcome.cv_replay_rmse,
+        cv_base_rmse: outcome.cv_base_rmse,
+        cv_spearman_rho: outcome.cv_spearman_rho,
+        cv_guarded_capture: outcome.cv_guarded_capture,
     }
-    let rx = fractional_ranks(&pairs.iter().map(|(x, _)| *x).collect::<Vec<_>>());
-    let ry = fractional_ranks(&pairs.iter().map(|(_, y)| *y).collect::<Vec<_>>());
-    let mx = rx.iter().sum::<f64>() / n as f64;
-    let my = ry.iter().sum::<f64>() / n as f64;
-    let mut num = 0.0;
-    let mut vx = 0.0;
-    let mut vy = 0.0;
-    for i in 0..n {
-        let dx = rx[i] - mx;
-        let dy = ry[i] - my;
-        num += dx * dy;
-        vx += dx * dx;
-        vy += dy * dy;
-    }
-    let denom = (vx * vy).sqrt();
-    (denom > 1e-12).then(|| (num / denom).clamp(-1.0, 1.0))
-}
-
-fn fractional_ranks(vals: &[f64]) -> Vec<f64> {
-    let n = vals.len();
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
-    let mut ranks = vec![0.0; n];
-    let mut i = 0;
-    while i < n {
-        let mut j = i + 1;
-        while j < n && (vals[idx[j]] - vals[idx[i]]).abs() <= 1e-12 {
-            j += 1;
-        }
-        let avg_rank = (i + j - 1) as f64 * 0.5 + 1.0;
-        for k in i..j {
-            ranks[idx[k]] = avg_rank;
-        }
-        i = j;
-    }
-    ranks
 }
 
 fn ndcg_at_k(pairs: &[(f64, f64)], k: usize) -> Option<f64> {
@@ -1658,11 +1709,29 @@ fn run_optimize_cmd(args: &[String], data_dir: &Path) -> Result<(), String> {
             serde_json::to_string_pretty(&opt).map_err(|e| e.to_string())?
         );
     } else {
-        println!("=== Potential Profile Coordinate Optimizer ===");
+        println!("=== Potential Profile Auto-Tuner (LOO + Grouped-CV Stage 2) ===");
         if opt.changed_fields.is_empty() {
             println!("No improving coordinate move found (current profile is locally optimal).");
         } else {
             println!("Updated parameters: {}", opt.changed_fields.join(", "));
+        }
+        if let Some(cv_rmse) = opt.cv_replay_rmse {
+            let base_txt = opt
+                .cv_base_rmse
+                .map(|b| format!("{b:.0} -> "))
+                .unwrap_or_default();
+            let rho_txt = opt
+                .cv_spearman_rho
+                .map(|r| format!(" | OOS Spearman rho: {r:+.3}"))
+                .unwrap_or_default();
+            let guard_txt = if opt.cv_guarded_capture {
+                " [CV guard held played capture]"
+            } else {
+                ""
+            };
+            println!(
+                "  Scenario-Grouped CV RMSE: {base_txt}{cv_rmse:.0} pts{rho_txt}{guard_txt}"
+            );
         }
         print_diff_report(&opt.diff);
         if let Some(dst) = out_path {

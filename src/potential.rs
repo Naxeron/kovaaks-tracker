@@ -72,10 +72,10 @@ fn default_trend_weight() -> f64 {
     0.10
 }
 fn default_unplayed_capture_rate() -> f64 {
-    0.75
+    0.80
 }
 fn default_capture_logit_center() -> f64 {
-    1.55
+    1.85
 }
 fn default_capture_floor() -> f64 {
     0.05
@@ -84,7 +84,7 @@ fn default_capture_span() -> f64 {
     0.70
 }
 fn default_capture_scale() -> f64 {
-    0.45
+    0.36
 }
 fn default_tie_wall_min_ahead() -> i64 {
     10
@@ -135,7 +135,7 @@ fn default_pb_age_half_life_days() -> f64 {
     90.0
 }
 fn default_score_prob_weight() -> f64 {
-    0.35
+    0.40
 }
 fn default_popularity_growth_weight() -> f64 {
     0.08
@@ -144,7 +144,7 @@ fn default_abort_friction_weight() -> f64 {
     0.15
 }
 fn default_duration_overhead_secs() -> f64 {
-    15.0
+    22.0
 }
 fn default_token_ridge_lambda() -> f64 {
     12.0
@@ -153,7 +153,7 @@ fn default_friend_corr_damping() -> f64 {
     0.02
 }
 fn default_prior_effort_weight() -> f64 {
-    0.15
+    0.10
 }
 fn default_sens_alignment_weight() -> f64 {
     0.5
@@ -370,37 +370,79 @@ impl ClimbPreset {
         }
     }
 
-    pub fn to_profile(self) -> PotentialProfile {
+    /// Apply ONLY this preset's climbing strategy parameters (unplayed preference, capture
+    /// priority weighting, tie-wall/leverage focus, and plateau rotation patience) on top of
+    /// `base`, preserving all empirically calibrated model parameters (LOO ridge/friend weights,
+    /// capture curve, overhead, benchmark boost, custom rules, and Autoplay policy).
+    pub fn apply_to(self, base: &PotentialProfile) -> PotentialProfile {
+        let mut out = base.clone();
+        out.name = self.profile_name().to_string();
         match self {
-            ClimbPreset::Balanced => PotentialProfile::default(),
-            ClimbPreset::MaxVelocity => PotentialProfile {
-                name: self.profile_name().to_string(),
-                unplayed_multiplier: 1.15,
-                played_capture_weight: 1.0,
-                unplayed_capture_rate: 0.75,
-                capture_logit_center: 1.90,
-                tie_wall_weight: 0.80,
-                leverage_weight: 0.30,
-                plateau_start_runs: 2,
-                plateau_decay_runs: 4.0,
-                plateau_max_penalty: 0.75,
-                ..PotentialProfile::default()
-            },
-            ClimbPreset::PbPush => PotentialProfile {
-                name: self.profile_name().to_string(),
-                friend_anchor_weight: 1.25,
-                unplayed_multiplier: 0.65,
-                played_capture_weight: 0.35,
-                unplayed_capture_rate: 0.75,
-                capture_logit_center: 1.30,
-                tie_wall_weight: 1.0,
-                leverage_weight: 0.40,
-                plateau_start_runs: 5,
-                plateau_decay_runs: 10.0,
-                plateau_max_penalty: 0.50,
-                ..PotentialProfile::default()
-            },
+            ClimbPreset::Balanced => {
+                out.unplayed_multiplier = default_one();
+                out.played_capture_weight = default_one();
+                out.tie_wall_weight = default_tie_wall_weight();
+                out.leverage_weight = default_leverage_weight();
+                out.plateau_start_runs = default_plateau_start();
+                out.plateau_decay_runs = default_plateau_decay();
+                out.plateau_max_penalty = default_plateau_max_penalty();
+            }
+            ClimbPreset::MaxVelocity => {
+                out.unplayed_multiplier = 1.15;
+                out.played_capture_weight = 1.0;
+                out.tie_wall_weight = 0.80;
+                out.leverage_weight = 0.30;
+                out.plateau_start_runs = 2;
+                out.plateau_decay_runs = 4.0;
+                out.plateau_max_penalty = 0.75;
+            }
+            ClimbPreset::PbPush => {
+                out.unplayed_multiplier = 0.65;
+                out.played_capture_weight = 0.35;
+                out.tie_wall_weight = 1.0;
+                out.leverage_weight = 0.40;
+                out.plateau_start_runs = 5;
+                out.plateau_decay_runs = 10.0;
+                out.plateau_max_penalty = 0.50;
+            }
         }
+        out.sanitized()
+    }
+
+    pub fn to_profile(self) -> PotentialProfile {
+        self.apply_to(&PotentialProfile::default())
+    }
+}
+
+/// Persisted metadata describing the last empirical auto-tune / calibration pass.
+/// Excluded from `content_hash` so metadata refreshes never split identical model versions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CalibrationMeta {
+    #[serde(default)]
+    pub tuned_at_unix: i64,
+    #[serde(default)]
+    pub loo_scenarios: usize,
+    #[serde(default)]
+    pub replay_runs: usize,
+    #[serde(default)]
+    pub replay_played_scenarios: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loo_logit_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_replay_rmse: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_spearman_rho: Option<f64>,
+}
+
+impl CalibrationMeta {
+    pub fn sanitized(mut self) -> Self {
+        self.loo_logit_rmse = self.loo_logit_rmse.filter(|v| v.is_finite() && *v >= 0.0);
+        self.cv_replay_rmse = self.cv_replay_rmse.filter(|v| v.is_finite() && *v >= 0.0);
+        self.cv_spearman_rho = self
+            .cv_spearman_rho
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(-1.0, 1.0));
+        self
     }
 }
 
@@ -636,6 +678,10 @@ pub struct PotentialProfile {
 
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub scenario_overrides: HashMap<String, f64>,
+
+    /// Metadata from the latest empirical auto-tune / calibration pass (preserved across presets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<CalibrationMeta>,
 }
 
 impl Default for PotentialProfile {
@@ -701,6 +747,7 @@ impl Default for PotentialProfile {
             autoplay: AutoplayPolicy::default(),
             custom_subtags: Vec::new(),
             scenario_overrides: HashMap::new(),
+            calibration: None,
         }
     }
 }
@@ -732,8 +779,10 @@ impl PotentialProfile {
         self.readiness_weight = clean_clamp(self.readiness_weight, 0.0, 0.5, 0.15);
         self.trend_weight = clean_clamp(self.trend_weight, 0.0, 0.3, 0.10);
         self.played_capture_weight = clean_clamp(self.played_capture_weight, 0.0, 1.0, 1.0);
-        self.unplayed_capture_rate = clean_clamp(self.unplayed_capture_rate, 0.25, 1.25, 0.75);
-        self.capture_logit_center = clean_clamp(self.capture_logit_center, 0.40, 2.80, 1.55);
+        self.unplayed_capture_rate =
+            clean_clamp(self.unplayed_capture_rate, 0.25, 1.25, default_unplayed_capture_rate());
+        self.capture_logit_center =
+            clean_clamp(self.capture_logit_center, 0.40, 2.80, default_capture_logit_center());
 
         self.capture_floor = clean_clamp(self.capture_floor, 0.01, 0.60, default_capture_floor());
         self.capture_span = clean_clamp(
@@ -742,7 +791,8 @@ impl PotentialProfile {
             (1.0 - self.capture_floor).max(0.05),
             default_capture_span(),
         );
-        self.capture_scale = clean_clamp(self.capture_scale, 0.10, 2.0, 0.45);
+        self.capture_scale =
+            clean_clamp(self.capture_scale, 0.10, 2.0, default_capture_scale());
         self.tie_wall_min_ahead = self.tie_wall_min_ahead.clamp(1, 5_000);
         self.tie_wall_min_any = self.tie_wall_min_any.clamp(2, 10_000);
         self.tie_wall_add_scale = clean_clamp(self.tie_wall_add_scale, 0.0, 1.5, 0.35);
@@ -769,13 +819,15 @@ impl PotentialProfile {
         self.popularity_growth_weight = clean_clamp(self.popularity_growth_weight, 0.0, 1.0, 0.08);
         self.abort_friction_weight = clean_clamp(self.abort_friction_weight, 0.0, 1.0, 0.15);
         self.friend_dispersion_weight = clean_clamp(self.friend_dispersion_weight, -0.5, 0.5, 0.0);
-        self.duration_overhead_secs = clean_clamp(self.duration_overhead_secs, 0.0, 60.0, 15.0);
+        self.duration_overhead_secs =
+            clean_clamp(self.duration_overhead_secs, 0.0, 60.0, default_duration_overhead_secs());
         self.token_ridge_weight = clean_clamp(self.token_ridge_weight, 0.0, 1.0, 1.0);
         self.token_ridge_lambda = clean_clamp(self.token_ridge_lambda, 2.0, 200.0, 12.0);
         self.friend_slope_shrinkage = clean_clamp(self.friend_slope_shrinkage, 0.0, 1.0, 1.0);
         self.friend_corr_damping = clean_clamp(self.friend_corr_damping, 0.0, 0.5, 0.02);
         self.jensen_correction_weight = clean_clamp(self.jensen_correction_weight, 0.0, 1.0, 1.0);
-        self.prior_effort_weight = clean_clamp(self.prior_effort_weight, 0.0, 0.5, 0.15);
+        self.prior_effort_weight =
+            clean_clamp(self.prior_effort_weight, 0.0, 0.5, default_prior_effort_weight());
         self.benchmark_boost = clean_clamp(self.benchmark_boost, 0.0, 1.5, 0.0);
         self.sens_alignment_weight = clean_clamp(self.sens_alignment_weight, 0.0, 1.0, 0.5);
         self.top_meta_leverage_weight = clean_clamp(self.top_meta_leverage_weight, 0.0, 1.0, 0.25);
@@ -793,22 +845,87 @@ impl PotentialProfile {
             .filter(|(k, _)| !k.trim().is_empty())
             .map(|(k, v)| (k, clean_clamp(v, 0.0, 3.0, 1.0)))
             .collect();
+        self.calibration = self.calibration.map(CalibrationMeta::sanitized);
         self
     }
 
-    /// Return the matching built-in preset if this profile corresponds to one.
+    /// Copy ONLY the empirically calibrated parameters (Stage-1 LOO weights + Stage-2 capture
+    /// curve & overhead) and `calibration` metadata from `tuned` onto `self`, preserving `self`'s
+    /// active strategy layer (`name`, `unplayed_multiplier`, `played_capture_weight`, `tie_wall_weight`,
+    /// `leverage_weight`, `plateau_*`, `benchmark_boost`, `autoplay`, custom rules, overrides).
+    pub fn merge_empirical_calibration_from(
+        &mut self,
+        tuned: &PotentialProfile,
+        copy_note: bool,
+    ) {
+        self.token_ridge_lambda = tuned.token_ridge_lambda;
+        self.friend_prior_precision = tuned.friend_prior_precision;
+        self.friend_slope_shrinkage = tuned.friend_slope_shrinkage;
+        self.friend_corr_damping = tuned.friend_corr_damping;
+        self.friend_var_floor = tuned.friend_var_floor;
+        self.subtag_weight = tuned.subtag_weight;
+        self.subtag_prior = tuned.subtag_prior;
+        self.aim_resid_prior = tuned.aim_resid_prior;
+
+        self.unplayed_capture_rate = tuned.unplayed_capture_rate;
+        self.capture_logit_center = tuned.capture_logit_center;
+        self.capture_floor = tuned.capture_floor;
+        self.capture_span = tuned.capture_span;
+        self.capture_scale = tuned.capture_scale;
+        self.score_prob_weight = tuned.score_prob_weight;
+        self.duration_overhead_secs = tuned.duration_overhead_secs;
+
+        self.calibration = tuned.calibration.clone();
+        if copy_note {
+            self.note = tuned.note.clone();
+        }
+        *self = self.clone().sanitized();
+    }
+
+    /// Short human-readable summary of the latest empirical auto-tune state (for Inspector footer).
+    pub fn calibration_summary(&self) -> Option<String> {
+        let cal = self.calibration.as_ref()?;
+        let mut parts = Vec::new();
+        if cal.loo_scenarios > 0 {
+            if let Some(rmse) = cal.loo_logit_rmse {
+                parts.push(format!(
+                    "{} LOO ({rmse:.3})",
+                    crate::scoring::format_with_commas(cal.loo_scenarios as i64)
+                ));
+            } else {
+                parts.push(format!(
+                    "{} LOO",
+                    crate::scoring::format_with_commas(cal.loo_scenarios as i64)
+                ));
+            }
+        }
+        if cal.replay_runs > 0 {
+            let rho = cal
+                .cv_spearman_rho
+                .map(|r| format!(" · ρ {r:+.2}"))
+                .unwrap_or_default();
+            parts.push(format!(
+                "{} runs (ovh {:.0}s · +{:.2} dL{rho})",
+                cal.replay_runs, self.duration_overhead_secs, self.capture_logit_center
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("Auto-tuned · {}", parts.join(" · ")))
+    }
+
+    /// Return the matching built-in strategy preset if this profile's strategy layer matches one.
+    /// Empirical calibration parameters (LOO weights, capture curve, overhead) are intentionally
+    /// excluded so switching presets preserves calibration and calibrating preserves the active mode.
     pub fn matching_preset(&self) -> Option<ClimbPreset> {
         for preset in ClimbPreset::ALL {
             let p = preset.to_profile();
-            let same_params = (self.unplayed_multiplier - p.unplayed_multiplier).abs() < 1e-6
+            let same_strategy = (self.unplayed_multiplier - p.unplayed_multiplier).abs() < 1e-6
                 && (self.played_capture_weight - p.played_capture_weight).abs() < 1e-6
-                && (self.unplayed_capture_rate - p.unplayed_capture_rate).abs() < 1e-6
-                && (self.capture_logit_center - p.capture_logit_center).abs() < 1e-6
+                && (self.tie_wall_weight - p.tie_wall_weight).abs() < 1e-6
+                && (self.leverage_weight - p.leverage_weight).abs() < 1e-6
                 && self.plateau_start_runs == p.plateau_start_runs
                 && (self.plateau_decay_runs - p.plateau_decay_runs).abs() < 1e-6
-                && (self.plateau_max_penalty - p.plateau_max_penalty).abs() < 1e-6
-                && (self.friend_anchor_weight - p.friend_anchor_weight).abs() < 1e-6;
-            if same_params {
+                && (self.plateau_max_penalty - p.plateau_max_penalty).abs() < 1e-6;
+            if same_strategy {
                 return Some(preset);
             }
         }
@@ -826,9 +943,10 @@ impl PotentialProfile {
             }
         };
         let mut stripped = self.clone().sanitized();
-        // Exclude display-only `note` so adding/editing notes doesn't split identical configs
-        // unnecessarily, while keeping `name` + every numeric/rule/autoplay parameter hashed.
+        // Exclude display-only `note` & `calibration` metadata so refreshes don't split identical
+        // model parameters unnecessarily, while keeping `name` + every numeric/rule/autoplay field.
         stripped.note = None;
+        stripped.calibration = None;
         if let Ok(json) = serde_json::to_string(&stripped) {
             mix(&mut h, json.as_bytes());
         }
@@ -847,15 +965,23 @@ impl PotentialProfile {
     }
 }
 
-/// Result of Bayesian empirical calibration against logged `local_run` `score_events`.
+/// Result of scenario-weighted, grouped-CV-guarded empirical calibration against logged
+/// `local_run` `score_events`.
 #[derive(Debug, Clone)]
 pub struct CalibrationResult {
     pub profile: PotentialProfile,
     pub total_runs: usize,
     pub unplayed_runs: usize,
     pub played_runs: usize,
+    pub distinct_played_scenarios: usize,
     pub old_mae: f64,
     pub new_mae: f64,
+    pub old_rmse: f64,
+    pub new_rmse: f64,
+    pub cv_rmse: Option<f64>,
+    pub cv_base_rmse: Option<f64>,
+    pub cv_spearman_rho: Option<f64>,
+    pub cv_guarded_capture: bool,
 }
 
 /// Expected fraction of a played scenario's target gap captured on a single clean run (default shape).
@@ -900,6 +1026,18 @@ pub(crate) fn blend_capture_with_empirical_prob(
     (p_prior.powf(1.0 - eff_w) * p_emp.powf(eff_w)).clamp(0.01, 1.0)
 }
 
+/// Beta-Bernoulli posterior decay (`k / (k + m)`, `k = 4.0`) for played scenarios with 1+
+/// consecutive dry runs before the 3-run empirical PB score distribution activates, preventing
+/// Run 1–2 misses from sitting flat or spiking when a short local CSV duration is first recorded.
+pub(crate) fn apply_early_dry_run_decay(prior_cap: f64, runs_since_pb: u32) -> f64 {
+    if runs_since_pb == 0 || !prior_cap.is_finite() {
+        return prior_cap.clamp(0.01, 1.0);
+    }
+    const DRY_PRIOR_STRENGTH: f64 = 4.0;
+    let m = runs_since_pb.min(12) as f64;
+    (prior_cap * (DRY_PRIOR_STRENGTH / (DRY_PRIOR_STRENGTH + m))).clamp(0.01, 1.0)
+}
+
 /// Compute PB readiness multiplier from `recent_median / true_pb` and clean sample count.
 /// Positive boosts remain bounded at `+1.0` scale unit, while deep cold misses (`ratio < center - scale`)
 /// extend down to `-2.5` scale units so 70%-of-PB openers dampen immediately instead of saturating flat.
@@ -922,151 +1060,183 @@ pub(crate) fn compute_readiness_factor(
     (1.0 + profile.readiness_weight * conf * delta).clamp(0.50, 1.50)
 }
 
-/// Fit `unplayed_capture_rate`, `(capture_logit_center, capture_floor)`, and empirical
-/// `duration_overhead_secs` directly from logged `local_run` `score_events` with Bayesian
-/// shrinkage toward prior defaults so small sample sizes stay stable.
-pub fn calibrate_profile_from_events(
+#[derive(Debug, Clone)]
+struct Stage2Obs {
+    lid: String,
+    is_unplayed: bool,
+    raw_gap: f64,
+    headroom: f64,
+    dl: f64,
+    gain: f64,
+    dur_secs: f64,
+    ovh_secs: Option<f64>,
+    runs_since_pb: u32,
+    clean_runs: u32,
+    empirical_pb_prob: Option<f64>,
+    modifier_prod: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Stage2Params {
+    unplayed_capture_rate: f64,
+    capture_logit_center: f64,
+    capture_floor: f64,
+    capture_span: f64,
+    capture_scale: f64,
+    score_prob_weight: f64,
+    duration_overhead_secs: f64,
+}
+
+impl Stage2Params {
+    fn from_profile(p: &PotentialProfile) -> Self {
+        Self {
+            unplayed_capture_rate: p.unplayed_capture_rate,
+            capture_logit_center: p.capture_logit_center,
+            capture_floor: p.capture_floor,
+            capture_span: p.capture_span,
+            capture_scale: p.capture_scale,
+            score_prob_weight: p.score_prob_weight,
+            duration_overhead_secs: p.duration_overhead_secs,
+        }
+    }
+
+    fn predict_phys_pts(&self, o: &Stage2Obs) -> f64 {
+        if o.is_unplayed {
+            (o.raw_gap * self.unplayed_capture_rate).clamp(0.0, o.headroom)
+        } else {
+            let mut rc = played_capture_probability_curved(
+                o.dl,
+                self.capture_logit_center,
+                self.capture_floor,
+                self.capture_span,
+                self.capture_scale,
+            );
+            if self.score_prob_weight > 0.0
+                && let Some(emp_p) = o.empirical_pb_prob
+            {
+                rc = blend_capture_with_empirical_prob(
+                    rc,
+                    emp_p,
+                    o.clean_runs.max(3),
+                    self.score_prob_weight,
+                );
+            } else if o.runs_since_pb > 0 {
+                rc = apply_early_dry_run_decay(rc, o.runs_since_pb);
+            }
+            (o.raw_gap * rc * o.modifier_prod).clamp(0.0, o.headroom)
+        }
+    }
+
+    fn predict_priority_and_actual_rate(&self, o: &Stage2Obs, base: &PotentialProfile) -> (f64, f64) {
+        let phys = self.predict_phys_pts(o);
+        let dur_f = if base.duration_normalize && o.dur_secs >= 3.0 && o.dur_secs.is_finite() {
+            let ovh = self.duration_overhead_secs.max(0.0);
+            ((base.reference_duration_secs + ovh) / (o.dur_secs + ovh))
+                .clamp(base.duration_min_factor, base.duration_max_factor)
+        } else {
+            1.0
+        };
+        let eff_ovh = o
+            .ovh_secs
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(self.duration_overhead_secs)
+            .clamp(0.0, 120.0);
+        let actual_rate = if base.duration_normalize && o.dur_secs >= 3.0 && o.dur_secs.is_finite()
+        {
+            o.gain * (base.reference_duration_secs + eff_ovh) / (o.dur_secs + eff_ovh)
+        } else {
+            o.gain
+        };
+        let unpl_prio = if o.is_unplayed {
+            base.unplayed_multiplier
+        } else {
+            1.0
+        };
+        (phys * dur_f * unpl_prio, actual_rate)
+    }
+}
+
+/// Spearman rank correlation on `(predicted, actual)` pairs using fractional tie ranks.
+pub(crate) fn spearman_correlation(pairs: &[(f64, f64)]) -> Option<f64> {
+    let n = pairs.len();
+    if n < 3 {
+        return None;
+    }
+    let rx = fractional_ranks(&pairs.iter().map(|(x, _)| *x).collect::<Vec<_>>());
+    let ry = fractional_ranks(&pairs.iter().map(|(_, y)| *y).collect::<Vec<_>>());
+    let mx = rx.iter().sum::<f64>() / n as f64;
+    let my = ry.iter().sum::<f64>() / n as f64;
+    let mut num = 0.0;
+    let mut vx = 0.0;
+    let mut vy = 0.0;
+    for i in 0..n {
+        let dx = rx[i] - mx;
+        let dy = ry[i] - my;
+        num += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let denom = (vx * vy).sqrt();
+    (denom > 1e-12).then(|| (num / denom).clamp(-1.0, 1.0))
+}
+
+fn fractional_ranks(vals: &[f64]) -> Vec<f64> {
+    let n = vals.len();
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
+    let mut ranks = vec![0.0; n];
+    let mut i = 0;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && (vals[idx[j]] - vals[idx[i]]).abs() <= 1e-12 {
+            j += 1;
+        }
+        let avg_rank = (i + j - 1) as f64 * 0.5 + 1.0;
+        for &k in &idx[i..j] {
+            ranks[k] = avg_rank;
+        }
+        i = j;
+    }
+    ranks
+}
+
+fn fit_stage2_params(
+    train: &[&Stage2Obs],
     base: &PotentialProfile,
-    events: &[ScoreEventRecord],
-) -> Result<CalibrationResult, String> {
+    extra_overheads: &[f64],
+) -> Stage2Params {
     let mut unpl_gap = 0.0f64;
     let mut unpl_gain = 0.0f64;
     let mut unplayed_runs = 0usize;
-    let mut played_obs: Vec<(f64, f64, f64)> = Vec::new(); // (raw_gap, dL, gain)
-    let mut overheads: Vec<f64> = Vec::new();
-    let mut old_ae_sum = 0.0f64;
-    let mut valid_rows: Vec<(bool, f64, f64, f64)> = Vec::new(); // (is_unpl, raw_gap, dL, gain)
+    let mut played_obs: Vec<&Stage2Obs> = Vec::new();
+    let mut overheads: Vec<f64> = Vec::with_capacity(train.len() + extra_overheads.len());
+    overheads.extend_from_slice(extra_overheads);
 
-    for ev in events {
-        if ev.trigger != "local_run" || ev.entries_after <= 0 {
-            continue;
-        }
-        if let Some(ovh) = ev.overhead_secs
-            && ovh.is_finite()
-            && (0.0..=180.0).contains(&ovh)
-        {
+    for &o in train {
+        if let Some(ovh) = o.ovh_secs {
             overheads.push(ovh);
         }
-        let (Some(pred_before), Some(exp_pct)) = (ev.potential_before, ev.expected_pct_before)
-        else {
-            continue;
-        };
-        if !exp_pct.is_finite() || exp_pct <= 0.0 || exp_pct >= 100.0 {
-            continue;
-        }
-        let ent = ev.entries_after as f64;
-        let target_rank = (ent * ((100.0 - exp_pct) / 100.0) - 1e-9).ceil().max(1.0);
-        let gain = ev.climb_points_delta.max(0) as f64;
-
-        if let Some(rb) = ev.rank_before {
-            if rb < 1 || rb > ev.entries_after {
-                continue;
-            }
-            let Some(cur_pct) = calculate_rank_percentile(rb, ev.entries_after) else {
-                continue;
-            };
-            // Match live `evaluate_scenario` pre-Jensen `dL = expected_logit - logit(cur_pct)`
-            // whenever `breakdown_before_json` is available; fall back to `expected_pct_before`
-            // for legacy pre-Jensen events.
-            let bd_opt = ev
-                .breakdown_before_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<PotentialBreakdown>(raw).ok());
-            let dl = bd_opt
-                .as_ref()
-                .and_then(|bd| {
-                    bd.logit_gap.filter(|v| v.is_finite()).or_else(|| {
-                        (bd.expected_logit.is_finite() && bd.expected_logit != 0.0)
-                            .then(|| bd.expected_logit - logit(cur_pct / 100.0))
-                    })
-                })
-                .unwrap_or_else(|| logit(exp_pct / 100.0) - logit(cur_pct / 100.0));
-            let headroom = (rb - 1).max(0) as f64;
-            let raw_gap = (rb as f64 - target_rank)
-                .max(headroom * base.stretch_floor)
-                .max(1.0);
-            played_obs.push((raw_gap, dl, gain));
-            valid_rows.push((false, raw_gap, dl, gain));
-        } else {
-            let raw_gap = ((ent + 1.0) - target_rank).max(1.0);
-            unpl_gap += raw_gap;
-            unpl_gain += gain;
+        if o.is_unplayed {
+            unpl_gap += o.raw_gap;
+            unpl_gain += o.gain;
             unplayed_runs += 1;
-            valid_rows.push((true, raw_gap, 0.0, gain));
+        } else {
+            played_obs.push(o);
         }
-        old_ae_sum += (gain - pred_before.max(0) as f64).abs();
     }
 
-    let total_runs = valid_rows.len();
-    if total_runs < 10 {
-        return Err(format!(
-            "Need at least 10 logged runs to calibrate (currently {total_runs}). Keep playing!"
-        ));
-    }
-
-    // 1. Bayesian-shrunk unplayed capture rate (prior 0.75 with pseudo-count 5 runs).
+    // 1. Bayesian-shrunk unplayed capture rate (prior 0.80 with pseudo-count 6 runs).
     let cal_unpl = if unplayed_runs > 0 && unpl_gap > 0.0 {
         let emp = (unpl_gain / unpl_gap).clamp(0.25, 1.15);
         let n = unplayed_runs as f64;
-        ((n * emp + 5.0 * default_unplayed_capture_rate()) / (n + 5.0)).clamp(0.35, 1.05)
+        let shrunk = ((n * emp + 6.0 * default_unplayed_capture_rate()) / (n + 6.0))
+            .clamp(0.35, 1.05);
+        (shrunk * 1000.0).round() / 1000.0
     } else {
         base.unplayed_capture_rate
     };
 
-    // 2. Joint regularized MSE grid-search for `(capture_logit_center, capture_floor)` on played runs,
-    //    preserving the profile's upper capture asymptote (`floor + span`).
-    let played_runs = played_obs.len();
-    let cap_ceiling = (base.capture_floor + base.capture_span).clamp(0.25, 1.0);
-    let (cal_center, cal_floor, cal_span) = if played_runs >= 4 {
-        let avg_g2 = played_obs.iter().map(|(g, _, _)| g * g).sum::<f64>() / played_runs as f64;
-        let reg_scale = (5.0 / (played_runs as f64 + 5.0)) * avg_g2 * 0.04;
-        let floor_grid = [0.04, 0.05, 0.07, 0.10, 0.14];
-        let mut best_c = default_capture_logit_center();
-        let mut best_fl = default_capture_floor().min((cap_ceiling - 0.10).max(0.04));
-        let mut best_loss = f64::INFINITY;
-        for &fl in &floor_grid {
-            if fl > cap_ceiling - 0.10 {
-                continue;
-            }
-            let sp = (cap_ceiling - fl).max(0.05);
-            for step in 0..=44 {
-                let c = 0.60 + step as f64 * 0.05; // 0.60 ..= 2.80
-                let mse = played_obs
-                    .iter()
-                    .map(|&(gap, dl, gain)| {
-                        let pred = gap
-                            * played_capture_probability_curved(
-                                dl,
-                                c,
-                                fl,
-                                sp,
-                                base.capture_scale,
-                            );
-                        let err = pred - gain;
-                        err * err
-                    })
-                    .sum::<f64>()
-                    / played_runs as f64;
-                let reg_c = reg_scale * (c - default_capture_logit_center()).powi(2);
-                let reg_fl =
-                    reg_scale * 3.0 * ((fl - default_capture_floor()) / 0.05).powi(2);
-                let loss = mse + reg_c + reg_fl;
-                if loss < best_loss {
-                    best_loss = loss;
-                    best_c = c;
-                    best_fl = fl;
-                }
-            }
-        }
-        let c_round = (best_c * 100.0).round() / 100.0;
-        let fl_round = (best_fl * 100.0).round() / 100.0;
-        let sp_round = ((cap_ceiling - fl_round).max(0.05) * 100.0).round() / 100.0;
-        (c_round, fl_round, sp_round)
-    } else {
-        (base.capture_logit_center, base.capture_floor, base.capture_span)
-    };
-
-    // 3. Bayesian-shrunk empirical turnaround overhead (prior 15s with pseudo-count 5 runs).
+    // 2. Bayesian-shrunk empirical turnaround overhead (prior 22s with pseudo-count 5 runs).
     let cal_ovh = if overheads.len() >= 5
         && let Some(med) = crate::stats::median_f64(&overheads)
     {
@@ -1077,46 +1247,428 @@ pub fn calibrate_profile_from_events(
         base.duration_overhead_secs
     };
 
-    let new_ae_sum: f64 = valid_rows
-        .iter()
-        .map(|&(is_unpl, raw_gap, dl, gain)| {
-            let pred = if is_unpl {
-                raw_gap * cal_unpl
-            } else {
-                raw_gap
-                    * played_capture_probability_curved(
-                        dl,
-                        cal_center,
-                        cal_floor,
-                        cal_span,
-                        base.capture_scale,
-                    )
+    // 3. Scenario-weighted regularized MSE search for `(capture_logit_center, capture_floor, capture_scale)`,
+    //    preserving the profile's upper capture asymptote (`floor + span`). Weighting each run by
+    //    `1 / sqrt(runs_on_same_lid)` stops repeated dry-run traps on 1–2 scenarios from hijacking
+    //    the curve, and shrinkage scales by effective distinct scenarios (`n_eff`).
+    let cap_ceiling = (base.capture_floor + base.capture_span).clamp(0.25, 1.0);
+    let (cal_center, cal_floor, cal_span, cal_scale, cal_spw) = if played_obs.len() >= 4 {
+        let mut lid_counts: HashMap<&str, usize> = HashMap::new();
+        let mut emp_lids: HashSet<&str> = HashSet::new();
+        for &o in &played_obs {
+            *lid_counts.entry(o.lid.as_str()).or_insert(0) += 1;
+            if o.empirical_pb_prob.is_some() {
+                emp_lids.insert(o.lid.as_str());
+            }
+        }
+        let weights: Vec<f64> = played_obs
+            .iter()
+            .map(|o| 1.0 / (lid_counts[o.lid.as_str()] as f64).sqrt())
+            .collect();
+        let w_sum: f64 = weights.iter().sum::<f64>().max(1e-9);
+        let avg_g2: f64 = played_obs
+            .iter()
+            .zip(&weights)
+            .map(|(o, &w)| w * o.raw_gap * o.raw_gap)
+            .sum::<f64>()
+            / w_sum;
+        let n_eff = lid_counts.len() as f64;
+        let reg_scale = (6.0 / (n_eff + 6.0)) * avg_g2 * 0.05;
+
+        let floor_grid = [0.04, 0.05, 0.07, 0.10, 0.14];
+        let scale_grid = [0.24, 0.30, 0.36, 0.44, 0.55];
+        let mut best_c = default_capture_logit_center();
+        let mut best_fl = default_capture_floor().min((cap_ceiling - 0.10).max(0.04));
+        let mut best_sc = default_capture_scale();
+        let mut best_loss = f64::INFINITY;
+
+        for &fl in &floor_grid {
+            if fl > cap_ceiling - 0.10 {
+                continue;
+            }
+            let sp = (cap_ceiling - fl).max(0.05);
+            for &sc in &scale_grid {
+                for step in 0..=40 {
+                    let c = 0.70 + step as f64 * 0.05; // 0.70 ..= 2.70
+                    let cand = Stage2Params {
+                        unplayed_capture_rate: cal_unpl,
+                        capture_logit_center: c,
+                        capture_floor: fl,
+                        capture_span: sp,
+                        capture_scale: sc,
+                        score_prob_weight: base.score_prob_weight,
+                        duration_overhead_secs: cal_ovh,
+                    };
+                    let mse: f64 = played_obs
+                        .iter()
+                        .zip(&weights)
+                        .map(|(o, &w)| {
+                            let err = cand.predict_phys_pts(o) - o.gain;
+                            w * err * err
+                        })
+                        .sum::<f64>()
+                        / w_sum;
+                    let reg_c = reg_scale * (c - default_capture_logit_center()).powi(2);
+                    let reg_fl =
+                        reg_scale * 2.5 * ((fl - default_capture_floor()) / 0.05).powi(2);
+                    let reg_sc =
+                        reg_scale * 1.5 * ((sc - default_capture_scale()) / 0.15).powi(2);
+                    let loss = mse + reg_c + reg_fl + reg_sc;
+                    if loss < best_loss {
+                        best_loss = loss;
+                        best_c = c;
+                        best_fl = fl;
+                        best_sc = sc;
+                    }
+                }
+            }
+        }
+        let c_round = (best_c * 100.0).round() / 100.0;
+        let fl_round = (best_fl * 100.0).round() / 100.0;
+        let sp_round = ((cap_ceiling - fl_round).max(0.05) * 100.0).round() / 100.0;
+        let sc_round = (best_sc * 100.0).round() / 100.0;
+
+        // Only tune `score_prob_weight` once at least 8 distinct played scenarios have empirical
+        // score-distribution probabilities, preventing small-sample overfitting on 1–2 trap maps.
+        let mut best_spw = base.score_prob_weight;
+        if emp_lids.len() >= 8 {
+            let mut spw_best_loss = f64::INFINITY;
+            for &spw in &[0.25, 0.35, 0.40, 0.50, 0.60] {
+                let cand = Stage2Params {
+                    unplayed_capture_rate: cal_unpl,
+                    capture_logit_center: c_round,
+                    capture_floor: fl_round,
+                    capture_span: sp_round,
+                    capture_scale: sc_round,
+                    score_prob_weight: spw,
+                    duration_overhead_secs: cal_ovh,
+                };
+                let mse: f64 = played_obs
+                    .iter()
+                    .zip(&weights)
+                    .map(|(o, &w)| {
+                        let err = cand.predict_phys_pts(o) - o.gain;
+                        w * err * err
+                    })
+                    .sum::<f64>()
+                    / w_sum;
+                let reg_spw = reg_scale * 1.5 * ((spw - default_score_prob_weight()) / 0.20).powi(2);
+                if mse + reg_spw < spw_best_loss {
+                    spw_best_loss = mse + reg_spw;
+                    best_spw = spw;
+                }
+            }
+        }
+
+        (c_round, fl_round, sp_round, sc_round, best_spw)
+    } else {
+        (
+            base.capture_logit_center,
+            base.capture_floor,
+            base.capture_span,
+            base.capture_scale,
+            base.score_prob_weight,
+        )
+    };
+
+    Stage2Params {
+        unplayed_capture_rate: cal_unpl,
+        capture_logit_center: cal_center,
+        capture_floor: cal_floor,
+        capture_span: cal_span,
+        capture_scale: cal_scale,
+        score_prob_weight: cal_spw,
+        duration_overhead_secs: cal_ovh,
+    }
+}
+
+/// Fit `unplayed_capture_rate`, `(capture_logit_center, capture_floor, capture_scale)`,
+/// optional `score_prob_weight`, and empirical `duration_overhead_secs` from logged `local_run`
+/// `score_events` using scenario-weighted Bayesian shrinkage and a scenario-grouped K-fold CV guard.
+/// Preserves the profile's strategy layer (`name`, `played_capture_weight`, `unplayed_multiplier`,
+/// `plateau_*`, `tie_wall_weight`, `leverage_weight`, `autoplay`, etc.).
+pub fn calibrate_profile_from_events(
+    base: &PotentialProfile,
+    events: &[ScoreEventRecord],
+) -> Result<CalibrationResult, String> {
+    let mut obs: Vec<Stage2Obs> = Vec::new();
+    let mut extra_overheads: Vec<f64> = Vec::new();
+    let mut old_ae_sum = 0.0f64;
+    let mut unplayed_runs = 0usize;
+    let mut played_runs = 0usize;
+    let mut played_lids: HashSet<String> = HashSet::new();
+
+    for ev in events {
+        if ev.trigger != "local_run" || ev.entries_after <= 0 {
+            continue;
+        }
+        let ovh_opt = ev
+            .overhead_secs
+            .filter(|v| v.is_finite() && (0.0..=180.0).contains(v));
+        let (Some(pred_before), Some(exp_pct)) = (ev.potential_before, ev.expected_pct_before)
+        else {
+            if let Some(ovh) = ovh_opt {
+                extra_overheads.push(ovh);
+            }
+            continue;
+        };
+        if !exp_pct.is_finite() || exp_pct <= 0.0 || exp_pct >= 100.0 {
+            if let Some(ovh) = ovh_opt {
+                extra_overheads.push(ovh);
+            }
+            continue;
+        }
+        let bd_opt = ev
+            .breakdown_before_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<PotentialBreakdown>(raw).ok());
+        let eff_exp_pct = bd_opt
+            .as_ref()
+            .map(|bd| bd.expected_pct)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 100.0)
+            .unwrap_or(exp_pct);
+        let ent = ev.entries_after as f64;
+        let target_rank = (ent * ((100.0 - eff_exp_pct) / 100.0) - 1e-9)
+            .ceil()
+            .max(1.0);
+        let gain = ev.climb_points_delta.max(0) as f64;
+        let dur_secs = bd_opt
+            .as_ref()
+            .and_then(|bd| bd.duration_secs)
+            .or(ev.run_duration_secs)
+            .filter(|v| v.is_finite() && *v >= 3.0)
+            .unwrap_or(60.0);
+
+        if let Some(rb) = ev.rank_before {
+            if rb < 1 || rb > ev.entries_after {
+                if let Some(ovh) = ovh_opt {
+                    extra_overheads.push(ovh);
+                }
+                continue;
+            }
+            let Some(cur_pct) = calculate_rank_percentile(rb, ev.entries_after) else {
+                if let Some(ovh) = ovh_opt {
+                    extra_overheads.push(ovh);
+                }
+                continue;
             };
-            (gain - pred).abs()
-        })
-        .sum();
+            // Match live `evaluate_scenario` pre-Jensen `dL = expected_logit - logit(cur_pct)`
+            // whenever `breakdown_before_json` is available; fall back to `expected_pct_before`
+            // for legacy pre-Jensen events.
+            let dl = bd_opt
+                .as_ref()
+                .and_then(|bd| {
+                    bd.logit_gap.filter(|v| v.is_finite()).or_else(|| {
+                        (bd.expected_logit.is_finite() && bd.expected_logit != 0.0)
+                            .then(|| bd.expected_logit - logit(cur_pct / 100.0))
+                    })
+                })
+                .unwrap_or_else(|| logit(eff_exp_pct / 100.0) - logit(cur_pct / 100.0));
+            let headroom = (rb - 1).max(0) as f64;
+            let raw_gap = (rb as f64 - target_rank)
+                .max(headroom * base.stretch_floor)
+                .max(1.0);
+            let safe_mult = |v: f64| if v.is_finite() && v > 0.05 { v } else { 1.0 };
+            let (runs_since_pb, clean_runs, empirical_pb_prob, modifier_prod) =
+                if let Some(ref bd) = bd_opt {
+                    let mp = safe_mult(bd.leverage_factor)
+                        * safe_mult(bd.plateau_factor)
+                        * safe_mult(bd.effort_factor)
+                        * safe_mult(bd.readiness_factor)
+                        * safe_mult(bd.trend_factor)
+                        * safe_mult(bd.pb_age_factor);
+                    (
+                        bd.runs_since_pb,
+                        bd.clean_runs,
+                        bd.empirical_pb_prob.filter(|v| v.is_finite()),
+                        mp,
+                    )
+                } else {
+                    (0, 0, None, 1.0)
+                };
+            played_runs += 1;
+            played_lids.insert(ev.lid.clone());
+            obs.push(Stage2Obs {
+                lid: ev.lid.clone(),
+                is_unplayed: false,
+                raw_gap,
+                headroom,
+                dl,
+                gain,
+                dur_secs,
+                ovh_secs: ovh_opt,
+                runs_since_pb,
+                clean_runs,
+                empirical_pb_prob,
+                modifier_prod,
+            });
+        } else {
+            let raw_gap = ((ent + 1.0) - target_rank).clamp(1.0, ent);
+            unplayed_runs += 1;
+            obs.push(Stage2Obs {
+                lid: ev.lid.clone(),
+                is_unplayed: true,
+                raw_gap,
+                headroom: ent,
+                dl: 0.0,
+                gain,
+                dur_secs,
+                ovh_secs: ovh_opt,
+                runs_since_pb: 0,
+                clean_runs: 0,
+                empirical_pb_prob: None,
+                modifier_prod: 1.0,
+            });
+        }
+        old_ae_sum += (gain - pred_before.max(0) as f64).abs();
+    }
+
+    let total_runs = obs.len();
+    if total_runs < 10 {
+        return Err(format!(
+            "Need at least 10 logged runs to calibrate (currently {total_runs}). Keep playing!"
+        ));
+    }
+    let distinct_played_scenarios = played_lids.len();
+
+    let all_refs: Vec<&Stage2Obs> = obs.iter().collect();
+    let base_params = Stage2Params::from_profile(base);
+    let mut fitted = fit_stage2_params(&all_refs, base, &extra_overheads);
+
+    // Scenario-grouped K-fold out-of-sample CV guard (when >= 5 distinct scenarios exist).
+    let mut distinct_all_lids: Vec<String> = obs
+        .iter()
+        .map(|o| o.lid.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    distinct_all_lids.sort();
+
+    let mut cv_rmse = None;
+    let mut cv_base_rmse = None;
+    let mut cv_spearman_rho = None;
+    let mut cv_guarded_capture = false;
+
+    if distinct_all_lids.len() >= 5 {
+        let k_folds = distinct_all_lids.len().min(5);
+        let lid_to_fold: HashMap<&str, usize> = distinct_all_lids
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.as_str(), i % k_folds))
+            .collect();
+
+        let mut oos_fit_se = 0.0;
+        let mut oos_base_se = 0.0;
+        let mut oos_fit_played_se = 0.0;
+        let mut oos_base_played_se = 0.0;
+        let mut oos_played_n = 0usize;
+        let mut oos_pairs: Vec<(f64, f64)> = Vec::with_capacity(total_runs);
+
+        for fold in 0..k_folds {
+            let mut train_fold: Vec<&Stage2Obs> = Vec::with_capacity(total_runs);
+            let mut test_fold: Vec<&Stage2Obs> = Vec::new();
+            for o in &obs {
+                if lid_to_fold[o.lid.as_str()] == fold {
+                    test_fold.push(o);
+                } else {
+                    train_fold.push(o);
+                }
+            }
+            if train_fold.is_empty() || test_fold.is_empty() {
+                continue;
+            }
+            let fold_params = fit_stage2_params(&train_fold, base, &extra_overheads);
+            for o in test_fold {
+                let p_fit = fold_params.predict_phys_pts(o);
+                let p_base = base_params.predict_phys_pts(o);
+                let e_fit = (p_fit - o.gain).powi(2);
+                let e_base = (p_base - o.gain).powi(2);
+                oos_fit_se += e_fit;
+                oos_base_se += e_base;
+                if !o.is_unplayed {
+                    oos_fit_played_se += e_fit;
+                    oos_base_played_se += e_base;
+                    oos_played_n += 1;
+                }
+                oos_pairs.push(fold_params.predict_priority_and_actual_rate(o, base));
+            }
+        }
+
+        let fit_all_rmse = (oos_fit_se / total_runs as f64).sqrt();
+        let base_all_rmse = (oos_base_se / total_runs as f64).sqrt();
+        cv_rmse = Some(fit_all_rmse);
+        cv_base_rmse = Some(base_all_rmse);
+        cv_spearman_rho = spearman_correlation(&oos_pairs);
+
+        if distinct_played_scenarios >= 5 && oos_played_n >= 5 {
+            let fit_pl_rmse = (oos_fit_played_se / oos_played_n as f64).sqrt();
+            let base_pl_rmse = (oos_base_played_se / oos_played_n as f64).sqrt();
+            if fit_pl_rmse > base_pl_rmse * 1.015 {
+                // Out-of-sample CV regressed on unseen played scenarios: keep base's played
+                // capture curve while still accepting well-shrunk unplayed capture & overhead.
+                fitted.capture_logit_center = base_params.capture_logit_center;
+                fitted.capture_floor = base_params.capture_floor;
+                fitted.capture_span = base_params.capture_span;
+                fitted.capture_scale = base_params.capture_scale;
+                fitted.score_prob_weight = base_params.score_prob_weight;
+                cv_guarded_capture = true;
+            }
+        }
+    }
+
+    let mut old_se_sum = 0.0;
+    let mut new_ae_sum = 0.0;
+    let mut new_se_sum = 0.0;
+    for o in &obs {
+        let p_old = base_params.predict_phys_pts(o);
+        let p_new = fitted.predict_phys_pts(o);
+        old_se_sum += (o.gain - p_old).powi(2);
+        new_ae_sum += (o.gain - p_new).abs();
+        new_se_sum += (o.gain - p_new).powi(2);
+    }
 
     let mut calibrated = base.clone();
-    calibrated.name = "Calibrated Climb".to_string();
-    calibrated.note = Some(if overheads.len() >= 5 {
+    // Preserve strategy layer (`name`, `played_capture_weight`, `unplayed_multiplier`, `plateau_*`, etc.)!
+    calibrated.unplayed_capture_rate = fitted.unplayed_capture_rate;
+    calibrated.capture_logit_center = fitted.capture_logit_center;
+    calibrated.capture_floor = fitted.capture_floor;
+    calibrated.capture_span = fitted.capture_span;
+    calibrated.capture_scale = fitted.capture_scale;
+    calibrated.score_prob_weight = fitted.score_prob_weight;
+    calibrated.duration_overhead_secs = fitted.duration_overhead_secs;
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut meta = calibrated.calibration.clone().unwrap_or_default();
+    meta.tuned_at_unix = now_unix;
+    meta.replay_runs = total_runs;
+    meta.replay_played_scenarios = distinct_played_scenarios;
+    meta.cv_replay_rmse = cv_rmse;
+    meta.cv_spearman_rho = cv_spearman_rho;
+    calibrated.calibration = Some(meta);
+
+    let ovh_cnt = obs.iter().filter(|o| o.ovh_secs.is_some()).count() + extra_overheads.len();
+    let guard_suffix = if cv_guarded_capture { " · CV-held" } else { "" };
+    calibrated.note = Some(if ovh_cnt >= 5 {
         format!(
-            "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{cal_center:.2}, fl {:.0}%, ovh {cal_ovh:.0}s)",
-            cal_unpl * 100.0,
-            cal_floor * 100.0,
+            "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{:.2}, sc {:.2}, fl {:.0}%, ovh {:.0}s{guard_suffix})",
+            fitted.unplayed_capture_rate * 100.0,
+            fitted.capture_logit_center,
+            fitted.capture_scale,
+            fitted.capture_floor * 100.0,
+            fitted.duration_overhead_secs,
         )
     } else {
         format!(
-            "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{cal_center:.2}, fl {:.0}%)",
-            cal_unpl * 100.0,
-            cal_floor * 100.0,
+            "Auto-calibrated on {total_runs} runs (unpl {:.0}%, center +{:.2}, sc {:.2}, fl {:.0}%{guard_suffix})",
+            fitted.unplayed_capture_rate * 100.0,
+            fitted.capture_logit_center,
+            fitted.capture_scale,
+            fitted.capture_floor * 100.0,
         )
     });
-    calibrated.played_capture_weight = 1.0;
-    calibrated.unplayed_capture_rate = (cal_unpl * 1000.0).round() / 1000.0;
-    calibrated.capture_logit_center = cal_center;
-    calibrated.capture_floor = cal_floor;
-    calibrated.capture_span = cal_span;
-    calibrated.duration_overhead_secs = cal_ovh;
     calibrated = calibrated.sanitized();
 
     Ok(CalibrationResult {
@@ -1124,8 +1676,15 @@ pub fn calibrate_profile_from_events(
         total_runs,
         unplayed_runs,
         played_runs,
+        distinct_played_scenarios,
         old_mae: old_ae_sum / total_runs as f64,
         new_mae: new_ae_sum / total_runs as f64,
+        old_rmse: (old_se_sum / total_runs as f64).sqrt(),
+        new_rmse: (new_se_sum / total_runs as f64).sqrt(),
+        cv_rmse,
+        cv_base_rmse,
+        cv_spearman_rho,
+        cv_guarded_capture,
     })
 }
 
@@ -2282,6 +2841,25 @@ impl PotentialModel {
         };
         bd.true_pb_score = true_pb;
 
+        // If your leaderboard PB is higher than every local CSV run (e.g., set before
+        // local tracking or on another install), every clean local attempt counts as a
+        // run without beating your real PB.
+        let effective_runs_since_pb = if let Some(ls) = lstats {
+            let local_never_reached_api_pb = match (local_best, api_pb_score) {
+                (Some(lb), Some(ap)) => ap > lb + 1e-4,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if !unplayed && local_never_reached_api_pb {
+                ls.pb_observations
+            } else {
+                ls.runs_since_pb
+                    .min(ls.pb_observations.saturating_sub(1))
+            }
+        } else {
+            0
+        };
+
         if !unplayed
             && let (Some(ls), Some(pb)) = (lstats, true_pb)
             && let Some((mean, std, z, prob)) =
@@ -2319,6 +2897,8 @@ impl PotentialModel {
                     clean_n,
                     self.profile.score_prob_weight,
                 );
+            } else if effective_runs_since_pb > 0 {
+                rc = apply_early_dry_run_decay(rc, effective_runs_since_pb);
             }
             rc
         } else {
@@ -2508,20 +3088,6 @@ impl PotentialModel {
                 }
             }
 
-            // If your leaderboard PB is higher than every local CSV run (e.g., set before
-            // local tracking or on another install), every clean local attempt counts as a
-            // run without beating your real PB.
-            let local_never_reached_api_pb = match (local_best, api_pb_score) {
-                (Some(lb), Some(ap)) => ap > lb + 1e-4,
-                (None, Some(_)) => true,
-                _ => false,
-            };
-            let effective_runs_since_pb = if !unplayed && local_never_reached_api_pb {
-                ls.pb_observations
-            } else {
-                ls.runs_since_pb
-                    .min(ls.pb_observations.saturating_sub(1))
-            };
             bd.runs_since_pb = effective_runs_since_pb;
 
             if !unplayed {
@@ -3593,5 +4159,74 @@ mod tests {
         assert!(rf_hot <= 1.0 + prof.readiness_weight + 1e-9);
         assert!(rf_cold < rf_mild - 0.10, "70% cold miss ({rf_cold}) must penalize more than 83% ({rf_mild})");
         assert!(rf_cold >= 0.75 && rf_cold <= 0.85, "single cold run stays recoverable: {rf_cold}");
+    }
+
+    #[test]
+    fn early_dry_run_decay_and_strategy_calibration_separation() {
+        // 1. Beta-Bernoulli early dry-run decay dampens Run 1-2 misses cleanly.
+        assert!((apply_early_dry_run_decay(0.32, 0) - 0.32).abs() < 1e-9);
+        let d1 = apply_early_dry_run_decay(0.32, 1);
+        let d2 = apply_early_dry_run_decay(0.32, 2);
+        assert!((d1 - 0.32 * 0.8).abs() < 1e-9);
+        assert!((d2 - 0.32 * (4.0 / 6.0)).abs() < 1e-9);
+        assert!(d2 < d1 && d1 < 0.32);
+
+        // 2. Switching strategy presets preserves all empirical calibration parameters & metadata,
+        //    and `matching_preset()` remains active while empirically calibrated.
+        let mut cal_vel = ClimbPreset::MaxVelocity.to_profile();
+        cal_vel.token_ridge_lambda = 5.0;
+        cal_vel.friend_prior_precision = 0.10;
+        cal_vel.unplayed_capture_rate = 0.82;
+        cal_vel.capture_logit_center = 2.05;
+        cal_vel.capture_scale = 0.30;
+        cal_vel.duration_overhead_secs = 31.0;
+        cal_vel.benchmark_boost = 0.50;
+        cal_vel.calibration = Some(CalibrationMeta {
+            tuned_at_unix: 1_760_000_000,
+            loo_scenarios: 7_300,
+            replay_runs: 120,
+            replay_played_scenarios: 22,
+            loo_logit_rmse: Some(0.946),
+            cv_replay_rmse: Some(940.0),
+            cv_spearman_rho: Some(0.73),
+        });
+        assert_eq!(cal_vel.matching_preset(), Some(ClimbPreset::MaxVelocity));
+        assert!(cal_vel.calibration_summary().unwrap().contains("7,300 LOO"));
+
+        let switched_pb = ClimbPreset::PbPush.apply_to(&cal_vel);
+        assert_eq!(switched_pb.matching_preset(), Some(ClimbPreset::PbPush));
+        assert_eq!(switched_pb.name, "PB Push");
+        assert!((switched_pb.played_capture_weight - 0.35).abs() < 1e-9);
+        assert!((switched_pb.unplayed_multiplier - 0.65).abs() < 1e-9);
+        // Empirical layer + benchmark boost + metadata preserved untouched!
+        assert!((switched_pb.token_ridge_lambda - 5.0).abs() < 1e-9);
+        assert!((switched_pb.friend_prior_precision - 0.10).abs() < 1e-9);
+        assert!((switched_pb.unplayed_capture_rate - 0.82).abs() < 1e-9);
+        assert!((switched_pb.capture_logit_center - 2.05).abs() < 1e-9);
+        assert!((switched_pb.capture_scale - 0.30).abs() < 1e-9);
+        assert!((switched_pb.duration_overhead_secs - 31.0).abs() < 1e-9);
+        assert!((switched_pb.benchmark_boost - 0.50).abs() < 1e-9);
+        assert_eq!(switched_pb.calibration, cal_vel.calibration);
+
+        // 3. Merging a background auto-tune result started from Balanced onto a live PbPush
+        //    profile never clobbers the live strategy layer.
+        let mut tuned_from_bal = ClimbPreset::Balanced.to_profile();
+        tuned_from_bal.capture_logit_center = 2.15;
+        tuned_from_bal.duration_overhead_secs = 28.5;
+        let mut live_pb = switched_pb.clone();
+        live_pb.merge_empirical_calibration_from(&tuned_from_bal, false);
+        assert_eq!(live_pb.matching_preset(), Some(ClimbPreset::PbPush));
+        assert_eq!(live_pb.name, "PB Push");
+        assert!((live_pb.played_capture_weight - 0.35).abs() < 1e-9);
+        assert!((live_pb.capture_logit_center - 2.15).abs() < 1e-9);
+        assert!((live_pb.duration_overhead_secs - 28.5).abs() < 1e-9);
+
+        // 4. Calibration metadata changes alone do not split `content_hash`.
+        let mut same_params = cal_vel.clone();
+        same_params.calibration = None;
+        assert_eq!(
+            cal_vel.content_hash(None, None),
+            same_params.content_hash(None, None)
+        );
     }
 }

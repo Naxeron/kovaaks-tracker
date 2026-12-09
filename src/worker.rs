@@ -28,9 +28,9 @@ use crate::api::{
     shared_pacer,
 };
 use crate::benchmarks::{
-    BenchmarkDefinition, KovaaksCatalogBenchmark, ProfileBenchmark, ScenarioTopMeta,
-    load_all_benchmark_profiles, load_kovaaks_catalog_cache, save_evxl_catalog_profiles,
-    save_kovaaks_catalog_cache,
+    BenchmarkDefinition, BenchmarkTaxonomy, KovaaksCatalogBenchmark, ProfileBenchmark,
+    ScenarioTopMeta, load_all_benchmark_profiles, load_kovaaks_catalog_cache,
+    save_evxl_catalog_profiles, save_kovaaks_catalog_cache,
 };
 use crate::config::{AppConfig, save_config};
 use crate::constants::API_FETCH_WORKERS;
@@ -44,8 +44,9 @@ use crate::formula_expr::{CompiledFormula, POTENTIAL_FORMULA_FILENAME, load_form
 use crate::logging::{log_memory, release_unused_memory};
 use crate::paths::expand_user_path;
 use crate::potential::{
-    AutoplayPolicy, FittedCurveSummary, POTENTIAL_RULES_FILENAME, PotentialBreakdown,
-    PotentialProfile, PotentialRules, load_potential_profile, load_potential_rules,
+    AutoplayPolicy, CalibrationMeta, FittedCurveSummary, POTENTIAL_RULES_FILENAME,
+    PotentialBreakdown, PotentialProfile, PotentialRules, load_potential_profile,
+    load_potential_rules,
 };
 use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{
@@ -558,6 +559,14 @@ pub enum WorkerEvent {
         rules: PotentialRules,
         message: String,
     },
+    PotentialAutoTuned {
+        profile: PotentialProfile,
+        summary: String,
+        is_manual: bool,
+        params_changed: bool,
+        metadata_changed: bool,
+        changed_fields: Vec<String>,
+    },
     AnalyticsUpdated(AnalyticsSnapshot),
     ScenarioHistoryLoaded {
         lid: String,
@@ -789,6 +798,16 @@ impl CoalescedQueueState {
                         e,
                         QueuedEvent::Single(ev)
                             if matches!(ev.as_ref(), WorkerEvent::PotentialRulesReloaded { .. })
+                    )
+                });
+                self.events.push_back(QueuedEvent::Single(Box::new(event)));
+            }
+            WorkerEvent::PotentialAutoTuned { .. } => {
+                self.events.retain(|e| {
+                    !matches!(
+                        e,
+                        QueuedEvent::Single(ev)
+                            if matches!(ev.as_ref(), WorkerEvent::PotentialAutoTuned { .. })
                     )
                 });
                 self.events.push_back(QueuedEvent::Single(Box::new(event)));
@@ -1723,6 +1742,139 @@ pub fn spawn_live_config_watcher(
             }
         })
         .ok();
+}
+
+/// Which stages of background empirical auto-tuning need to refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoTunePlan {
+    pub run_stage1: bool,
+    pub run_stage2: bool,
+}
+
+/// Pure trigger policy for background auto-tuning:
+/// - Stage 1 (LOO target-percentile hyperparams): runs once `played_scenarios >= 30` and either
+///   never calibrated or `|played_scenarios - prev_loo| >= 50`.
+/// - Stage 2 (CV-guarded capture curve & overhead): runs once `local_runs >= 10` and either
+///   never calibrated or `local_runs >= prev_runs + 10`.
+pub fn plan_background_auto_tune(
+    played_scenarios: usize,
+    local_runs: usize,
+    cal: Option<&CalibrationMeta>,
+) -> Option<AutoTunePlan> {
+    let prev_loo = cal.map(|c| c.loo_scenarios).unwrap_or(0);
+    let prev_runs = cal.map(|c| c.replay_runs).unwrap_or(0);
+
+    let need_stage1 =
+        played_scenarios >= 30 && (prev_loo == 0 || played_scenarios.abs_diff(prev_loo) >= 50);
+    let need_stage2 =
+        local_runs >= 10 && (prev_runs == 0 || local_runs.saturating_sub(prev_runs) >= 10);
+
+    (need_stage1 || need_stage2).then_some(AutoTunePlan {
+        run_stage1: need_stage1,
+        run_stage2: need_stage2,
+    })
+}
+
+/// Snapshot passed to the background empirical auto-tuner thread (zero GUI-thread blocking).
+pub struct AutoTuneRequest {
+    pub scenarios: Vec<ScenarioRecord>,
+    pub scores: HashMap<String, ScoreRecord>,
+    pub local_stats: HashMap<String, LocalScenarioStats>,
+    pub user_played_lids: HashSet<String>,
+    pub local_run_events: Vec<ScoreEventRecord>,
+    pub benchmark_taxonomy: Option<Arc<BenchmarkTaxonomy>>,
+    pub base_profile: PotentialProfile,
+    pub run_stage1: bool,
+    pub is_manual: bool,
+}
+
+/// Spawn a cancellable background thread running unified Stage-1 LOO + CV-guarded Stage-2
+/// empirical calibration without touching SQLite or stalling the egui event loop.
+pub fn spawn_auto_tune_potential(
+    req: AutoTuneRequest,
+    cancel: Arc<AtomicBool>,
+    notifier: UiNotifier,
+) {
+    let _ = std::thread::Builder::new()
+        .name("kovaaks-auto-tune".to_string())
+        .spawn(move || {
+            let dataset = crate::eval::EvalDataset {
+                scenarios: req.scenarios,
+                scores: req.scores,
+                local_stats: req.local_stats,
+                zombies: HashSet::new(),
+                user_played_lids: req.user_played_lids,
+                hidden_lids: HashSet::new(),
+                local_run_events: req.local_run_events,
+                profile_snapshots: Vec::new(),
+                recent_user_actions: Vec::new(),
+                reference_date: Local::now().date_naive(),
+                benchmark_taxonomy: req.benchmark_taxonomy,
+            };
+
+            let Some(outcome) = crate::eval::auto_tune_profile(
+                &dataset,
+                &req.base_profile,
+                req.run_stage1,
+                Some(cancel.as_ref()),
+            ) else {
+                release_unused_memory();
+                return;
+            };
+
+            let params_changed = !outcome.changed_fields.is_empty();
+            let metadata_changed = outcome.profile.calibration != req.base_profile.calibration;
+
+            let mut detail_parts = Vec::new();
+            if outcome.stage1_ran
+                && let (Some(b), Some(a)) = (outcome.loo_rmse_before, outcome.loo_rmse_after)
+            {
+                detail_parts.push(format!(
+                    "{} LOO {b:.3}->{a:.3}",
+                    format_with_commas(outcome.loo_scenarios as i64)
+                ));
+            }
+            if outcome.stage2_ran {
+                let rho_txt = outcome
+                    .cv_spearman_rho
+                    .map(|r| format!(", ρ {r:+.2}"))
+                    .unwrap_or_default();
+                let guard_txt = if outcome.cv_guarded_capture {
+                    " [CV-held]"
+                } else {
+                    ""
+                };
+                detail_parts.push(format!(
+                    "{} runs (unpl {:.0}%, +{:.2} dL, sc {:.2}, ovh {:.0}s{rho_txt}{guard_txt})",
+                    outcome.replay_runs,
+                    outcome.profile.unplayed_capture_rate * 100.0,
+                    outcome.profile.capture_logit_center,
+                    outcome.profile.capture_scale,
+                    outcome.profile.duration_overhead_secs,
+                ));
+            }
+
+            let summary = if !outcome.stage1_ran && !outcome.stage2_ran {
+                "Auto-tune needs >= 20 played scenarios or >= 10 logged runs.".to_string()
+            } else if params_changed {
+                format!("Auto-tuned · {}", detail_parts.join(" · "))
+            } else {
+                format!(
+                    "Auto-tune confirmed parameters optimal ({})",
+                    detail_parts.join(" · ")
+                )
+            };
+
+            notifier.send(WorkerEvent::PotentialAutoTuned {
+                profile: outcome.profile,
+                summary,
+                is_manual: req.is_manual,
+                params_changed,
+                metadata_changed,
+                changed_fields: outcome.changed_fields,
+            });
+            release_unused_memory();
+        });
 }
 
 /// Save credentials/settings or forget password off the GUI thread so OS keychain prompts never block UI.

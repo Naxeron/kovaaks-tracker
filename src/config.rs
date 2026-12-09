@@ -247,6 +247,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub active_benchmark_difficulty: Option<String>,
 
+    /// Automatically tune empirical Climb Score parameters (Stage-1 LOO on catalog refresh and
+    /// CV-guarded Stage-2 capture/overhead every 10 local runs) without altering strategy presets.
+    #[serde(default = "default_true")]
+    pub auto_tune_potential: bool,
+
     /// Preserves any unrecognized keys when round-tripping config.json.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -276,6 +281,7 @@ impl Default for AppConfig {
             mouse_dpi: default_mouse_dpi(),
             active_benchmark: None,
             active_benchmark_difficulty: None,
+            auto_tune_potential: true,
             extra: BTreeMap::new(),
         }
     }

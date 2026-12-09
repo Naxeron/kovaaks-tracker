@@ -1405,7 +1405,7 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         "got capture_factor {}",
         bd_big.capture_factor
     );
-    assert!(bd_big.final_potential > 3_000, "got {}", bd_big.final_potential);
+    assert!(bd_big.final_potential > 2_000, "got {}", bd_big.final_potential);
     assert_eq!(bd_big.friend_anchor_count, 1);
 
     // 2. Tie wall detects 400 tied ranks and boosts above pure 10% stretch floor (~90).
@@ -1460,8 +1460,8 @@ fn test_potential_v2_population_curve_friends_tie_walls_leverage_duration_and_gu
         &played_lids,
     );
     assert!(
-        (bd_short.duration_factor - (75.0 / 45.0)).abs() < 1e-6,
-        "expected 75/45=1.667x with 15s overhead, got {}",
+        (bd_short.duration_factor - (82.0 / 52.0)).abs() < 1e-6,
+        "expected 82/52=1.577x with 22s default overhead, got {}",
         bd_short.duration_factor
     );
     assert!(bd_short.readiness_factor > 1.05);
@@ -1759,7 +1759,7 @@ fn test_potential_v21_capture_odds_presets_and_bayesian_calibration() {
     let bd_blowout =
         bal_model.evaluate_scenario(&blowout_sc, scores.get("p_easy"), None, &played_lids);
 
-    assert!((bd_unpl.capture_factor - 0.75).abs() < 1e-6);
+    assert!((bd_unpl.capture_factor - 0.80).abs() < 1e-6);
     assert!(
         bd_blowout.capture_factor > bd_grind.capture_factor + 0.25,
         "huge logit gap ({}) must have much higher capture odds than modest gap ({})",
@@ -3160,6 +3160,8 @@ fn test_analytics_metrics_feedback_coalescing_and_headless_render() {
                             Some("beanTS"),
                             &mut filter,
                             &mut logit_x,
+                            true,
+                            false,
                         );
                         paint_popularity_sparkline(ui, &hist_pts, 150, 120.0);
                     });
@@ -3314,8 +3316,8 @@ fn test_potential_v3_new_signals_custom_rules_and_sandboxed_formula() {
     assert!(bd_30s.duration_inferred);
     assert_eq!(bd_30s.duration_secs, Some(30.0));
     assert!(
-        (bd_30s.duration_factor - (75.0 / 45.0)).abs() < 1e-6,
-        "expected overhead-aware 75/45=1.667x, got {}",
+        (bd_30s.duration_factor - (82.0 / 52.0)).abs() < 1e-6,
+        "expected overhead-aware 82/52=1.577x, got {}",
         bd_30s.duration_factor
     );
     assert!(bd_30s.matched_subtags.iter().any(|t| t == "my_custom"));
@@ -3856,8 +3858,8 @@ fn test_potential_v35_token_ridge_friend_slope_jensen_overhead_effort_and_expr_r
     };
     let bd_1run = model.evaluate_scenario(&scenarios[0], scores.get("s_0"), Some(&ls_1run), &HashSet::new());
     let bd_15runs = model.evaluate_scenario(&scenarios[0], scores.get("s_0"), Some(&ls_15runs), &HashSet::new());
-    assert!(bd_1run.effort_factor > 1.08, "1-run fresh PB follow-up boost: {}", bd_1run.effort_factor);
-    assert!(bd_15runs.effort_factor < 0.95, "15-run fresh grind decay: {}", bd_15runs.effort_factor);
+    assert!(bd_1run.effort_factor > 1.05, "1-run fresh PB follow-up boost: {}", bd_1run.effort_factor);
+    assert!(bd_15runs.effort_factor < 0.96, "15-run fresh grind decay: {}", bd_15runs.effort_factor);
 
     // Dry 1-run opener well below an older leaderboard PB (360 vs 500 = 72%) MUST NOT receive the
     // cold-PB effort boost, and MUST immediately trigger confidence-scaled early readiness penalty.
@@ -5339,4 +5341,312 @@ fn test_autoplay_fast_dry_run_classification_pb_sync_and_config() {
         "failed PB sync must not pollute score_events with a fake dry run"
     );
     let _ = saw_syncing_pb; // may coalesce into SyncUnavailable if fast
+}
+
+#[test]
+fn test_route3_early_dry_decay_and_route2_cv_guarded_background_auto_tune() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    use chrono::{NaiveDate, NaiveDateTime};
+    use kovaaks_tracker::config::{AppConfig, load_config, save_config};
+    use kovaaks_tracker::db::{ScenarioRecord, ScoreEventRecord, ScoreRecord, UserScore};
+    use kovaaks_tracker::eval::{EvalDataset, auto_tune_profile};
+    use kovaaks_tracker::potential::{
+        CalibrationMeta, ClimbPreset, PotentialBreakdown, PotentialModel, PotentialProfile,
+        calibrate_profile_from_events,
+    };
+    use kovaaks_tracker::stats::LocalScenarioStats;
+    use kovaaks_tracker::worker::{
+        AutoTunePlan, AutoTuneRequest, UiNotifier, WorkerEvent, plan_background_auto_tune,
+        spawn_auto_tune_potential,
+    };
+
+    // 1. Config persistence for `auto_tune_potential` (default true).
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    let mut cfg = AppConfig::default();
+    assert!(cfg.auto_tune_potential);
+    cfg.auto_tune_potential = false;
+    save_config(&cfg_path, &cfg).unwrap();
+    assert!(!load_config(dir.path()).config.auto_tune_potential);
+
+    // 2. Live early dry-run decay dampens Run 1 dry (below older API PB) immediately without
+    //    waiting for Run 3 empirical PB distribution.
+    let mut scenarios = Vec::new();
+    let mut scores = HashMap::new();
+    for i in 0..24 {
+        let lid = format!("sc_{i}");
+        let entries = 2_000 + i as i64 * 2_000;
+        scenarios.push(ScenarioRecord {
+            lid: lid.clone(),
+            name: format!("1w6ts map {i}"),
+            entries,
+            aim_type: Some("Clicking".to_string()),
+            popularity_trend: 0.0,
+            new_entries_24h: 0,
+            plays: 0,
+            top_meta: None,
+        });
+        scores.insert(
+            lid,
+            ScoreRecord {
+                user: Some(UserScore {
+                    rank: (entries as f64 * 0.08).round().max(1.0) as i64,
+                    score: "100".to_string(),
+                    date: "2026-06-01".to_string(),
+                }),
+                friends: Vec::new(),
+            },
+        );
+    }
+    let target_sc = ScenarioRecord {
+        lid: "dry_target".to_string(),
+        name: "1w6ts dry target".to_string(),
+        entries: 20_000,
+        aim_type: Some("Clicking".to_string()),
+        popularity_trend: 0.0,
+        new_entries_24h: 0,
+        plays: 0,
+        top_meta: None,
+    };
+    scenarios.push(target_sc.clone());
+    scores.insert(
+        "dry_target".to_string(),
+        ScoreRecord {
+            user: Some(UserScore {
+                rank: 5_000,
+                score: "100".to_string(),
+                date: "2026-06-01".to_string(),
+            }),
+            friends: Vec::new(),
+        },
+    );
+    let model = PotentialModel::fit(&scenarios, &scores, PotentialProfile::default());
+    let bd_before = model.evaluate_scenario(&target_sc, scores.get("dry_target"), None, &HashSet::new());
+    let now_dt = NaiveDateTime::parse_from_str("2026-12-09T12:00:00", "%Y-%m-%dT%H:%M:%S").unwrap();
+    let ls_1dry = LocalScenarioStats {
+        count: 1,
+        last_played: now_dt,
+        trend: 1.0,
+        runs_since_recent_pb: 0,
+        best_score: Some(88.0), // below API PB 100
+        runs_since_pb: 0,
+        pb_observations: 1,
+        recent_sample_count: 1,
+        runs_today: 1,
+        median_duration_secs: Some(60.0),
+        recent_median_score: Some(88.0),
+        clean_recent_scores: vec![88.0],
+        aborted_count: 0,
+        recent_cm360: None,
+    };
+    let bd_after_1dry = model.evaluate_scenario(
+        &target_sc,
+        scores.get("dry_target"),
+        Some(&ls_1dry),
+        &HashSet::new(),
+    );
+    assert_eq!(bd_after_1dry.runs_since_pb, 1);
+    assert!(bd_after_1dry.empirical_pb_prob.is_none());
+    assert!(
+        (bd_after_1dry.raw_capture_prob - bd_before.raw_capture_prob * 0.8).abs() < 1e-6,
+        "Run 1 dry should apply 4/5 Beta posterior decay ({} vs {})",
+        bd_after_1dry.raw_capture_prob,
+        bd_before.raw_capture_prob
+    );
+
+    // 3. Scenario-weighted calibration prevents 12 repeated dry runs on one trap scenario from
+    //    overriding 6 distinct hit scenarios, and preserves PbPush strategy layer.
+    let mut events = Vec::new();
+    for i in 0..4 {
+        events.push(ScoreEventRecord {
+            recorded_at: 1_760_000_000 + i * 90,
+            lid: format!("unpl_{i}"),
+            scenario_name: format!("Unpl {i}"),
+            trigger: "local_run".to_string(),
+            entries_after: 5_000,
+            rank_before: None,
+            rank_after: 1_250,
+            score_after: "100".to_string(),
+            climb_points_delta: 3_750,
+            net_points_delta: 3_750,
+            potential_before: Some(3_400),
+            expected_pct_before: Some(90.0),
+            run_duration_secs: Some(60.0),
+            overhead_secs: Some(30.0),
+            ..Default::default()
+        });
+    }
+    // 6 distinct played scenarios hitting at dL = +2.10.
+    for i in 0..6 {
+        let bd_json = serde_json::to_string(&PotentialBreakdown {
+            expected_pct: 95.0,
+            expected_logit: 3.10,
+            current_pct: Some(73.1),
+            logit_gap: Some(2.10),
+            ..Default::default()
+        })
+        .unwrap();
+        events.push(ScoreEventRecord {
+            recorded_at: 1_760_001_000 + i * 90,
+            lid: format!("hit_sc_{i}"),
+            scenario_name: format!("Hit {i}"),
+            trigger: "local_run".to_string(),
+            entries_after: 10_000,
+            rank_before: Some(2_690),
+            rank_after: 800,
+            score_before: Some("80".to_string()),
+            score_after: "105".to_string(),
+            climb_points_delta: 1_890,
+            net_points_delta: 1_890,
+            potential_before: Some(1_100),
+            expected_pct_before: Some(95.0),
+            breakdown_before_json: Some(bd_json),
+            run_duration_secs: Some(60.0),
+            overhead_secs: Some(30.0),
+            ..Default::default()
+        });
+    }
+    // 12 repeated dry runs on a SINGLE trap scenario at dL = +1.50.
+    for i in 0..12 {
+        let bd_json = serde_json::to_string(&PotentialBreakdown {
+            expected_pct: 95.0,
+            expected_logit: 2.94,
+            current_pct: Some(80.8),
+            logit_gap: Some(1.50),
+            runs_since_pb: i as u32,
+            ..Default::default()
+        })
+        .unwrap();
+        events.push(ScoreEventRecord {
+            recorded_at: 1_760_002_000 + i * 90,
+            lid: "single_trap_map".to_string(),
+            scenario_name: "Tile Frenzy Trap".to_string(),
+            trigger: "local_run".to_string(),
+            entries_after: 20_000,
+            rank_before: Some(3_840),
+            rank_after: 3_840,
+            score_before: Some("100".to_string()),
+            score_after: "90".to_string(),
+            climb_points_delta: 0,
+            net_points_delta: 0,
+            potential_before: Some(900),
+            expected_pct_before: Some(95.0),
+            breakdown_before_json: Some(bd_json),
+            run_duration_secs: Some(60.0),
+            overhead_secs: Some(30.0),
+            ..Default::default()
+        });
+    }
+    let pb_push = ClimbPreset::PbPush.to_profile();
+    let cal = calibrate_profile_from_events(&pb_push, &events).unwrap();
+    assert_eq!(cal.distinct_played_scenarios, 7);
+    assert_eq!(cal.profile.name, "PB Push");
+    assert_eq!(cal.profile.matching_preset(), Some(ClimbPreset::PbPush));
+    assert!((cal.profile.played_capture_weight - 0.35).abs() < 1e-9);
+    assert!(cal.cv_rmse.is_some());
+    assert!(cal.cv_spearman_rho.is_some());
+    assert!(
+        cal.profile.capture_logit_center <= 2.15,
+        "12 repeats on one trap map must not push center past the 6 distinct +2.10 hits, got {}",
+        cal.profile.capture_logit_center
+    );
+    assert!(cal.profile.duration_overhead_secs >= 26.0);
+    assert!(cal.profile.calibration.is_some());
+
+    // 4. Background trigger policy (`plan_background_auto_tune`).
+    assert_eq!(plan_background_auto_tune(15, 5, None), None);
+    assert_eq!(
+        plan_background_auto_tune(100, 15, None),
+        Some(AutoTunePlan {
+            run_stage1: true,
+            run_stage2: true,
+        })
+    );
+    let fresh_cal = CalibrationMeta {
+        tuned_at_unix: 1_760_000_000,
+        loo_scenarios: 100,
+        replay_runs: 15,
+        replay_played_scenarios: 7,
+        loo_logit_rmse: Some(0.95),
+        cv_replay_rmse: Some(800.0),
+        cv_spearman_rho: Some(0.70),
+    };
+    assert_eq!(plan_background_auto_tune(120, 24, Some(&fresh_cal)), None);
+    assert_eq!(
+        plan_background_auto_tune(120, 25, Some(&fresh_cal)),
+        Some(AutoTunePlan {
+            run_stage1: false,
+            run_stage2: true,
+        })
+    );
+    assert_eq!(
+        plan_background_auto_tune(155, 25, Some(&fresh_cal)),
+        Some(AutoTunePlan {
+            run_stage1: true,
+            run_stage2: true,
+        })
+    );
+
+    // 5. Cancellation exits immediately, and `spawn_auto_tune_potential` runs cleanly off-thread.
+    let ds = EvalDataset {
+        scenarios: scenarios.clone(),
+        scores: scores.clone(),
+        local_stats: HashMap::new(),
+        zombies: HashSet::new(),
+        user_played_lids: HashSet::new(),
+        hidden_lids: HashSet::new(),
+        local_run_events: events.clone(),
+        profile_snapshots: Vec::new(),
+        recent_user_actions: Vec::new(),
+        reference_date: NaiveDate::from_ymd_opt(2026, 12, 9).unwrap(),
+        benchmark_taxonomy: None,
+    };
+    let pre_cancelled = AtomicBool::new(true);
+    assert!(auto_tune_profile(&ds, &pb_push, true, Some(&pre_cancelled)).is_none());
+
+    let (notifier, rx) = UiNotifier::coalescing(Arc::new(|| {}));
+    let cancel = Arc::new(AtomicBool::new(false));
+    spawn_auto_tune_potential(
+        AutoTuneRequest {
+            scenarios,
+            scores,
+            local_stats: HashMap::new(),
+            user_played_lids: HashSet::new(),
+            local_run_events: events,
+            benchmark_taxonomy: None,
+            base_profile: pb_push,
+            run_stage1: true,
+            is_manual: true,
+        },
+        cancel,
+        notifier,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut received = None;
+    while Instant::now() < deadline {
+        for ev in rx.drain() {
+            if let WorkerEvent::PotentialAutoTuned {
+                profile,
+                summary,
+                is_manual,
+                ..
+            } = ev
+            {
+                received = Some((profile, summary, is_manual));
+            }
+        }
+        if received.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (tuned_prof, summary, is_manual) =
+        received.expect("background auto-tune thread should emit PotentialAutoTuned");
+    assert!(is_manual);
+    assert!(summary.contains("Auto-tune"));
+    assert_eq!(tuned_prof.matching_preset(), Some(ClimbPreset::PbPush));
+    assert!(tuned_prof.calibration.as_ref().is_some_and(|c| c.loo_scenarios >= 20 && c.replay_runs >= 10));
 }
