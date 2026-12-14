@@ -46,11 +46,15 @@ enum CliAction {
 
 struct CliArgs {
     all: bool,
+    readme: bool,
     view: String,
     size: Vec2,
+    size_explicit: bool,
     ppp: f32,
+    ppp_explicit: bool,
     out: Option<PathBuf>,
     out_dir: PathBuf,
+    out_dir_explicit: bool,
     data_dir: Option<PathBuf>,
     inspector: Option<bool>,
     logs: Option<bool>,
@@ -72,11 +76,15 @@ impl Default for CliArgs {
     fn default() -> Self {
         Self {
             all: false,
+            readme: false,
             view: "tracker".to_string(),
             size: Vec2::new(1200.0, 800.0),
+            size_explicit: false,
             ppp: 1.0,
+            ppp_explicit: false,
             out: None,
             out_dir: PathBuf::from("target/ui_snap"),
+            out_dir_explicit: false,
             data_dir: None,
             inspector: None,
             logs: None,
@@ -95,6 +103,17 @@ impl Default for CliArgs {
         }
     }
 }
+
+/// Canonical screenshot suite rendered by `--readme` (view preset, output filename).
+const README_VIEWS: &[(&str, &str)] = &[
+    ("inspector", "screenshot_tracker.png"),
+    ("analytics", "screenshot_analytics.png"),
+    ("twin-friends", "screenshot_twin.png"),
+    ("benchmarks", "screenshot_benchmarks.png"),
+];
+
+const README_DEFAULT_SIZE: Vec2 = Vec2::new(1440.0, 860.0);
+const README_DEFAULT_PPP: f32 = 1.25;
 
 const ALL_VIEWS: &[&str] = &[
     "tracker",
@@ -139,6 +158,7 @@ PRESET VIEWS (--view <name> | --all):
 
 VIEW & OUTPUT OPTIONS:
   --all                     Render/audit all preset views in one pass
+  --readme                  Render the polished README screenshot gallery (defaults: docs/assets, 1440x860 @ 1.25x)
   --view <NAME>             Preset view to render (default: tracker)
   --size <W>x<H>            Viewport logical size (default: 1200x800)
   --ppp <FLOAT>             Pixels per point / HiDPI scale (default: 1.0)
@@ -271,8 +291,12 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 return Ok(None);
             }
             "--all" => cli.all = true,
+            "--readme" => cli.readme = true,
             "--view" => cli.view = next_val("--view", &mut it)?,
-            "--size" => cli.size = parse_size(&next_val("--size", &mut it)?)?,
+            "--size" => {
+                cli.size = parse_size(&next_val("--size", &mut it)?)?;
+                cli.size_explicit = true;
+            }
             "--ppp" => {
                 let raw = next_val("--ppp", &mut it)?;
                 let ppp: f32 = raw
@@ -282,9 +306,13 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                     return Err(format!("--ppp '{raw}' must be within 0.5..=4.0"));
                 }
                 cli.ppp = ppp;
+                cli.ppp_explicit = true;
             }
             "--out" => cli.out = Some(PathBuf::from(next_val("--out", &mut it)?)),
-            "--out-dir" => cli.out_dir = PathBuf::from(next_val("--out-dir", &mut it)?),
+            "--out-dir" => {
+                cli.out_dir = PathBuf::from(next_val("--out-dir", &mut it)?);
+                cli.out_dir_explicit = true;
+            }
             "--data-dir" => cli.data_dir = Some(PathBuf::from(next_val("--data-dir", &mut it)?)),
             "--inspector" => cli.inspector = Some(true),
             "--logs" => cli.logs = Some(true),
@@ -371,6 +399,17 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
             other => {
                 return Err(format!("unknown argument '{other}' (use --help for usage)"));
             }
+        }
+    }
+    if cli.readme {
+        if !cli.out_dir_explicit {
+            cli.out_dir = PathBuf::from("docs/assets");
+        }
+        if !cli.size_explicit {
+            cli.size = README_DEFAULT_SIZE;
+        }
+        if !cli.ppp_explicit {
+            cli.ppp = README_DEFAULT_PPP;
         }
     }
     Ok(Some(cli))
@@ -513,7 +552,8 @@ fn dump_accesskit_tree(out: &mut impl Write, node: Node<'_>, depth: usize) -> io
 fn save_rendered_frame(
     harness: &mut Harness<'_, KovaaksApp>,
     out_path: &Path,
-) -> Result<(u32, u32), String> {
+    scratch_dir: &Path,
+) -> Result<((u32, u32), bool), String> {
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -524,10 +564,18 @@ fn save_rendered_frame(
         .render()
         .map_err(|e| format!("wgpu render failed: {e}"))?;
     let dims = image.dimensions();
+    let tmp_path = scratch_dir.join("rendered_frame.png");
     image
-        .save(out_path)
+        .save(&tmp_path)
+        .map_err(|e| format!("failed encoding PNG to {}: {e}", tmp_path.display()))?;
+    let new_bytes = std::fs::read(&tmp_path)
+        .map_err(|e| format!("failed reading encoded PNG {}: {e}", tmp_path.display()))?;
+    if std::fs::read(out_path).ok().as_deref() == Some(new_bytes.as_slice()) {
+        return Ok((dims, false));
+    }
+    std::fs::write(out_path, &new_bytes)
         .map_err(|e| format!("failed saving PNG to {}: {e}", out_path.display()))?;
-    Ok(dims)
+    Ok((dims, true))
 }
 
 fn run_actions(
@@ -721,10 +769,21 @@ fn run(cli: CliArgs) -> Result<(), String> {
     let scratch = TempDir::new().map_err(|e| format!("failed creating temp dir: {e}"))?;
     let mut app = match &cli.data_dir {
         Some(dir) => KovaaksApp::new_headless_from_data_dir(dir, scratch.path())?,
-        None => KovaaksApp::new_headless_demo(scratch.path()),
+        None => {
+            let mut demo = KovaaksApp::new_headless_demo(scratch.path());
+            if cli.readme {
+                demo.apply_readme_polish();
+            }
+            demo
+        }
     };
 
-    let views: Vec<(&str, PathBuf)> = if cli.all {
+    let views: Vec<(&str, PathBuf)> = if cli.readme {
+        README_VIEWS
+            .iter()
+            .map(|&(view, filename)| (view, cli.out_dir.join(filename)))
+            .collect()
+    } else if cli.all {
         ALL_VIEWS
             .iter()
             .map(|&v| (v, cli.out_dir.join(format!("{v}.png"))))
@@ -773,7 +832,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
         }
         harness.run_steps(cli.steps);
 
-        if !cli.all && !cli.actions.is_empty() {
+        if !cli.all && !cli.readme && !cli.actions.is_empty() {
             let mut stdout = io::stdout().lock();
             run_actions(&mut harness, &cli.actions, &mut stdout)?;
         }
@@ -797,11 +856,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
         }
 
         if !cli.no_png {
-            let (w, h) = save_rendered_frame(&mut harness, out_path)?;
+            let ((w, h), changed) = save_rendered_frame(&mut harness, out_path, scratch.path())?;
+            let status = if changed { "Rendered" } else { "Unchanged" };
             let mut stdout = io::stdout().lock();
             let _ = writeln!(
                 stdout,
-                "Rendered {view_name:<12} -> {} ({w}x{h}px @ {:.2}x)",
+                "{status:<9} {view_name:<12} -> {} ({w}x{h}px @ {:.2}x)",
                 out_path.display(),
                 cli.ppp
             );

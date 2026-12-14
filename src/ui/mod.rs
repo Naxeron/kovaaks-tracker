@@ -48,7 +48,7 @@ use crate::scoring::{format_with_commas, normalize_scenario_name};
 use crate::stats::{LocalScenarioStats, RunHistoryRow};
 use crate::table::{
     FilterState, GlobalStats, NextRankBreakdown, NextRankPaceContext, TableRow,
-    build_table_rows_with_taxonomy, compute_auto_hidden_columns, compute_filtered_point_totals,
+    build_table_rows_with_taxonomy_at, compute_auto_hidden_columns, compute_filtered_point_totals,
     compute_next_rank_breakdown_with_context, filter_and_sort_indices,
 };
 use crate::twin::{FriendTwinReport, GlobalHuntMode, GlobalTwinReport, compute_friend_twins};
@@ -519,6 +519,8 @@ pub struct KovaaksApp {
     column_menu_pos: Option<egui::Pos2>,
     prev_header_widths: HashMap<String, f32>,
     pending_width_save_at: Option<Instant>,
+    /// Optional fixed wall-clock timestamp (Unix seconds) used by deterministic headless captures.
+    fixed_now_unix: Option<i64>,
 }
 
 /// Logical grouping for the table column-visibility right-click picker.
@@ -912,6 +914,7 @@ impl KovaaksApp {
             column_menu_pos: None,
             prev_header_widths: HashMap::new(),
             pending_width_save_at: None,
+            fixed_now_unix: None,
         };
         app.record_active_profile_snapshot();
         app
@@ -966,6 +969,17 @@ impl KovaaksApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0)
+    }
+
+    fn effective_now_unix(&self) -> i64 {
+        self.fixed_now_unix.unwrap_or_else(Self::current_unix_secs)
+    }
+
+    fn effective_date_naive(&self) -> chrono::NaiveDate {
+        self.fixed_now_unix
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|dt| dt.date_naive())
+            .unwrap_or_else(|| chrono::Local::now().date_naive())
     }
 
     fn effective_max_dry_runs(&self) -> u32 {
@@ -1155,7 +1169,11 @@ impl KovaaksApp {
         self.benchmark_taxonomy = Arc::new(tax);
         let tax_arc = (!self.benchmark_taxonomy.is_empty()).then(|| Arc::clone(&self.benchmark_taxonomy));
         let rules_arc = (!self.potential_rules.is_empty()).then(|| Arc::new(self.potential_rules.clone()));
-        let (rows, stats) = build_table_rows_with_taxonomy(
+        let reference_date = self
+            .fixed_now_unix
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|dt| dt.date_naive());
+        let (rows, stats) = build_table_rows_with_taxonomy_at(
             &self.scenarios,
             &self.scores,
             &self.local_stats,
@@ -1168,6 +1186,7 @@ impl KovaaksApp {
             rules_arc,
             tax_arc,
             &self.user_played_lids,
+            reference_date,
         );
         self.all_rows = rows;
         self.global_stats = stats;
@@ -3300,9 +3319,18 @@ impl KovaaksApp {
     fn render_header(&mut self, ui: &mut egui::Ui) {
         let avail_w = ui.available_width();
         let compact = avail_w < 920.0;
-        let title_size = if compact { 15.0 } else { 20.0 };
+        let ultra_compact = avail_w < 840.0;
+        let title_size = if ultra_compact {
+            14.0
+        } else if compact {
+            15.0
+        } else {
+            20.0
+        };
         let title_gap = if compact { 3.0 } else { 12.0 };
-        let brand_title = if compact {
+        let brand_title = if ultra_compact {
+            "KovaaK's"
+        } else if compact {
             "KovaaK's Tracker"
         } else {
             "KovaaK's Scenario Tracker"
@@ -4366,10 +4394,7 @@ impl KovaaksApp {
     /// Compact Session Assistant strip showing rolling climb progress, Autoplay status + Skip,
     /// and 1-click climb presets (stacks cleanly on narrow windows).
     fn render_session_assistant_bar(&mut self, ui: &mut egui::Ui) {
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now_unix = self.effective_now_unix();
         let metrics = analytics::compute_calibration_metrics(&self.analytics, now_unix);
         let avail_w = ui.available_width();
         let active_preset = self.potential_profile.matching_preset();
@@ -5761,10 +5786,7 @@ impl KovaaksApp {
         // Single sleek bottom status bar: [Log] [Help]  status text ...  [Clickable Last Run Chip]
         let avail_w = ui.available_width();
         let mut jump_last_run: Option<String> = None;
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now_unix = self.effective_now_unix();
         ui.allocate_ui_with_layout(
             Vec2::new(avail_w, 26.0),
             Layout::left_to_right(Align::Center),
@@ -8813,7 +8835,8 @@ impl KovaaksApp {
                                     ));
                                 });
                                 ui.add_space(6.0);
-                                let actions = analytics::render_analytics_view(
+                                let now_unix = self.effective_now_unix();
+                                let actions = analytics::render_analytics_view_at(
                                     ui,
                                     &self.all_rows,
                                     &self.global_stats.fitted_curve,
@@ -8821,6 +8844,7 @@ impl KovaaksApp {
                                     self.selected_scenario.as_deref(),
                                     &mut self.opportunity_filter,
                                     &mut self.opportunity_logit_x,
+                                    now_unix,
                                 );
                                 if let Some(name) = actions.select_scenario {
                                     self.select_scenario(name);
@@ -8907,7 +8931,8 @@ impl KovaaksApp {
                                     self.benchmarks_ui_state.history_start_date.clone(),
                                     self.benchmarks_ui_state.history_end_date.clone(),
                                 );
-                                let actions = benchmarks::render_benchmarks_view(
+                                let today = self.effective_date_naive();
+                                let actions = benchmarks::render_benchmarks_view_at(
                                     ui,
                                     &self.benchmark_profiles,
                                     self.evaluated_benchmark.as_ref(),
@@ -8922,6 +8947,7 @@ impl KovaaksApp {
                                     self.benchmark_sync_error.as_deref(),
                                     self.potential_profile.benchmark_boost,
                                     self.config.steam_id.as_deref(),
+                                    today,
                                     &mut self.benchmarks_ui_state,
                                 );
 
@@ -9436,6 +9462,7 @@ mod tests {
             column_menu_pos: None,
             prev_header_widths: HashMap::new(),
             pending_width_save_at: None,
+            fixed_now_unix: None,
         }
     }
 

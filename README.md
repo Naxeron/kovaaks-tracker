@@ -2,7 +2,11 @@
 
 A native desktop tracker for KovaaKs written in Rust (`egui` + `SQLite`). Built for rank farming, sniping friends, and optimizing your practice with a tiny memory footprint alongside the game.
 
-![KovaaKs Scenario Tracker Screenshot](docs/assets/screenshot_v2.png)
+![KovaaKs Scenario Tracker — Tracker & Scenario Inspector](docs/assets/screenshot_tracker.png)
+
+| Climb Analytics & Calibration | Aiming DNA & Aimer Twin | Benchmarks |
+| :---: | :---: | :---: |
+| ![Climb Analytics](docs/assets/screenshot_analytics.png) | ![Aimer Twin](docs/assets/screenshot_twin.png) | ![Benchmarks](docs/assets/screenshot_benchmarks.png) |
 
 ## Features
 

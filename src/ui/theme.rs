@@ -171,10 +171,14 @@ fn configure_fonts(ctx: &egui::Context) {
                 &[
                     "/usr/share/fonts/inter/Inter-Regular.ttf",
                     "/usr/share/fonts/TTF/Inter-Regular.ttf",
+                    "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+                    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
                 ][..],
                 &[
                     "/usr/share/fonts/inter/Inter-SemiBold.ttf",
                     "/usr/share/fonts/TTF/Inter-SemiBold.ttf",
+                    "/usr/share/fonts/truetype/inter/Inter-SemiBold.ttf",
+                    "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf",
                 ][..],
             ),
             (
@@ -185,6 +189,7 @@ fn configure_fonts(ctx: &egui::Context) {
                 &[
                     "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
                     "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
                     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
                 ][..],
             ),
@@ -192,18 +197,22 @@ fn configure_fonts(ctx: &egui::Context) {
                 &[
                     "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
                     "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
                 ][..],
                 &[
                     "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
                     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
                 ][..],
             ),
             (
                 &[
+                    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
                     "/usr/share/fonts/TTF/DejaVuSans.ttf",
                     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 ][..],
                 &[
+                    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
                     "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
                     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                 ][..],
@@ -219,6 +228,7 @@ fn configure_fonts(ctx: &egui::Context) {
                 "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
             ][..],
             &[
+                "/usr/share/fonts/dejavu/DejaVuSans.ttf",
                 "/usr/share/fonts/TTF/DejaVuSans.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             ][..],

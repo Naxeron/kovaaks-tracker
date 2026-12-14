@@ -63,6 +63,22 @@ Verify the headless CI dataset publisher compiles and passes tests without deskt
 cargo test --no-default-features
 ```
 
+Run the headless UI rendering and interaction test suite (`egui_kittest` + `wgpu`):
+
+```bash
+cargo test --locked --features ui-snap --test ui_snap_tests
+```
+
+## Screenshots
+
+The README screenshots under `docs/assets/` are rendered headlessly from a deterministic demo fixture (`1440x860 @ 1.25x` HiDPI) via `examples/ui_snap.rs`:
+
+```bash
+cargo run --locked --features ui-snap --example ui_snap -- --readme
+```
+
+The **Update README Screenshots** workflow (`.github/workflows/update_screenshots.yml`) runs this command automatically on pushes to `main` touching UI/theme/snapshot code (or via manual `workflow_dispatch`) using Mesa Lavapipe software Vulkan and commits updated PNGs back to `main` only when rendered pixels change.
+
 ## Releases
 
 The **Build Application** workflow (`.github/workflows/application_release.yml`) runs `cargo test --locked` and builds optimized `--release` binaries on both `ubuntu-latest` and `windows-latest`:

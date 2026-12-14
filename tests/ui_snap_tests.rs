@@ -1658,3 +1658,91 @@ fn ui_consistency_centering_sizing_easy_wins_and_evil_twins() {
 
     harness.state_mut().shutdown_background();
 }
+
+#[test]
+fn readme_polish_and_gallery_renders_deterministically() {
+    let views = [
+        (
+            "inspector",
+            HeadlessViewOptions {
+                tab: ActiveTab::Tracker,
+                inspector_open: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "analytics",
+            HeadlessViewOptions {
+                tab: ActiveTab::Analytics,
+                ..Default::default()
+            },
+        ),
+        (
+            "twin-friends",
+            HeadlessViewOptions {
+                tab: ActiveTab::AimerTwin,
+                twin_source: TwinSourceTab::Friends,
+                ..Default::default()
+            },
+        ),
+        (
+            "benchmarks",
+            HeadlessViewOptions {
+                tab: ActiveTab::Benchmarks,
+                benchmark_sub_tab: BenchmarkSubTab::Sheet,
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let render_pass = || -> Vec<(&'static str, Vec<u8>)> {
+        let scratch = TempDir::new().unwrap();
+        let mut harness = build_wgpu_harness(&scratch, Vec2::new(1440.0, 860.0), 1.25, false);
+        harness.state_mut().apply_readme_polish();
+
+        let mut frames = Vec::with_capacity(views.len());
+        for (name, opts) in &views {
+            harness.state_mut().apply_headless_view(opts);
+            harness.run_steps(3);
+
+            if *name == "inspector" {
+                assert_eq!(
+                    harness.state().selected_scenario_name(),
+                    Some("1w4ts reload"),
+                    "README polish should select 1w4ts reload for the Scenario Inspector"
+                );
+                assert!(
+                    find_node(&harness, "Loaded cache - 30 scenarios").is_some(),
+                    "README status bar should show clean scenario count"
+                );
+                assert!(
+                    find_node(&harness, "(demo fixture)").is_none(),
+                    "README status bar must omit internal '(demo fixture)' label"
+                );
+                assert!(
+                    find_node(&harness, "1w4ts reload: #4,820 (+418 pts)").is_some(),
+                    "README run chip should match the table rank (#4,820)"
+                );
+            }
+
+            let img = harness
+                .render()
+                .expect("wgpu headless render should succeed");
+            assert_eq!(img.dimensions(), (1800, 1075));
+            frames.push((*name, img.into_raw()));
+        }
+
+        harness.state_mut().shutdown_background();
+        frames
+    };
+
+    let pass_a = render_pass();
+    let pass_b = render_pass();
+    for ((name_a, bytes_a), (name_b, bytes_b)) in pass_a.iter().zip(pass_b.iter()) {
+        assert_eq!(name_a, name_b);
+        assert_eq!(
+            bytes_a, bytes_b,
+            "README view '{name_a}' was not pixel-identical across two fresh headless instances"
+        );
+    }
+}

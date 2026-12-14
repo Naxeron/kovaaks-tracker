@@ -203,11 +203,35 @@ pub fn render_analytics_view(
     opp_filter: &mut OpportunityFilter,
     opp_logit_x: &mut bool,
 ) -> AnalyticsActions {
-    let mut actions = AnalyticsActions::default();
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    render_analytics_view_at(
+        ui,
+        all_rows,
+        fitted_curve,
+        snapshot,
+        selected_scenario,
+        opp_filter,
+        opp_logit_x,
+        now_unix,
+    )
+}
+
+/// Render the full Analytics & Calibration view anchored at `now_unix` (for deterministic captures).
+#[allow(clippy::too_many_arguments)]
+pub fn render_analytics_view_at(
+    ui: &mut egui::Ui,
+    all_rows: &[TableRow],
+    fitted_curve: &FittedCurveSummary,
+    snapshot: &AnalyticsSnapshot,
+    selected_scenario: Option<&str>,
+    opp_filter: &mut OpportunityFilter,
+    opp_logit_x: &mut bool,
+    now_unix: i64,
+) -> AnalyticsActions {
+    let mut actions = AnalyticsActions::default();
     let metrics = compute_calibration_metrics(snapshot, now_unix);
 
     // Dynamically allocate vertical space so 1200x800 fits all 3 dashboard tiers cleanly

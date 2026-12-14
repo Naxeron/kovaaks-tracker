@@ -406,6 +406,46 @@ pub fn render_benchmarks_view(
     steam_id: Option<&str>,
     state: &mut BenchmarksViewState,
 ) -> BenchmarksActions {
+    render_benchmarks_view_at(
+        ui,
+        profiles,
+        eval,
+        opportunities,
+        rank_history,
+        available_friends,
+        catalog,
+        catalog_loading,
+        evxl_catalog_loading,
+        sens_prefetch_in_progress,
+        sync_in_progress,
+        sync_error,
+        benchmark_boost,
+        steam_id,
+        chrono::Local::now().date_naive(),
+        state,
+    )
+}
+
+/// Render the complete Benchmarks dashboard tab anchored to `today` (for deterministic captures).
+#[allow(clippy::too_many_arguments)]
+pub fn render_benchmarks_view_at(
+    ui: &mut egui::Ui,
+    profiles: &[ProfileBenchmark],
+    eval: Option<&EvaluatedBenchmark>,
+    opportunities: &BenchmarkOpportunityReport,
+    rank_history: &BenchmarkRankHistory,
+    available_friends: &[String],
+    catalog: Option<&[KovaaksCatalogBenchmark]>,
+    catalog_loading: bool,
+    evxl_catalog_loading: bool,
+    sens_prefetch_in_progress: bool,
+    sync_in_progress: bool,
+    sync_error: Option<&str>,
+    benchmark_boost: f64,
+    steam_id: Option<&str>,
+    today: chrono::NaiveDate,
+    state: &mut BenchmarksViewState,
+) -> BenchmarksActions {
     let mut actions = BenchmarksActions::default();
 
     if profiles.is_empty() {
@@ -1120,7 +1160,7 @@ pub fn render_benchmarks_view(
                 }
                 BenchmarkSubTab::History => {
                     if let Some(ev) = eval {
-                        render_rank_history_view(ui, ev, rank_history, state, &mut actions);
+                        render_rank_history_view(ui, ev, rank_history, today, state, &mut actions);
                     }
                 }
                 BenchmarkSubTab::Radar => {
@@ -3206,6 +3246,7 @@ fn render_rank_history_view(
     ui: &mut egui::Ui,
     ev: &EvaluatedBenchmark,
     history: &BenchmarkRankHistory,
+    today: chrono::NaiveDate,
     state: &mut BenchmarksViewState,
     actions: &mut BenchmarksActions,
 ) {
@@ -3249,7 +3290,6 @@ fn render_rank_history_view(
             );
             ui.add_space(8.0);
             ui.label(RichText::new("Dates:").color(theme::TEXT_MUTED).size(11.0));
-            let today = chrono::Local::now().date_naive();
             let mut preset =
                 active_history_preset(today, &state.history_start_date, &state.history_end_date);
             let preset_opts: &[(HistoryDatePreset, &str, Color32)] = &[

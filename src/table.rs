@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use chrono::NaiveDate;
+
 use crate::benchmarks::BenchmarkTaxonomy;
 use crate::constants::ALL_COLUMNS;
 use crate::db::{ScenarioRecord, ScoreEventRecord, ScoreRecord};
@@ -248,13 +250,48 @@ pub fn build_table_rows_with_taxonomy(
     taxonomy: Option<Arc<BenchmarkTaxonomy>>,
     user_played_lids: &HashSet<String>,
 ) -> (Vec<TableRow>, GlobalStats) {
+    build_table_rows_with_taxonomy_at(
+        scenarios,
+        scores,
+        local_stats,
+        zombies,
+        hidden,
+        show_hidden,
+        global_points_sum,
+        profile,
+        formula,
+        rules,
+        taxonomy,
+        user_played_lids,
+        None,
+    )
+}
+
+/// Build display rows and global stats with optional [`BenchmarkTaxonomy`] and an optional
+/// deterministic `reference_date` for `PotentialModel` PB-age modifiers.
+#[allow(clippy::too_many_arguments)]
+pub fn build_table_rows_with_taxonomy_at(
+    scenarios: &[ScenarioRecord],
+    scores: &HashMap<String, ScoreRecord>,
+    local_stats: &HashMap<String, LocalScenarioStats>,
+    zombies: &HashSet<String>,
+    hidden: &HashSet<String>,
+    show_hidden: bool,
+    global_points_sum: i64,
+    profile: &PotentialProfile,
+    formula: Option<Arc<CompiledFormula>>,
+    rules: Option<Arc<PotentialRules>>,
+    taxonomy: Option<Arc<BenchmarkTaxonomy>>,
+    user_played_lids: &HashSet<String>,
+    reference_date: Option<NaiveDate>,
+) -> (Vec<TableRow>, GlobalStats) {
     let mut stats = GlobalStats {
         points: global_points_sum,
         ..Default::default()
     };
 
     // Pass 1: fit the self-calibrating Potential v3 model & compute global average percentile.
-    let model = PotentialModel::fit_with_context(
+    let mut model = PotentialModel::fit_with_context(
         scenarios,
         scores,
         profile.clone(),
@@ -263,6 +300,9 @@ pub fn build_table_rows_with_taxonomy(
         taxonomy,
         Some(local_stats),
     );
+    if let Some(date) = reference_date {
+        model = model.with_reference_date(date);
+    }
     stats.fitted_curve = model.curve.clone();
 
     let mut total_pct = 0.0f64;

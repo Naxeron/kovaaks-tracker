@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use chrono::{Duration as ChronoDuration, Local};
+use chrono::{Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime};
 
 use super::{
     ActiveTab, AutoplayScope, KovaaksApp, LoginModalState, SettingsModalState, analytics,
@@ -40,6 +40,20 @@ use crate::twin::{
     GlobalHuntMode, GlobalTwinReport, GlobalTwinRow, HeadToHeadRow, SubtagComparison,
 };
 use crate::worker::{AnalyticsSnapshot, SharedAuth, TelemetryWorker, UiNotifier};
+
+/// Deterministic anchor timestamp (`2026-12-08T19:44:00Z`) for headless demo snapshots.
+///
+/// Matches the hardcoded demo score dates (`2026-12-07`), 7-day popularity history
+/// (`2026-12-02`..`2026-12-08`), benchmark run history (`2026-11-12`..`2026-12-08`), and
+/// activity log timestamps (`19:42`), ensuring byte-identical screenshots across dates and timezones.
+pub const DEMO_FIXED_NOW_UNIX: i64 = 1_796_759_040;
+
+fn demo_fixed_now_dt() -> NaiveDateTime {
+    NaiveDate::from_ymd_opt(2026, 12, 8)
+        .expect("valid fixed demo date")
+        .and_hms_opt(19, 44, 0)
+        .expect("valid fixed demo time")
+}
 
 /// Modal / popup overlay to open in a headless snapshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -123,11 +137,10 @@ impl KovaaksApp {
             PotentialRules::default(),
         );
 
-        let now_dt = Local::now().naive_local();
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(1_796_000_000);
+        let now_dt = demo_fixed_now_dt();
+        let now_unix = DEMO_FIXED_NOW_UNIX;
+        app.fixed_now_unix = Some(now_unix);
+        app.last_run_feedback_at = Some(now_unix - 120);
 
         let demo_scenarios = build_demo_scenarios();
         let demo_scores = build_demo_scores();
@@ -200,37 +213,67 @@ impl KovaaksApp {
         {
             let name = row.scenario_name.clone();
             let lid = row.lid.clone();
-            let base = (row.entries.max(500) as u32).saturating_sub(240);
+            let entries = row.entries;
             app.selected_scenario = Some(name);
-            app.selected_history_lid = Some(lid.clone());
-            app.selected_history_points = vec![
-                ("2026-12-02T00:00:00Z".to_string(), base),
-                ("2026-12-03T00:00:00Z".to_string(), base + 34),
-                ("2026-12-04T00:00:00Z".to_string(), base + 78),
-                ("2026-12-05T00:00:00Z".to_string(), base + 115),
-                ("2026-12-06T00:00:00Z".to_string(), base + 162),
-                ("2026-12-07T00:00:00Z".to_string(), base + 205),
-                ("2026-12-08T00:00:00Z".to_string(), base + 240),
-            ];
-            app.selected_top_meta_lid = Some(lid.clone());
-            app.selected_top_meta = Some(ScenarioTopMeta {
-                lid,
-                fetched_at: now_unix,
-                total_entries: row.entries,
-                sens: compute_sensitivity_distribution(
-                    &[
-                        22.0, 25.5, 28.0, 30.2, 31.5, 33.0, 34.5, 36.0, 37.5, 39.0, 41.0, 44.0,
-                        48.5, 52.0, 56.0, 62.0,
-                    ],
-                    &[103.0, 103.0, 106.0, 110.0],
-                    &[360.0, 480.0, 540.0, 620.0],
-                ),
-                top_players: Vec::new(),
-                score_anchors: Some([168.0, 159.0, 154.0, 149.0, 144.0]),
-            });
+            app.populate_demo_inspector_metadata(&lid, entries);
         }
 
         app
+    }
+
+    fn populate_demo_inspector_metadata(&mut self, lid: &str, entries: i64) {
+        let base = (entries.max(500) as u32).saturating_sub(240);
+        let now_unix = self.fixed_now_unix.unwrap_or(DEMO_FIXED_NOW_UNIX);
+        self.selected_history_lid = Some(lid.to_string());
+        self.selected_history_points = vec![
+            ("2026-12-02T00:00:00Z".to_string(), base),
+            ("2026-12-03T00:00:00Z".to_string(), base + 34),
+            ("2026-12-04T00:00:00Z".to_string(), base + 78),
+            ("2026-12-05T00:00:00Z".to_string(), base + 115),
+            ("2026-12-06T00:00:00Z".to_string(), base + 162),
+            ("2026-12-07T00:00:00Z".to_string(), base + 205),
+            ("2026-12-08T00:00:00Z".to_string(), base + 240),
+        ];
+        self.selected_top_meta_lid = Some(lid.to_string());
+        self.selected_top_meta = Some(ScenarioTopMeta {
+            lid: lid.to_string(),
+            fetched_at: now_unix,
+            total_entries: entries,
+            sens: compute_sensitivity_distribution(
+                &[
+                    22.0, 25.5, 28.0, 30.2, 31.5, 33.0, 34.5, 36.0, 37.5, 39.0, 41.0, 44.0,
+                    48.5, 52.0, 56.0, 62.0,
+                ],
+                &[103.0, 103.0, 106.0, 110.0],
+                &[360.0, 480.0, 540.0, 620.0],
+            ),
+            top_players: Vec::new(),
+            score_anchors: Some([168.0, 159.0, 154.0, 149.0, 144.0]),
+        });
+    }
+
+    /// Polish demo-fixture presentation strings for public README screenshots.
+    ///
+    /// Removes the internal `(demo fixture)` status suffix, aligns the bottom-right last-run
+    /// chip with the table's `#4,820` rank for `1w4ts reload`, and selects `1w4ts reload` so the
+    /// Scenario Inspector showcases local run stats, benchmark tags, popularity, and sensitivity.
+    pub fn apply_readme_polish(&mut self) {
+        self.status_text = format!("Loaded cache - {} scenarios", self.scenarios.len());
+        self.last_run_feedback = Some((
+            "1w4ts reload: #4,820 (+418 pts)".to_string(),
+            theme::AUTOPLAY_GREEN,
+        ));
+        self.last_run_feedback_scenario = Some("1w4ts reload".to_string());
+        self.last_run_feedback_at = Some(self.effective_now_unix() - 120);
+        if let Some((name, lid, entries)) = self
+            .all_rows
+            .iter()
+            .find(|r| r.scenario_name.eq_ignore_ascii_case("1w4ts reload"))
+            .map(|r| (r.scenario_name.clone(), r.lid.clone(), r.entries))
+        {
+            self.selected_scenario = Some(name);
+            self.populate_demo_inspector_metadata(&lid, entries);
+        }
     }
 
     /// Construct a headless `KovaaksApp` loaded **strictly read-only** from `source_data_dir`
@@ -388,10 +431,14 @@ impl KovaaksApp {
                         .iter()
                         .find(|r| r.scenario_name.to_lowercase().contains(&needle))
                 })
-                .map(|r| (r.scenario_name.clone(), r.lid.clone()));
-            if let Some((exact_name, lid)) = matched {
+                .map(|r| (r.scenario_name.clone(), r.lid.clone(), r.entries));
+            if let Some((exact_name, lid, entries)) = matched {
                 self.selected_scenario = Some(exact_name);
-                self.selected_history_lid = Some(lid);
+                if self.fixed_now_unix.is_some() {
+                    self.populate_demo_inspector_metadata(&lid, entries);
+                } else {
+                    self.selected_history_lid = Some(lid);
+                }
             }
         }
 
@@ -573,6 +620,7 @@ impl KovaaksApp {
             column_menu_pos: None,
             prev_header_widths: HashMap::new(),
             pending_width_save_at: None,
+            fixed_now_unix: None,
         }
     }
 }

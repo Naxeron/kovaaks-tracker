@@ -1,0 +1,80 @@
+name: Update README Screenshots
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'examples/ui_snap.rs'
+      - '.github/workflows/update_screenshots.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-readme-screenshots-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  screenshots:
+    name: Render and update README screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux GUI, Vulkan Lavapipe, and font dependencies
+        run: >-
+          sudo apt-get update &&
+          sudo apt-get install -y
+          libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libdbus-1-dev pkg-config
+          libvulkan1 mesa-vulkan-drivers vulkan-tools
+          fonts-noto-core fonts-dejavu-core
+
+      - name: Verify headless Vulkan (Lavapipe) adapter
+        run: |
+          ls -la /usr/share/vulkan/icd.d/ || true
+          vulkaninfo --summary || true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ui-snap
+
+      - name: Render README screenshots headlessly
+        env:
+          WGPU_BACKEND: vulkan
+        run: |
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          fi
+          cargo run --locked --features ui-snap --example ui_snap -- --readme
+
+      - name: Commit and push updated screenshots
+        env:
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          git add docs/assets/screenshot_tracker.png \
+                  docs/assets/screenshot_analytics.png \
+                  docs/assets/screenshot_twin.png \
+                  docs/assets/screenshot_benchmarks.png
+          if git diff --cached --quiet; then
+            echo "README screenshots are already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs(screenshots): update README screenshots [skip ci]"
+          git pull --rebase origin "$TARGET_BRANCH"
+          git push origin "HEAD:$TARGET_BRANCH"
