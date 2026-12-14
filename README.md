@@ -73,6 +73,4 @@ the shared scenario dataset release.
 - **evxl.app** - For making an actually functional website using the mess that is the KovaaKs API: [https://evxl.app/](https://evxl.app/)
 
 ---
-*Open an issue if you hit bugs or have ideas. I might be slow to respond, depends on how I feel, my Antigravity quota and if I'm actively playing.*
-
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/Naxeron/kovaaks-tracker)
+*Open an issue if you hit bugs or have ideas. I might be slow to respond, depends on my quota and if I'm actively playing.*
