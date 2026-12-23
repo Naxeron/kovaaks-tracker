@@ -1156,6 +1156,7 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
             &score_checks,
             &local_stats,
             &discovered,
+            true,
             mode,
             now_unix,
         );
@@ -1184,6 +1185,7 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
         &score_checks,
         &local_stats,
         &discovered,
+        true,
         FetchMode::ForceFull,
         now_unix,
     );
@@ -1191,6 +1193,30 @@ fn test_plan_score_fetch_queue_priorities_delta_skipping_and_modes() {
     assert_eq!(full_q.len(), scenarios.len());
     assert!(full_q.iter().any(|t| t.lid == "played_fresh" && t.tier == 4));
     assert!(full_q.iter().any(|t| t.lid == "empty_fresh" && t.tier == 5));
+
+    // 3. Private friends list skips unplayed sweeps but still fetches played scenarios.
+    let (private_q, private_cached) = plan_score_fetch_queue(
+        &scenarios,
+        &cached_scores,
+        &score_checks,
+        &local_stats,
+        &discovered,
+        false,
+        FetchMode::Startup,
+        now_unix,
+    );
+    assert_eq!(private_cached, 1);
+    let private_lids: Vec<&str> = private_q.iter().map(|t| t.lid.as_str()).collect();
+    assert_eq!(
+        private_lids,
+        vec![
+            "disc_missing",
+            "disc_pb",
+            "local_new",
+            "played_grew",
+            "played_stale"
+        ]
+    );
 }
 
 #[test]
@@ -2512,6 +2538,7 @@ fn test_wiped_total_play_scenarios_verified_and_not_looping_tier0() {
         &checks_before,
         &HashMap::new(),
         &unverified_before,
+        true,
         FetchMode::Startup,
         1_700_000_000,
     );
@@ -2551,6 +2578,7 @@ fn test_wiped_total_play_scenarios_verified_and_not_looping_tier0() {
         &checks_after,
         &HashMap::new(),
         &unverified_after,
+        true,
         FetchMode::Startup,
         1_700_000_100,
     );

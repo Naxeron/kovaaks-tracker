@@ -651,14 +651,14 @@ pub(crate) fn get_accurate_entry_count_and_meta_from_url(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
 
     use super::*;
 
-    fn test_http_client() -> Client {
+    pub(crate) fn test_http_client() -> Client {
         Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
@@ -666,18 +666,18 @@ mod tests {
             .expect("test http client")
     }
 
-    struct MockHttpServer {
+    pub(crate) struct MockHttpServer {
         addr: SocketAddr,
-        url: String,
+        pub(crate) url: String,
         requests: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
-    type MockResponse = (u16, Vec<(String, String)>, String);
+    pub(crate) type MockResponse = (u16, Vec<(String, String)>, String);
 
     impl MockHttpServer {
-        fn start(responses: Vec<MockResponse>) -> Self {
+        pub(crate) fn start(responses: Vec<MockResponse>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
             let addr = listener.local_addr().expect("local addr");
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -736,7 +736,7 @@ mod tests {
             self.requests.lock().unwrap().len()
         }
 
-        fn requests(&self) -> Vec<String> {
+        pub(crate) fn requests(&self) -> Vec<String> {
             self.requests.lock().unwrap().clone()
         }
     }
