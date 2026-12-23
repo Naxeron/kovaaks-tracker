@@ -24,8 +24,8 @@ use crate::api::{
     kovaaks_get_friends_scores_parsed, kovaaks_get_friends_scores_parsed_with_epoch,
     kovaaks_get_global_leaderboard_page,
     kovaaks_get_user_played_total, kovaaks_get_user_total_play_top, kovaaks_login,
-    kovaaks_resolve_steam_id, kovaaks_search_global_leaderboard_user, shared_http_client,
-    shared_pacer,
+    kovaaks_probe_friends_list_access, kovaaks_resolve_steam_id,
+    kovaaks_search_global_leaderboard_user, shared_http_client, shared_pacer,
 };
 use crate::benchmarks::{
     BenchmarkDefinition, BenchmarkTaxonomy, KovaaksCatalogBenchmark, ProfileBenchmark,
@@ -2122,13 +2122,16 @@ pub fn scores_equivalent(a: &str, b: &str) -> bool {
 }
 
 /// Build a prioritized, resumable score-fetch queue without sacrificing `/leaderboard/scores/friends`
-/// accuracy. Returns `(targets_in_priority_order, cached_skipped_count)`.
+/// accuracy. When the friends list is private (`friends_available == false`), skip unplayed
+/// scenarios since the global self-lookup fallback cannot discover friend scores.
+/// Returns `(targets_in_priority_order, cached_skipped_count)`.
 pub fn plan_score_fetch_queue(
     scenarios: &[ScenarioRecord],
     cached_scores: &HashMap<String, ScoreRecord>,
     score_checks: &HashMap<String, ScoreCheck>,
     local_stats: &HashMap<String, LocalScenarioStats>,
     discovered_played: &HashMap<String, String>,
+    friends_available: bool,
     mode: FetchMode,
     now_unix: i64,
 ) -> (Vec<FetchTarget>, usize) {
@@ -2144,6 +2147,12 @@ pub fn plan_score_fetch_queue(
         let has_cached_scores =
             cached_score.is_some_and(|s| s.user.is_some() || !s.friends.is_empty());
         let has_any_scores = has_cached_scores || check.is_some_and(|c| c.has_scores);
+        let user_played = discovered_score.is_some()
+            || local.is_some_and(|l| l.count > 0)
+            || cached_score.is_some_and(|s| s.user.is_some());
+        if !friends_available && !user_played {
+            continue;
+        }
 
         let local_newer = local.is_some_and(|l| {
             l.count > 0
@@ -2638,6 +2647,33 @@ pub fn spawn_fetch_all(
                     return Err(ApiError::Cancelled);
                 }
 
+                // 6b. Private friends lists (HTTP 412) still allow global self-lookup, but
+                // cannot discover friend scores in unplayed scenarios; skip the huge unplayed
+                // sweep.
+                let friends_available = if let Some(probe_lid) = filtered.first() {
+                    let token = jwt_token.as_deref().unwrap_or_default();
+                    match kovaaks_probe_friends_list_access(
+                        client,
+                        token,
+                        &probe_lid.lid,
+                        &cancel,
+                    ) {
+                        Ok(available) => available,
+                        Err(ApiError::Cancelled) => return Err(ApiError::Cancelled),
+                        Err(err) => {
+                            log::warn!("Could not probe friends list access: {err}");
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if !friends_available {
+                    log::info!(
+                        "Friends leaderboard private; using global self-lookup for played scenarios"
+                    );
+                }
+
                 // 7. Plan prioritized, resumable score-fetch queue.
                 let local_stats = refresh_local_stats_in_db(&db, &stats_dir);
                 let score_checks = db.load_score_checks().unwrap_or_default();
@@ -2647,6 +2683,7 @@ pub fn spawn_fetch_all(
                     &score_checks,
                     &local_stats,
                     &discovered_played,
+                    friends_available,
                     mode,
                     now_unix_secs_i64(),
                 );
@@ -2865,6 +2902,7 @@ pub fn spawn_fetch_all(
                                     2,
                                     cancel_ref,
                                     false,
+                                    friends_available,
                                 ) {
                                     Ok(parsed) => {
                                         fetch_result = Some(Ok(parsed));
@@ -2991,8 +3029,15 @@ pub fn spawn_fetch_all(
                                     expired_ref.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                Some(Err(_)) => {
-                                    errors_ref.fetch_add(1, Ordering::Relaxed);
+                                Some(Err(err)) => {
+                                    let n = errors_ref.fetch_add(1, Ordering::Relaxed);
+                                    log::debug!("Score fetch failed for lid={}: {err}", target.lid);
+                                    if n == 0 {
+                                        log::warn!(
+                                            "Score fetch errors starting with lid={}: {err}",
+                                            target.lid
+                                        );
+                                    }
                                 }
                                 None => break,
                             }
@@ -3973,6 +4018,7 @@ fn spawn_handle_new_stats_files(
                         req_timeout,
                         req_retries,
                         &stop,
+                        true,
                         true,
                     ) {
                         Ok((user, friends, user_epoch_ms)) => {

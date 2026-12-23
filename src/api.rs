@@ -217,7 +217,134 @@ pub fn parse_friends_response_bytes_with_epoch(
     Ok((user_entry, friend_entries, user_epoch_ms))
 }
 
+/// Probe once whether `/leaderboard/scores/friends` is public for this account.
+/// Returns `Ok(false)` on HTTP 412 `Private Friends List`.
+pub fn kovaaks_probe_friends_list_access(
+    client: &Client,
+    token: &str,
+    leaderboard_id: &str,
+    cancel: &AtomicBool,
+) -> Result<bool, ApiError> {
+    kovaaks_probe_friends_list_access_from_base(
+        client,
+        "https://kovaaks.com/webapp-backend",
+        token,
+        leaderboard_id,
+        cancel,
+    )
+}
+
+fn kovaaks_probe_friends_list_access_from_base(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+    leaderboard_id: &str,
+    cancel: &AtomicBool,
+) -> Result<bool, ApiError> {
+    let url = format!("{api_base}/leaderboard/scores/friends");
+    let mut headers = kovaaks_base_headers();
+    headers.push(("Authorization", format!("Bearer {token}")));
+    let query = [
+        ("leaderboardId", leaderboard_id.to_string()),
+        ("page", "0".to_string()),
+        ("max", "1".to_string()),
+    ];
+    match api_request_with_retry_priority(
+        client,
+        reqwest::Method::GET,
+        &url,
+        &query,
+        &headers,
+        Duration::from_secs(15),
+        1,
+        cancel,
+        true,
+    ) {
+        Ok(_) => Ok(true),
+        Err(ApiError::HttpStatus { status: 412, .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_scores_with_epoch_from_base(
+    client: &Client,
+    api_base: &str,
+    token: &str,
+    username: &str,
+    leaderboard_id: &str,
+    timeout: Duration,
+    max_retries: usize,
+    cancel: &AtomicBool,
+    high_priority: bool,
+    friends_available: bool,
+) -> Result<(Option<UserScore>, Vec<FriendScore>, Option<i64>), ApiError> {
+    if friends_available {
+        let url = format!("{api_base}/leaderboard/scores/friends");
+        let mut headers = kovaaks_base_headers();
+        headers.push(("Authorization", format!("Bearer {token}")));
+        let query = [
+            ("leaderboardId", leaderboard_id.to_string()),
+            ("page", "0".to_string()),
+            ("max", "50".to_string()),
+        ];
+        match api_request_with_retry_priority(
+            client,
+            reqwest::Method::GET,
+            &url,
+            &query,
+            &headers,
+            timeout,
+            max_retries,
+            cancel,
+            high_priority,
+        ) {
+            Ok(resp) => {
+                let bytes = resp.bytes().map_err(|e| {
+                    ApiError::Transport(format!("Failed reading friends response: {e}"))
+                })?;
+                return parse_friends_response_bytes_with_epoch(&bytes, username);
+            }
+            Err(ApiError::HttpStatus { status: 412, .. }) => {
+                log::debug!(
+                    "Friends leaderboard private for lid={leaderboard_id}; using global self lookup"
+                );
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let url = format!("{api_base}/leaderboard/scores/global");
+    let mut headers = kovaaks_base_headers();
+    headers.push(("Authorization", format!("Bearer {token}")));
+    let query = [
+        ("leaderboardId", leaderboard_id.to_string()),
+        ("page", "0".to_string()),
+        ("max", "50".to_string()),
+        ("usernameSearch", username.to_string()),
+    ];
+    let resp = api_request_with_retry_priority(
+        client,
+        reqwest::Method::GET,
+        &url,
+        &query,
+        &headers,
+        timeout,
+        max_retries,
+        cancel,
+        high_priority,
+    )?;
+    let bytes = resp
+        .bytes()
+        .map_err(|e| ApiError::Transport(format!("Failed reading global score response: {e}")))?;
+    let (user, _other_rows, epoch) = parse_friends_response_bytes_with_epoch(&bytes, username)?;
+    Ok((user, Vec::new(), epoch))
+}
+
 /// Fetch and directly parse friends leaderboard entries with optional high priority.
+///
+/// When the account's friends list is private (HTTP 412), falls back to the global
+/// leaderboard `usernameSearch` lookup for the user's own rank/score.
 #[allow(clippy::too_many_arguments)]
 pub fn kovaaks_get_friends_scores_parsed(
     client: &Client,
@@ -228,6 +355,7 @@ pub fn kovaaks_get_friends_scores_parsed(
     max_retries: usize,
     cancel: &AtomicBool,
     high_priority: bool,
+    friends_available: bool,
 ) -> Result<(Option<UserScore>, Vec<FriendScore>), ApiError> {
     let (user, friends, _) = kovaaks_get_friends_scores_parsed_with_epoch(
         client,
@@ -238,6 +366,7 @@ pub fn kovaaks_get_friends_scores_parsed(
         max_retries,
         cancel,
         high_priority,
+        friends_available,
     )?;
     Ok((user, friends))
 }
@@ -254,31 +383,20 @@ pub fn kovaaks_get_friends_scores_parsed_with_epoch(
     max_retries: usize,
     cancel: &AtomicBool,
     high_priority: bool,
+    friends_available: bool,
 ) -> Result<(Option<UserScore>, Vec<FriendScore>, Option<i64>), ApiError> {
-    let url = "https://kovaaks.com/webapp-backend/leaderboard/scores/friends";
-    let mut headers = kovaaks_base_headers();
-    headers.push(("Authorization", format!("Bearer {token}")));
-    let query = [
-        ("leaderboardId", leaderboard_id.to_string()),
-        ("page", "0".to_string()),
-        ("max", "50".to_string()),
-    ];
-
-    let resp = api_request_with_retry_priority(
+    fetch_scores_with_epoch_from_base(
         client,
-        reqwest::Method::GET,
-        url,
-        &query,
-        &headers,
+        "https://kovaaks.com/webapp-backend",
+        token,
+        username,
+        leaderboard_id,
         timeout,
         max_retries,
         cancel,
         high_priority,
-        )?;
-    let bytes = resp
-        .bytes()
-        .map_err(|e| ApiError::Transport(format!("Failed reading friends response: {e}")))?;
-    parse_friends_response_bytes_with_epoch(&bytes, username)
+        friends_available,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -2712,6 +2830,78 @@ fn evxl_fetch_benchmark_catalog_from_origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::tests::{MockHttpServer, test_http_client};
+
+    #[test]
+    fn private_friends_list_probe_and_global_fallback() {
+        let client = test_http_client();
+        let cancel = AtomicBool::new(false);
+        let private_body = r#"{"error":"Private Friends List"}"#.to_string();
+
+        let private = MockHttpServer::start(vec![(412, vec![], private_body.clone())]);
+        let base = format!("{}/webapp-backend", private.url);
+        assert!(
+            !kovaaks_probe_friends_list_access_from_base(&client, &base, "tok", "103262", &cancel)
+                .unwrap()
+        );
+
+        let public = MockHttpServer::start(vec![(200, vec![], r#"{"data":[]}"#.to_string())]);
+        let base = format!("{}/webapp-backend", public.url);
+        assert!(
+            kovaaks_probe_friends_list_access_from_base(&client, &base, "tok", "103262", &cancel)
+                .unwrap()
+        );
+
+        let global = r#"{"total":1,"data":[
+            {"rank":95640,"score":260,"webappUsername":"koxx12","steamAccountName":"koxx12","attributes":{"epoch":1797888890005}},
+            {"rank":12,"score":99,"webappUsername":"koxx12alt","steamAccountName":"koxx12alt","attributes":{"epoch":1797888890005}}
+        ]}"#;
+        let server = MockHttpServer::start(vec![
+            (412, vec![], private_body),
+            (200, vec![], global.to_string()),
+        ]);
+        let base = format!("{}/webapp-backend", server.url);
+        let (user, friends, epoch) = fetch_scores_with_epoch_from_base(
+            &client,
+            &base,
+            "tok",
+            "koxx12",
+            "103262",
+            Duration::from_secs(5),
+            2,
+            &cancel,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(user.unwrap().rank, 95640);
+        assert!(friends.is_empty());
+        assert!(epoch.is_some());
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("GET /webapp-backend/leaderboard/scores/friends?"));
+        assert!(reqs[1].starts_with("GET /webapp-backend/leaderboard/scores/global?"));
+        assert!(reqs[1].contains("usernameSearch=koxx12"));
+
+        let direct = MockHttpServer::start(vec![(200, vec![], global.to_string())]);
+        let base = format!("{}/webapp-backend", direct.url);
+        let (user, friends, _) = fetch_scores_with_epoch_from_base(
+            &client,
+            &base,
+            "tok",
+            "koxx12",
+            "103262",
+            Duration::from_secs(5),
+            2,
+            &cancel,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(user.unwrap().rank, 95640);
+        assert!(friends.is_empty());
+        assert_eq!(direct.requests().len(), 1);
+    }
 
     #[test]
     fn parses_global_leaderboard_page_and_handles_missing_webapp_username() {
